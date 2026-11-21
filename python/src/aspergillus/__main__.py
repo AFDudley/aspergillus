@@ -19,6 +19,13 @@ Two invocations:
       2 = input error. Pure logic lives in ``duplicates.py``; this module is
       the imperative shell (argument parsing, filesystem reads, stdout).
       Pebble: asp-21d, asp-d88.1, asp-d88.2.
+
+  python -m aspergillus io-census <path>
+      Enumerates every I/O-bearing function under <path> (see
+      ``census.py`` for why this is an instrument, not a verdict). Exit
+      is always 0: no tree, including an empty directory, fails a
+      census. Pure logic lives in ``census.py``; this module is the
+      imperative shell. Pebble: asp-296.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from fixit.api import fixit_bytes
 from fixit.ftypes import Config, QualifiedRule
 from libcst import ParserSyntaxError
 
+from aspergillus.census import census_of_module, format_census, merge_censuses
 from aspergillus.duplicates import (
     FunctionRecord,
     extract_function_records,
@@ -148,6 +156,24 @@ def _check_duplicates_main(argv: list[str]) -> int:
     return 1 if groups or type1_groups else 0
 
 
+def _io_census_main(argv: list[str]) -> int:
+    """`io-census` subcommand shell: scan, print, always exit 0 (IO)."""
+    parser = argparse.ArgumentParser(prog="aspergillus io-census")
+    parser.add_argument("path", help="directory to scan")
+    ns = parser.parse_args(argv)
+
+    files = _iter_python_files([ns.path])
+    parts = []
+    for f in files:
+        try:
+            parts.append(census_of_module(str(f), f.read_text(encoding="utf-8")))
+        except ParserSyntaxError as exc:
+            print(f"io-census: skipping unparseable file {f}: {exc}", file=sys.stderr)
+
+    print(format_census(merge_censuses(parts)), end="")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Dispatch to a subcommand or run single-file lint (default)."""
     args = argv if argv is not None else sys.argv[1:]
@@ -155,10 +181,17 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "check-duplicates":
         return _check_duplicates_main(args[1:])
 
+    if args and args[0] == "io-census":
+        return _io_census_main(args[1:])
+
     if len(args) != 1:
         print("Usage: python -m aspergillus <filepath>", file=sys.stderr)
         print(
             "       python -m aspergillus check-duplicates <path>... [--min-lines N]",
+            file=sys.stderr,
+        )
+        print(
+            "       python -m aspergillus io-census <path>",
             file=sys.stderr,
         )
         return 2
