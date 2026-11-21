@@ -4,7 +4,12 @@
   # D-pin: nixos-25.05, the same channel the gate-image migration pinned
   # elsewhere.
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
+    # Pinned to the exact revision exophial's own flake.lock resolves
+    # (not merely the nixos-25.05 branch head): four repos build gate
+    # images from the same host Nix store, and a shared revision is
+    # what makes their toolchain derivations content-address to the
+    # same store paths instead of each building its own copy.
+    nixpkgs.url = "github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d";
 
     pyproject-nix = {
       url = "github:pyproject-nix/pyproject.nix";
