@@ -8,6 +8,15 @@ dispatcher:
   max_workers: 10
   task_timeout: 3600
 
+# The omp worker in a container takes its Anthropic token only from this command
+# (DispatcherConfig.credential_command). Without it no /credential is mounted and
+# the worker exits with "No API key found for anthropic" / "Not logged in"
+# (aln-9b1 precedent, conduct-mono's own config). Host-local override, added
+# 2026-11-21: the container-spawned worker for asp-296 failed with exactly this
+# cause before this line existed.
+credential:
+  command: ["omp", "token", "anthropic"]
+
 # Commit-boundary acceptance gate the integrator re-runs in-worktree for pebbles
 # with NO linked spec (a linked spec is graded in-process by spec_oracle.run_spec).
 # The python rule-pack suite (Fixit/LibCST rules ASP2xx/ASP3xx) — verified green
@@ -49,8 +58,8 @@ worker_model:
 # derive_for_pebble at SPECIFY — a missing section fails loud.
 intake_derivation:
   tiers:
-    small: "sonnet"
-    frontier: "opus"
+    small: "claude-sonnet-5"
+    frontier: "claude-opus-5"
   thinking_budgets:
     small: 4000
     frontier: 31999
