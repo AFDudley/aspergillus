@@ -8,22 +8,56 @@ repos:
         pass_filenames: false
         require_serial: true
         always_run: true
-  - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.6.0
+  # D6 (nix-images migration plan): a remote hook repo becomes a local,
+  # system hook. The flake gate image's `pre-commit-hooks` python
+  # package supplies each script; `install-hooks` then needs no
+  # network. Hook ids and args are unchanged from the v4.6.0 pin
+  # (upstream `.pre-commit-hooks.yaml`'s own `types`/`stages` are
+  # restated here, since a local hook declares no manifest defaults).
+  - repo: local
     hooks:
       - id: trailing-whitespace
+        name: trim trailing whitespace
+        entry: trailing-whitespace-fixer
+        language: system
+        types: [text]
+        stages: [pre-commit, pre-push, manual]
         args:
           - --markdown-linebreak-ext=md
       - id: end-of-file-fixer
+        name: fix end of files
+        entry: end-of-file-fixer
+        language: system
+        types: [text]
+        stages: [pre-commit, pre-push, manual]
       - id: check-yaml
+        name: check yaml
+        entry: check-yaml
+        language: system
+        types: [yaml]
         args:
           - --unsafe
       - id: check-added-large-files
+        name: check for added large files
+        entry: check-added-large-files
+        language: system
+        stages: [pre-commit, pre-push, manual]
         args:
           - --maxkb=1000
       - id: check-merge-conflict
+        name: check for merge conflicts
+        entry: check-merge-conflict
+        language: system
+        types: [text]
       - id: check-case-conflict
+        name: check for case conflicts
+        entry: check-case-conflict
+        language: system
       - id: mixed-line-ending
+        name: mixed line ending
+        entry: mixed-line-ending
+        language: system
+        types: [text]
         args:
           - --fix=lf
   - repo: local
