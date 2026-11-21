@@ -25,6 +25,11 @@ credential:
 gate:
   command: ["uv", "run", "--directory", "python", "pytest", "tests", "-q"]
   timeout: 1800
+  # Nix-images migration (D7, Milestone 3): the gate image builds from
+  # the root flake.nix (packages.x86_64-linux.exophial-gate) instead of
+  # .exophial/gate/Dockerfile. Parity measured on the switching commit:
+  # 352 passed, 1 skipped on both the Dockerfile and the flake image.
+  image: flake
 
 # Where `exophial spec generate` writes unified spec instances (repo-relative).
 spec_dir: "contracts/specs"
