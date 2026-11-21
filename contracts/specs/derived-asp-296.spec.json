@@ -1,0 +1,300 @@
+{
+  "id": "derived-asp-296",
+  "original_statement": "What must hold? State the invariant or expectation this concerns. tests/test_census.py::test_the_command_exits_zero_on_a_tree_that_is_all_effect asserts main(['io-census', tmp_path]) == 0.\nWhat holds now? Describe the current, observed state. On integrated at d820d97, uv run --directory python pytest tests -q reports 1 failed, 351 passed, 1 skipped. The failing test is test_census.py::test_the_command_exits_zero_on_a_tree_that_is_all_effect: main(['io-census', tmp_path]) returns 2, not 0. Captured stderr is 'Usage: python -m aspergillus <filepath>\\n       python -m aspergillus check-duplicates <path>... [--min-lines N]', which names no io-census subcommand.\nHow do you see it? Describe exactly how to observe this for yourself \u2014 the steps to reproduce, or how you would demo it. On integrated, run: cd python && uv run pytest tests/test_census.py::test_the_command_exits_zero_on_a_tree_that_is_all_effect -q. It prints AssertionError: assert 2 == 0.\nWhat constraints apply? State them in plain prose. This is the repo's own commit-boundary gate command (.exophial/config.yaml gate.command: uv run --directory python pytest tests -q). A red gate on integrated refuses every exophial apply and every pebble integrate in this repo until this test passes again.\nWhere does this apply? (e.g. gateway route, mobile screen, CLI verb) python/tests/test_census.py, the aspergillus CLI entrypoint (python -m aspergillus)",
+  "restatement": "The aspergillus command-line tool is missing an `io-census` subcommand, so the repository's own commit-boundary gate is red. Today, invoking the tool as `main([\"io-census\", <path>])` returns exit code 2 and prints the usage banner `Usage: python -m aspergillus <filepath>\\n       python -m aspergillus check-duplicates <path>... [--min-lines N]`, which names no io-census subcommand at all. The requirement is that `python -m aspergillus io-census <path>` becomes a real, recognised subcommand that walks the given directory tree and reports its effect-bearing-function census as an instrument rather than a verdict: it never fails a tree, so it exits 0 for a tree whose modules are entirely effect-bearing, exits 0 for a tree whose modules are entirely pure, and exits 0 for an empty directory. The tool's usage banner must advertise the io-census subcommand alongside the existing ones. With this in place, tests/test_census.py::test_the_command_exits_zero_on_a_tree_that_is_all_effect passes and the whole suite `uv run --directory python pytest tests -q` reports no failures, so the commit-boundary gate goes green again and apply/integrate are unblocked.",
+  "restatement_clauses": [
+    {
+      "id": "C1",
+      "text": "`main([\"io-census\", str(tmp_path)])` returns 0 when the tree contains a module that is entirely effect-bearing (e.g. all_shell.py written with effect-bearing content), rather than the current return value of 2."
+    },
+    {
+      "id": "C2",
+      "text": "`main([\"io-census\", str(tmp_path)])` returns 0 when the same tree's module is rewritten to be entirely pure content."
+    },
+    {
+      "id": "C3",
+      "text": "`main([\"io-census\", str(empty)])` returns 0 when the given path is an existing but empty directory."
+    },
+    {
+      "id": "C4",
+      "text": "The CLI's usage output names an `io-census` subcommand, so the banner is no longer limited to `Usage: python -m aspergillus <filepath>` and `python -m aspergillus check-duplicates <path>... [--min-lines N]`."
+    },
+    {
+      "id": "C5",
+      "text": "`uv run --directory python pytest tests -q` reports 0 failed (previously 1 failed, 351 passed, 1 skipped at d820d97), and in particular tests/test_census.py::test_the_command_exits_zero_on_a_tree_that_is_all_effect passes."
+    },
+    {
+      "id": "C6",
+      "text": "The io-census command remains an instrument and not a gate: there is no directory tree whose contents cause it to return a non-zero exit code for census reasons."
+    }
+  ],
+  "goal": "Make the `io-census` listing command actually work: ask it about any folder \u2014 one full of code that touches the outside world, one that is entirely pure, or one that is empty \u2014 and it reports what it found and finishes successfully instead of complaining that it doesn't recognise the command. This also turns the project's own red check green so everyday work can proceed.",
+  "acceptance_criteria": [
+    "Pointing the io-census command at a folder whose only file is made up entirely of effect-bearing code (code that does input/output) ends successfully with status 0, and still prints a census listing, rather than ending with the failure status 2. The same success status is reported for a folder containing only effect-free code and for an empty folder.",
+    "When the io-census command is pointed at a folder whose only Python file contains nothing but pure, effect-free functions, the command finishes successfully (status 0) and its report shows that some functions were examined and none of them were flagged as effect-bearing. A helper file at scripts/census_pure_tree_exit.py builds such a folder, runs the command, and prints what it saw: the status the command returned, how many functions the report said were scanned, and how many it said carry effects.",
+    "Running the io-census command on a folder that exists but contains no files finishes successfully, reporting a zero exit status rather than an error.",
+    "When someone runs the tool's help/usage banner (the text shown when the command is invoked with no arguments or with a bad command), the printed text mentions the `io-census` command alongside the existing ones, so a user reading the banner can discover it.",
+    "Running the project's Python test suite finishes with zero failing tests, and the specific check named test_the_command_exits_zero_on_a_tree_that_is_all_effect (which confirms the io-census command finishes successfully on a folder whose files are all effect-bearing, all pure, or empty) is reported as passing.",
+    "Point the io-census command at many different folders \u2014 one full of code that does lots of input/output, one with none at all, an empty folder, and mixtures in between \u2014 and the command always finishes with the same success status. Changing what is inside the folder changes only the report it prints, never whether it succeeds or fails."
+  ],
+  "request_clauses": [
+    {
+      "id": "c1",
+      "text": "Pointing the io-census command at a folder whose only file is made up entirely of effect-bearing code (code that does input/output) ends successfully with status 0, and still prints a census listing, rather than ending with the failure status 2. The same success status is reported for a folder containing only effect-free code and for an empty folder."
+    },
+    {
+      "id": "c2",
+      "text": "When the io-census command is pointed at a folder whose only Python file contains nothing but pure, effect-free functions, the command finishes successfully (status 0) and its report shows that some functions were examined and none of them were flagged as effect-bearing. A helper file at scripts/census_pure_tree_exit.py builds such a folder, runs the command, and prints what it saw: the status the command returned, how many functions the report said were scanned, and how many it said carry effects."
+    },
+    {
+      "id": "c3",
+      "text": "Running the io-census command on a folder that exists but contains no files finishes successfully, reporting a zero exit status rather than an error."
+    },
+    {
+      "id": "c4",
+      "text": "When someone runs the tool's help/usage banner (the text shown when the command is invoked with no arguments or with a bad command), the printed text mentions the `io-census` command alongside the existing ones, so a user reading the banner can discover it."
+    },
+    {
+      "id": "c5",
+      "text": "Running the project's Python test suite finishes with zero failing tests, and the specific check named test_the_command_exits_zero_on_a_tree_that_is_all_effect (which confirms the io-census command finishes successfully on a folder whose files are all effect-bearing, all pure, or empty) is reported as passing."
+    },
+    {
+      "id": "c6",
+      "text": "Point the io-census command at many different folders \u2014 one full of code that does lots of input/output, one with none at all, an empty folder, and mixtures in between \u2014 and the command always finishes with the same success status. Changing what is inside the folder changes only the report it prints, never whether it succeeds or fails."
+    }
+  ],
+  "acceptance_tests": [
+    {
+      "description": "Pointing the io-census command at a folder whose only file is made up entirely of effect-bearing code (code that does input/output) ends successfully with status 0, and still prints a census listing, rather than ending with the failure status 2. The same success status is reported for a folder containing only effect-free code and for an empty folder.",
+      "max_runs": 1,
+      "proves": "Proves the census behaves as a reporting instrument rather than a pass/fail gate: a tree that is entirely effect-bearing is enumerated and reported with a success exit status (0) instead of the old failing status (2).",
+      "restatement_clause_id": "C1",
+      "then": [
+        {
+          "field": "all_effect_exit_code",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": 0
+        },
+        {
+          "field": "all_effect_output_nonempty",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "field": "all_pure_exit_code",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": 0
+        },
+        {
+          "field": "empty_dir_exit_code",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": 0
+        }
+      ],
+      "timeout_seconds": 120,
+      "type": "behavior",
+      "when": {
+        "args": [],
+        "interpreter": "python3",
+        "script": "scripts/check_census_all_effect_exit.py",
+        "stdin": ""
+      },
+      "clause_id": "c1"
+    },
+    {
+      "description": "When the io-census command is pointed at a folder whose only Python file contains nothing but pure, effect-free functions, the command finishes successfully (status 0) and its report shows that some functions were examined and none of them were flagged as effect-bearing. A helper file at scripts/census_pure_tree_exit.py builds such a folder, runs the command, and prints what it saw: the status the command returned, how many functions the report said were scanned, and how many it said carry effects.",
+      "max_runs": 1,
+      "proves": "Proves that a tree that is entirely pure is not treated as a failure: the census reports on it as an instrument rather than passing judgment, returning success while still actually enumerating the functions it found.",
+      "restatement_clause_id": "C2",
+      "then": [
+        {
+          "field": "returned_code",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": 0
+        },
+        {
+          "field": "functions_scanned",
+          "observe": "stdout_json",
+          "op": "ge",
+          "value": 1
+        },
+        {
+          "field": "effect_bearing_functions",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": 0
+        }
+      ],
+      "timeout_seconds": 120,
+      "type": "behavior",
+      "when": {
+        "args": [],
+        "interpreter": "python3",
+        "script": "scripts/census_pure_tree_exit.py",
+        "stdin": ""
+      },
+      "clause_id": "c2"
+    },
+    {
+      "description": "Running the io-census command on a folder that exists but contains no files finishes successfully, reporting a zero exit status rather than an error.",
+      "max_runs": 1,
+      "proves": "Shows that an empty directory is a valid input for the io-census command \u2014 it reports nothing to census and still exits cleanly, confirming the census is an instrument rather than a pass/fail gate.",
+      "restatement_clause_id": "C3",
+      "then": [
+        {
+          "field": "exit_status",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": 0
+        },
+        {
+          "field": "directory_existed",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "field": "directory_was_empty",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "field": "raised_exception",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": false
+        },
+        {
+          "field": "",
+          "observe": "exit_code",
+          "op": "eq",
+          "value": 0
+        }
+      ],
+      "timeout_seconds": 120,
+      "type": "behavior",
+      "when": {
+        "args": [],
+        "interpreter": "python3",
+        "script": "scripts/check_census_empty_dir.py",
+        "stdin": ""
+      },
+      "clause_id": "c3"
+    },
+    {
+      "description": "When someone runs the tool's help/usage banner (the text shown when the command is invoked with no arguments or with a bad command), the printed text mentions the `io-census` command alongside the existing ones, so a user reading the banner can discover it.",
+      "max_runs": 1,
+      "proves": "Proves the usage banner advertises `io-census` and is no longer limited to only the single-filepath and `check-duplicates` forms.",
+      "restatement_clause_id": "C4",
+      "then": [
+        {
+          "field": "banner_mentions_io_census",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "field": "banner_mentions_check_duplicates",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "field": "banner_text_length",
+          "observe": "stdout_json",
+          "op": "gt",
+          "value": 0
+        }
+      ],
+      "timeout_seconds": 120,
+      "type": "behavior",
+      "when": {
+        "args": [],
+        "interpreter": "python3",
+        "script": "scripts/check_usage_banner.py",
+        "stdin": ""
+      },
+      "clause_id": "c4"
+    },
+    {
+      "description": "Running the project's Python test suite finishes with zero failing tests, and the specific check named test_the_command_exits_zero_on_a_tree_that_is_all_effect (which confirms the io-census command finishes successfully on a folder whose files are all effect-bearing, all pure, or empty) is reported as passing.",
+      "max_runs": 1,
+      "proves": "Proves the previously failing test is now green and that the whole suite reports 0 failures with no reduction in the number of passing tests, i.e. the fix did not break or delete other tests.",
+      "restatement_clause_id": "C5",
+      "then": [
+        {
+          "field": "failed",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": 0
+        },
+        {
+          "field": "errors",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": 0
+        },
+        {
+          "field": "passed",
+          "observe": "stdout_json",
+          "op": "ge",
+          "value": 351
+        },
+        {
+          "field": "target_test_outcome",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": "passed"
+        },
+        {
+          "field": "suite_ran",
+          "observe": "stdout_json",
+          "op": "eq",
+          "value": true
+        }
+      ],
+      "timeout_seconds": 900,
+      "type": "behavior",
+      "when": {
+        "args": [
+          "--test-id",
+          "tests/test_census.py::test_the_command_exits_zero_on_a_tree_that_is_all_effect"
+        ],
+        "interpreter": "python3",
+        "script": "scripts/check_test_suite.py",
+        "stdin": ""
+      },
+      "clause_id": "c5"
+    },
+    {
+      "description": "Point the io-census command at many different folders \u2014 one full of code that does lots of input/output, one with none at all, an empty folder, and mixtures in between \u2014 and the command always finishes with the same success status. Changing what is inside the folder changes only the report it prints, never whether it succeeds or fails.",
+      "proves": "That io-census reports on what it finds rather than passing judgement on it: no arrangement of files can make the command signal failure for census reasons, so it can never act as a gate that blocks work.",
+      "relation_class": "conservation",
+      "restatement_clause_id": "C6",
+      "run": [
+        "python3",
+        "python/tests/test_census.py",
+        "-k",
+        "test_the_command_exits_zero_on_a_tree_that_is_all_effect"
+      ],
+      "type": "metamorphic",
+      "clause_id": "c6"
+    }
+  ],
+  "criticality": "marginal",
+  "verification_level": "bounded_model_check",
+  "declared_new_entrypoints": [
+    "python/tests/test_census.py",
+    "scripts/census_pure_tree_exit.py",
+    "scripts/check_census_all_effect_exit.py",
+    "scripts/check_census_empty_dir.py",
+    "scripts/check_test_suite.py",
+    "scripts/check_usage_banner.py"
+  ]
+}
