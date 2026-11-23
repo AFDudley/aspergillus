@@ -1,0 +1,6 @@
+id: ASP303
+language: cpp
+severity: error
+message: "catch (...) swallows arbitrary errors without evidence"
+rule:
+  pattern: catch (...) { $$$BODY }

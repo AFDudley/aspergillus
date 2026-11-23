@@ -1,0 +1,15 @@
+---
+Checks: >-
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  cppcoreguidelines-avoid-non-const-global-variables,
+  cppcoreguidelines-init-variables,
+  misc-unused-parameters,
+  readability-function-size,
+  readability-redundant-control-flow
+WarningsAsErrors: 'readability-function-size,cppcoreguidelines-avoid-non-const-global-variables'
+CheckOptions:
+  - key: readability-function-size.LineThreshold
+    value: '60'
+...

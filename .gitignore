@@ -31,6 +31,8 @@ node_modules/
 .claude/worktrees/
 .scratch/
 /rust/target/
+/cpp/target/
+racket/**/compiled/
 rust/fixtures/*/*/target/
 rust/fixtures/*/*/Cargo.lock
 # The ASP303-determinism fixture is a multi-crate workspace, so its build

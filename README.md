@@ -133,7 +133,9 @@ logic.
 | `docs/`       | Design, implementation notes, spec/plan history   |
 | `python/`     | Python package, tests, pre-commit config          |
 | `typescript/` | Reference configs + stub CLI                      |
-| `rust/`       | Reference clippy/Cargo lint configs (placeholder) |
+| `rust/`       | Native Rust gate (`ast-grep` + clippy configs)    |
+| `racket/`     | Native `#lang typed/racket` gate (ASP101–417)     |
+| `cpp/`        | Native C++ gate (`ast-grep-core` + `.clang-tidy`) |
 
 ## Adoption
 
@@ -143,6 +145,8 @@ subtree(s) they need:
 - **Python** — see `python/` (install via `uv tool install ./python`).
 - **TypeScript** — see [`typescript/README.md`](typescript/README.md).
 - **Rust** — see [`rust/README.md`](rust/README.md).
+- **Racket** — see [`racket/README.md`](racket/README.md).
+- **C++** — see [`cpp/README.md`](cpp/README.md).
 
 ## Levels
 

@@ -1,0 +1,22 @@
+[package]
+name = "aspergillus-cpp-gate"
+version = "0.1.0"
+edition = "2021"
+description = "The Aspergillus C++ gate: runs ast-grep C++ rules and native tree-sitter-cpp analyzers over a C++ workspace, reporting path:line: ASPnnn."
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+tree-sitter = "=0.25.10"
+tree-sitter-language = "=0.1.5"
+ast-grep-core = "=0.40.0"
+ast-grep-config = "=0.40.0"
+ast-grep-language = "=0.40.0"
+walkdir = "2"
+globset = "0.4"
+toml = "0.8"
+
+[[bin]]
+name = "aspergillus-cpp-gate"
+path = "src/bin/aspergillus_cpp_gate.rs"

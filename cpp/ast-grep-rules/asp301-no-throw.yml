@@ -1,0 +1,6 @@
+id: ASP301
+language: cpp
+severity: error
+message: "throw expression forbidden in core; return std::expected / TValueOrError"
+rule:
+  kind: throw_statement
