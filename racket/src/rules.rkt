@@ -56,6 +56,7 @@
 (: count-occurrences (-> Any (Listof Symbol) Natural))
 (define (count-occurrences datum syms)
   (cond
+    [(and (pair? datum) (eq? (car datum) 'quote)) 0]
     [(pair? datum)
      (+ (if (and (symbol? (car datum)) (memq (car datum) syms)) 1 0)
         (count-occurrences (car datum) syms)

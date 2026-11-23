@@ -65,11 +65,15 @@
     (check-true "ASP206 catches shell mixing IO and >3 branches"
                 (has-rule? (analyze-racket-source "shell/s.rkt" mixed #f #f) "ASP206")))
 
-  ;; ASP301: error/raise in core
+  ;; ASP301: error/raise in core (quoted 'error symbol must NOT trigger ASP301)
   (check-true "ASP301 catches error in core"
               (has-rule? (analyze-racket-source "core/e.rkt"
                                                 "#lang typed/racket\n(define (f x) (error 'boom))\n" #t #f)
                          "ASP301"))
+  (check-true "ASP301 ignores quoted 'error symbol in core"
+              (not (has-rule? (analyze-racket-source "core/q.rkt"
+                                                     "#lang typed/racket\n(define (f x) (list 'error x))\n" #t #f)
+                              "ASP301")))
   (check-true "ASP301 allows absurd in totality.rkt"
               (not (has-rule? (analyze-racket-source "core/totality.rkt"
                                                      "#lang typed/racket\n(define (absurd x) (error 'absurd))\n" #t #f)
