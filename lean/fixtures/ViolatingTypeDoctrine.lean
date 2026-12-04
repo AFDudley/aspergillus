@@ -40,4 +40,13 @@ theorem High.goodLayerRewrite (x : Nat) : Base.apply .inc x = x + 1 := by
 theorem Excluded.ignored_repeated (x : Nat) (h1 : x > 0) (_h2 : x > 0) : x > 0 :=
   h1
 
+structure Domain.BadPrimitives where
+  name : String
+  retries : Nat
+  enabled : Bool
+  reason : Option String
+
+structure Wire.AllowedEdge where
+  raw : String
+
 end FixtureBad
