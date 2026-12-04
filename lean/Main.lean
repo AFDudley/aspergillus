@@ -82,20 +82,6 @@ private def parseLayerRule (j : Json) : Except String LayerRule := do
     throw s!"layerRule '{ruleName}' must declare non-empty 'forbiddenConsts'"
   return { ruleName, targetPrefixes, forbiddenConsts, allowedDecls }
 
-private def defaultForbiddenPrimitives : List String :=
-  ["String", "Nat", "Bool", "Option"]
-
-private def parsePrimitiveFieldRule (j : Json) : Except String PrimitiveFieldRule := do
-  let ruleName ← j.getObjValAs? String "ruleName"
-  let targetPrefixes ← parseStringArray j "targetPrefixes" (required := true)
-  let wirePrefixes ← parseStringArray j "wirePrefixes" (required := false)
-  let forbiddenRaw ← parseStringArray j "forbiddenPrimitives" (required := false)
-  let forbiddenPrimitives :=
-    if forbiddenRaw.isEmpty then defaultForbiddenPrimitives else forbiddenRaw
-  if targetPrefixes.isEmpty then
-    throw s!"primitiveFieldRule '{ruleName}' must declare non-empty 'targetPrefixes'"
-  return { ruleName, targetPrefixes, wirePrefixes, forbiddenPrimitives }
-
 private def parseDoctrineConfig (j : Json) : Except String DoctrineConfig := do
   let rootPrefixes ← parseStringArray j "rootPrefixes" (required := true)
   if rootPrefixes.isEmpty then
@@ -111,16 +97,7 @@ private def parseDoctrineConfig (j : Json) : Except String DoctrineConfig := do
       for item in arr do
         rules := rules ++ [← parseLayerRule item]
       .ok rules
-  let primitiveFieldRules ← match j.getObjVal? "primitiveFieldRules" with
-    | .error _ => .ok []
-    | .ok Json.null => .ok []
-    | .ok v => do
-      let arr ← v.getArr?
-      let mut rules : List PrimitiveFieldRule := []
-      for item in arr do
-        rules := rules ++ [← parsePrimitiveFieldRule item]
-      .ok rules
-  return { rootPrefixes, excludePrefixes, reachableStateProjections, layerRules, primitiveFieldRules }
+  return { rootPrefixes, excludePrefixes, reachableStateProjections, layerRules }
 
 private def parseDecisionScopeConfig (j : Json) : Except String DecisionScopeConfig := do
   let enabled ← parseOptBool j "enabled" true

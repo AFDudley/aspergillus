@@ -16,17 +16,4 @@ theorem High.omega_ok (a b c : Nat) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ c := b
 theorem High.decide_ok : 2 + 2 = 4 := by
   decide
 
-inductive Domain.Role where
-  | oracle
-  | worker
-
-structure Domain.TypedRecord where
-  role : Domain.Role
-
-structure Wire.RawEdgeRequest where
-  rawName : String
-  retries : Nat
-  enabled : Bool
-  note : Option String
-
 end FixtureClean
