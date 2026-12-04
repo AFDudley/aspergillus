@@ -15,6 +15,10 @@ repository names. Implements all five elaborated-`Environment` structural checks
 5. `layerDiscipline`: definitions or proofs under a `LayerRule.targetPrefixes`
    that directly invoke or unfold `LayerRule.forbiddenConsts` instead of
    treating them opaquely through equation lemmas.
+6. `rawPrimitiveField`: non-`class` `structure` declarations under a
+   `PrimitiveFieldRule.targetPrefixes` (outside `wirePrefixes`) that declare
+   non-`Prop` fields whose type mentions raw primitives (`String`, `Nat`,
+   `Bool`, `Option`, or configured `forbiddenPrimitives`).
 -/
 import Lean
 
@@ -26,13 +30,14 @@ namespace AspergillusLean.TypeDoctrine
 -- 1. Closed algebraic configuration and finding types
 -- ============================================================================
 
-/-- Closed enumeration of the five TypeDoctrine structural checks. -/
+/-- Closed enumeration of the six TypeDoctrine structural checks. -/
 inductive DoctrineCheckKind where
   | repeatedPremise
   | premiseVariant
   | looseHypothesis
   | aliasHypothesis
   | layerDiscipline
+  | rawPrimitiveField
   deriving Repr, BEq, Inhabited, DecidableEq
 
 /-- Canonical wire tag for a `DoctrineCheckKind`. -/
@@ -42,6 +47,7 @@ def DoctrineCheckKind.toWire : DoctrineCheckKind → String
   | .looseHypothesis => "looseHypothesis"
   | .aliasHypothesis => "aliasHypothesis"
   | .layerDiscipline => "layerDiscipline"
+  | .rawPrimitiveField => "rawPrimitiveField"
 
 /-- Layer encapsulation rule: declarations under `targetPrefixes` (except
 `allowedDecls`) must not directly call or unfold `forbiddenConsts`. -/
@@ -52,12 +58,23 @@ structure LayerRule where
   allowedDecls : List String := []
   deriving Repr, BEq, Inhabited
 
+/-- Raw-primitive field rule: domain `structure` declarations under
+`targetPrefixes` (outside `wirePrefixes`) must not declare non-`Prop` fields
+whose type mentions raw primitives (`String`, `Nat`, `Bool`, `Option`). -/
+structure PrimitiveFieldRule where
+  ruleName : String
+  targetPrefixes : List String
+  wirePrefixes : List String := []
+  forbiddenPrimitives : List String := ["String", "Nat", "Bool", "Option"]
+  deriving Repr, BEq, Inhabited
+
 /-- Closed repo-agnostic configuration for TypeDoctrine checks. -/
 structure DoctrineConfig where
   rootPrefixes : List String
   excludePrefixes : List String := []
   reachableStateProjections : List String := []
   layerRules : List LayerRule := []
+  primitiveFieldRules : List PrimitiveFieldRule := []
   deriving Repr, BEq, Inhabited
 
 /-- A single TypeDoctrine finding against one declaration. -/
@@ -485,10 +502,76 @@ def checkLayerDiscipline
   return findings
 
 -- ============================================================================
--- 6. Whole-environment check entrypoint
+-- 6. Check 6: Raw primitive fields in domain structures
 -- ============================================================================
 
-/-- Inspect a single in-scope declaration with all 5 TypeDoctrine checks. -/
+/-- Check whether `declName` (when a non-`class` `structure` under
+`rule.targetPrefixes` and outside `rule.wirePrefixes`) declares any non-`Prop`
+field whose elaborated type mentions a forbidden primitive constant. -/
+def checkSinglePrimitiveFieldRule
+    (env : Environment)
+    (declName : Name)
+    (modName? : Option Name)
+    (rule : PrimitiveFieldRule) : MetaM (Option DoctrineFinding) := do
+  let inTarget :=
+    matchesAnyPrefix rule.targetPrefixes declName ||
+      (modName?.map (matchesAnyPrefix rule.targetPrefixes ·) |>.getD false)
+  unless inTarget do
+    return none
+  let inWire :=
+    matchesAnyPrefix rule.wirePrefixes declName ||
+      (modName?.map (matchesAnyPrefix rule.wirePrefixes ·) |>.getD false)
+  if inWire then
+    return none
+  unless Lean.isStructure env declName do
+    return none
+  if Lean.isClass env declName then
+    return none
+  let some (.inductInfo indVal) := env.find? declName | return none
+  let [ctorName] := indVal.ctors | return none
+  let some ctorInfo := env.find? ctorName | return none
+  let badFields ← forallTelescope ctorInfo.type fun xs _ => do
+    let mut hits : List String := []
+    for x in xs.extract indVal.numParams xs.size do
+      let fdecl ← x.fvarId!.getDecl
+      let fieldTy := fdecl.type
+      if ← isProp fieldTy then
+        continue
+      let usedDirect := fieldTy.getUsedConstants
+      let usedWhnf := (← whnf fieldTy).getUsedConstants
+      let used := (usedDirect ++ usedWhnf).toList.eraseDups
+      let badPrims := used.filter (fun c => rule.forbiddenPrimitives.contains c.toString)
+      if !badPrims.isEmpty then
+        let primList := String.intercalate "," (badPrims.map Name.toString)
+        hits := hits ++ [s!"{fdecl.userName}:{primList}"]
+    return hits
+  if badFields.isEmpty then
+    return none
+  return some {
+    kind := .rawPrimitiveField
+    declaration := declName
+    moduleName := modName?
+    detail := s!"structure `{declName}` violates primitive-field rule `{rule.ruleName}` with raw primitive field(s); confine raw primitives to wire/edge modules"
+    related := badFields
+  }
+
+/-- Check 6 (`rawPrimitiveField`) across all configured `PrimitiveFieldRule`s. -/
+def checkRawPrimitiveFields
+    (env : Environment)
+    (cfg : DoctrineConfig)
+    (declName : Name)
+    (modName? : Option Name) : MetaM (Array DoctrineFinding) := do
+  let mut findings := #[]
+  for rule in cfg.primitiveFieldRules do
+    if let some f ← checkSinglePrimitiveFieldRule env declName modName? rule then
+      findings := findings.push f
+  return findings
+
+-- ============================================================================
+-- 7. Whole-environment check entrypoint
+-- ============================================================================
+
+/-- Inspect a single in-scope declaration with all 6 TypeDoctrine checks. -/
 def inspectDeclaration
     (env : Environment)
     (cfg : DoctrineConfig)
@@ -505,7 +588,8 @@ def inspectDeclaration
     let f2 ← checkLooseHypotheses cfg declName modName? xs propHyps concl
     return f1 ++ f2
   let f3 ← checkLayerDiscipline env cfg declName modName? cinfo
-  return sigFindings ++ f3
+  let f4 ← checkRawPrimitiveFields env cfg declName modName?
+  return sigFindings ++ f3 ++ f4
 
 /-- Run all 5 TypeDoctrine checks over every in-scope declaration in `env`. -/
 def checkEnvironment (cfg : DoctrineConfig) (env : Environment) : MetaM DoctrineVerdict := do
