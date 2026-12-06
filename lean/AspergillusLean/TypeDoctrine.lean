@@ -230,6 +230,78 @@ def inScopedPrefixes
   inTarget && !inAllowed
 
 -- ============================================================================
+-- 2b. Compiler-synthesized declaration filtering
+-- ============================================================================
+
+/-- Name-component suffixes Lean's own elaborator attaches to every
+inductive type's auto-generated recursor, eliminator, no-confusion, and
+constructor-injectivity helpers (restated here as pure, repo-agnostic
+string literals -- never a repository name -- mirroring
+`Lean.AutoDecl.isAutoDeclOrPrivate_Internal`'s own suffix set). -/
+def compilerAuxSuffixes : List String :=
+  [ "casesOn", "recOn", "rec", "noConfusion", "noConfusionType", "below", "brecOn",
+    "binductionOn", "ctorIdx", "toCtorIdx", "ofNat", "inj", "injEq", "sizeOf_spec",
+    "elim", "ctorElim", "ctorElimType" ]
+
+/-- Whether `declName`'s final path component is one of `compilerAuxSuffixes`,
+or begins with the pattern-compiler's `match_` or well-founded-recursion
+elaborator's `unsafe_` internal-helper prefix. -/
+def hasCompilerAuxSuffix (declName : Name) : Bool :=
+  match declName with
+  | .str _ s =>
+    compilerAuxSuffixes.contains s || s.startsWith "match_" || s.startsWith "unsafe_"
+  | _ => false
+
+/-- Whether `declName` is a Lean compiler-synthesized auxiliary declaration:
+an aux recursor/eliminator (`Lean.isAuxRecursor`), a pattern matcher
+(`Lean.Meta.isMatcherCore`, the environment-level form of `Lean.Meta.isMatcher`),
+a no-confusion/injectivity/eliminator helper (`hasCompilerAuxSuffix`), or an
+internal/private/macro-hygienic name (`Name.isInternal`, `Name.hasMacroScopes`).
+Every test is independent of any repository's own declarations -- these
+predicates recognize compiler OUTPUT by construction, never by matching a
+name a repository happens to have written. -/
+def isCompilerSynthDecl (env : Environment) (declName : Name) : Bool :=
+  declName.isInternal
+  || declName.hasMacroScopes
+  || Lean.isAuxRecursor env declName
+  || Lean.Meta.isMatcherCore env declName
+  || hasCompilerAuxSuffix declName
+
+/-- Name-component prefixes the compiler-derived structural-equality
+instances `deriving BEq`/`Repr`/`DecidableEq` generate for the instance
+declaration itself. -/
+def compilerDerivedInstancePrefixes : List String :=
+  ["instBEq", "instRepr", "instDecidableEq"]
+
+/-- Name-component bases of the auxiliary implementation function each
+`deriving BEq`/`Repr`/`DecidableEq` handler compiles: `fnPrefix` for a
+single type, or `fnPrefix_<i>` for the `i`-th member of a mutual block
+(`Lean.Elab.Deriving.Util.mkContext`). -/
+def compilerDerivedInstanceAuxBases : List String :=
+  ["beq", "repr", "reprPrec", "decEq"]
+
+/-- Whether `s` equals `base` or is `base` followed by `_` and further
+characters -- the `deriving`-handler convention (`fnPrefix`/`fnPrefix_<i>`)
+for a single type versus a mutual block. -/
+def eqOrUnderscoreSuffixed (s base : String) : Bool :=
+  s == base || s.startsWith (base ++ "_")
+
+/-- Whether `declName` is a compiler-derived `BEq`/`Repr`/`DecidableEq`
+instance or its auxiliary implementation function. A MUTUAL BLOCK of two or
+more locally-recursive inductive types derives each such auxiliary function
+as a compiler-internal `partial def` wrapper (`Lean.Elab.Deriving.Util`'s
+`usePartial := ... || typeInfos.size > 1 || ...`) purely because the
+`deriving` elaborator cannot establish structural termination across the
+mutual group on its own -- not because the repository wrote an unsafe or
+partial declaration. -/
+def isCompilerDerivedInstanceDecl (declName : Name) : Bool :=
+  match declName with
+  | .str _ s =>
+    compilerDerivedInstancePrefixes.any (fun p => s.startsWith p)
+      || compilerDerivedInstanceAuxBases.any (eqOrUnderscoreSuffixed s)
+  | _ => false
+
+-- ============================================================================
 -- 3. Structural expression helpers
 -- ============================================================================
 
@@ -700,12 +772,19 @@ def isPartialDefWrapper (env : Environment) (declName : Name) (cinfo : ConstantI
   (match cinfo with | .opaqueInfo _ => true | _ => false) &&
     (env.find? (Lean.Compiler.mkUnsafeRecName declName)).isSome
 
-/-- Check 8 (`partialOrUnsafe`) for one `PureCoreRule`. -/
+/-- Check 8 (`partialOrUnsafe`) for one `PureCoreRule`. Lean compiler-
+synthesized declarations (`isCompilerSynthDecl`) and compiler-derived
+`BEq`/`Repr`/`DecidableEq` instances/aux-functions (`isCompilerDerivedInstanceDecl`)
+are exempt: a mutual block's derived instance aux function is compiled as a
+`partial def` wrapper purely by the `deriving` elaborator's own limitation,
+never by the repository's own choice. -/
 def checkSinglePartialOrUnsafe
     (env : Environment)
     (declName : Name) (modName? : Option Name) (cinfo : ConstantInfo) (rule : PureCoreRule) :
     Option DoctrineFinding :=
   if !inScopedPrefixes rule.targetPrefixes rule.allowedPrefixes declName modName? then
+    none
+  else if isCompilerSynthDecl env declName || isCompilerDerivedInstanceDecl declName then
     none
   else if cinfo.isUnsafe then
     some {
@@ -726,16 +805,29 @@ def checkSinglePartialOrUnsafe
   else
     none
 
+/-- Whether `cinfo` is a runtime-erased `Prop` theorem (`ConstantInfo.thmInfo`
+or a type concluding in `Prop`, `Meta.isProp`'s pure structural proxy
+`concludesInProp`): these produce no executable code (the kernel erases
+every proof term at runtime), so a theorem's stated or proved reference to a
+would-be-impure operation (`IO`, `Lean.Json`, `ToString.toString`) is never
+itself an impure RUNTIME operation. -/
+def isErasedPropTheorem (cinfo : ConstantInfo) : Bool :=
+  (match cinfo with | .thmInfo _ => true | _ => false) || concludesInProp cinfo.type
+
 /-- The `Lean.Json` boundary operations `impureCoreOp` refuses unconditionally. -/
 def jsonBoundaryConsts : List Name :=
   [ ``Lean.Json.mkObj, ``Lean.Json.getObjVal?, ``Lean.Json.getObjValAs?, ``Lean.Json.getObjValD ]
 
 /-- Check 9 (`impureCoreOp`) for one `PureCoreRule`, given every constant
-referenced (transitively, by name) in `declName`'s type and value. -/
+referenced (transitively, by name) in `declName`'s type and value.
+`isErasedProp` exempts a runtime-erased `Prop` theorem unconditionally. -/
 def checkSingleImpureCoreOp
-    (declName : Name) (modName? : Option Name) (usedConsts : List Name) (rule : PureCoreRule) :
+    (declName : Name) (modName? : Option Name) (isErasedProp : Bool) (usedConsts : List Name)
+    (rule : PureCoreRule) :
     Option DoctrineFinding :=
   if !inScopedPrefixes rule.targetPrefixes rule.allowedPrefixes declName modName? then
+    none
+  else if isErasedProp then
     none
   else
     let ioHit := usedConsts.any (matchesPrefix "IO")
@@ -769,6 +861,7 @@ def checkPureCoreRules
     (declName : Name) (modName? : Option Name) (cinfo : ConstantInfo) (cfg : DoctrineConfig) :
     Array DoctrineFinding :=
   let usedConsts := cinfo.getUsedConstantsAsSet.toList
+  let isErasedProp := isErasedPropTheorem cinfo
   cfg.pureCoreRules.foldl (init := #[]) fun acc rule =>
     let acc := match checkSingleExceptStringReturn declName modName? cinfo.type rule with
       | some f => acc.push f
@@ -776,7 +869,7 @@ def checkPureCoreRules
     let acc := match checkSinglePartialOrUnsafe env declName modName? cinfo rule with
       | some f => acc.push f
       | none => acc
-    match checkSingleImpureCoreOp declName modName? usedConsts rule with
+    match checkSingleImpureCoreOp declName modName? isErasedProp usedConsts rule with
       | some f => acc.push f
       | none => acc
 
@@ -902,13 +995,18 @@ def checkCloneRules
 /-- Inspect a single in-scope declaration with the per-declaration checks
 (1-4 signature/hypothesis discipline, 5 layer discipline, 6 raw-primitive
 fields, 7-9 pure-core discipline). Checks 10 (`deadDeclaration`) and 11
-(`alphaClone`) are whole-environment and run once in `checkEnvironment`. -/
+(`alphaClone`) are whole-environment and run once in `checkEnvironment`.
+Check 3 (`looseHypothesis`) is skipped for a Lean compiler-synthesized
+declaration (`isCompilerSynthDecl`): an auto-generated recursor/eliminator's
+motive and inductive-hypothesis binders are not a repository's own hypothesis
+discipline to police. -/
 def inspectDeclaration
     (env : Environment)
     (cfg : DoctrineConfig)
     (declName : Name)
     (modName? : Option Name)
     (cinfo : ConstantInfo) : MetaM (Array DoctrineFinding) := do
+  let skipLoose := isCompilerSynthDecl env declName
   let sigFindings ← forallTelescope cinfo.type fun xs concl => do
     let mut propHyps := #[]
     for x in xs do
@@ -916,7 +1014,7 @@ def inspectDeclaration
       if ← isProp xTy then
         propHyps := propHyps.push (x.fvarId!, xTy)
     let f1 ← checkPremisesAndAliases env cfg declName modName? propHyps
-    let f2 ← checkLooseHypotheses cfg declName modName? xs propHyps concl
+    let f2 ← if skipLoose then pure #[] else checkLooseHypotheses cfg declName modName? xs propHyps concl
     return f1 ++ f2
   let f3 ← checkLayerDiscipline env cfg declName modName? cinfo
   let f4 ← checkRawPrimitiveFields env cfg declName modName?
@@ -929,7 +1027,12 @@ the pre-pure-core-rules version of this function) because check 8
 (`partialOrUnsafe`) must be able to see `unsafe`/`partial` declarations; this
 is safe because every check remains additionally gated by its own
 rule-scoped `targetPrefixes`, so an unconfigured check (empty rule list)
-never evaluates the newly-admitted declarations. -/
+never evaluates the newly-admitted declarations. Check 11 (`alphaClone`)
+excludes every Lean compiler-synthesized declaration (`isCompilerSynthDecl`)
+from its candidate set: two auto-generated recursors/eliminators of
+similarly-shaped inductive types are routinely alpha-equivalent by
+construction, and that duplication is the compiler's, never the
+repository's. -/
 def checkEnvironment (cfg : DoctrineConfig) (env : Environment) : MetaM DoctrineVerdict := do
   if cfg.rootPrefixes.isEmpty then
     return { checkedDeclarations := 0, findings := #[] }
@@ -944,7 +1047,8 @@ def checkEnvironment (cfg : DoctrineConfig) (env : Environment) : MetaM Doctrine
     candidateMeta := candidateMeta.push (declName, modName?, cinfo)
     let declFindings ← inspectDeclaration env cfg declName modName? cinfo
     findings := findings ++ declFindings
-  let cloneFindings := checkCloneRules cfg candidateMeta
+  let cloneCandidates := candidateMeta.filter fun (n, _, _) => !isCompilerSynthDecl env n
+  let cloneFindings := checkCloneRules cfg cloneCandidates
   let deadFindings :=
     checkDeadDeclRules env cfg (candidateMeta.map fun (n, modName?, _) => (n, modName?))
   return { checkedDeclarations := checked, findings := findings ++ cloneFindings ++ deadFindings }
