@@ -96,6 +96,34 @@ private def parsePrimitiveFieldRule (j : Json) : Except String PrimitiveFieldRul
     throw s!"primitiveFieldRule '{ruleName}' must declare non-empty 'targetPrefixes'"
   return { ruleName, targetPrefixes, wirePrefixes, forbiddenPrimitives }
 
+private def parsePureCoreRule (j : Json) : Except String PureCoreRule := do
+  let ruleName ← j.getObjValAs? String "ruleName"
+  let targetPrefixes ← parseStringArray j "targetPrefixes" (required := true)
+  let allowedPrefixes ← parseStringArray j "allowedPrefixes" (required := false)
+  let forbiddenImpureConsts ← parseStringArray j "forbiddenImpureConsts" (required := false)
+  if targetPrefixes.isEmpty then
+    throw s!"pureCoreRule '{ruleName}' must declare non-empty 'targetPrefixes'"
+  return { ruleName, targetPrefixes, allowedPrefixes, forbiddenImpureConsts }
+
+private def parseDeadDeclRule (j : Json) : Except String DeadDeclRule := do
+  let ruleName ← j.getObjValAs? String "ruleName"
+  let targetPrefixes ← parseStringArray j "targetPrefixes" (required := true)
+  let allowedPrefixes ← parseStringArray j "allowedPrefixes" (required := false)
+  let entryDecls ← parseStringArray j "entryDecls" (required := true)
+  if targetPrefixes.isEmpty then
+    throw s!"deadDeclRule '{ruleName}' must declare non-empty 'targetPrefixes'"
+  if entryDecls.isEmpty then
+    throw s!"deadDeclRule '{ruleName}' must declare non-empty 'entryDecls'"
+  return { ruleName, targetPrefixes, allowedPrefixes, entryDecls }
+
+private def parseCloneRule (j : Json) : Except String CloneRule := do
+  let ruleName ← j.getObjValAs? String "ruleName"
+  let targetPrefixes ← parseStringArray j "targetPrefixes" (required := true)
+  let allowedPrefixes ← parseStringArray j "allowedPrefixes" (required := false)
+  if targetPrefixes.isEmpty then
+    throw s!"cloneRule '{ruleName}' must declare non-empty 'targetPrefixes'"
+  return { ruleName, targetPrefixes, allowedPrefixes }
+
 private def parseDoctrineConfig (j : Json) : Except String DoctrineConfig := do
   let rootPrefixes ← parseStringArray j "rootPrefixes" (required := true)
   if rootPrefixes.isEmpty then
@@ -120,7 +148,37 @@ private def parseDoctrineConfig (j : Json) : Except String DoctrineConfig := do
       for item in arr do
         rules := rules ++ [← parsePrimitiveFieldRule item]
       .ok rules
-  return { rootPrefixes, excludePrefixes, reachableStateProjections, layerRules, primitiveFieldRules }
+  let pureCoreRules ← match j.getObjVal? "pureCoreRules" with
+    | .error _ => .ok []
+    | .ok Json.null => .ok []
+    | .ok v => do
+      let arr ← v.getArr?
+      let mut rules : List PureCoreRule := []
+      for item in arr do
+        rules := rules ++ [← parsePureCoreRule item]
+      .ok rules
+  let deadDeclRules ← match j.getObjVal? "deadDeclRules" with
+    | .error _ => .ok []
+    | .ok Json.null => .ok []
+    | .ok v => do
+      let arr ← v.getArr?
+      let mut rules : List DeadDeclRule := []
+      for item in arr do
+        rules := rules ++ [← parseDeadDeclRule item]
+      .ok rules
+  let cloneRules ← match j.getObjVal? "cloneRules" with
+    | .error _ => .ok []
+    | .ok Json.null => .ok []
+    | .ok v => do
+      let arr ← v.getArr?
+      let mut rules : List CloneRule := []
+      for item in arr do
+        rules := rules ++ [← parseCloneRule item]
+      .ok rules
+  return {
+    rootPrefixes, excludePrefixes, reachableStateProjections, layerRules, primitiveFieldRules,
+    pureCoreRules, deadDeclRules, cloneRules
+  }
 
 private def parseDecisionScopeConfig (j : Json) : Except String DecisionScopeConfig := do
   let enabled ← parseOptBool j "enabled" true
