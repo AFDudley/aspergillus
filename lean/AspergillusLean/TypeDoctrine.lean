@@ -2,8 +2,10 @@
 Repo-agnostic TypeDoctrine structural environment checker (`AspergillusLean.TypeDoctrine`).
 
 Parameterized exclusively by a closed `DoctrineConfig` (`rootPrefixes`,
-`excludePrefixes`, `reachableStateProjections`, `layerRules`) with zero hardcoded
-repository names. Implements all five elaborated-`Environment` structural checks:
+`excludePrefixes`, `reachableStateProjections`, `layerRules`,
+`primitiveFieldRules`, `pureCoreRules`, `deadDeclRules`, `cloneRules`) with
+zero hardcoded repository names. Implements eleven elaborated-`Environment`
+structural checks:
 1. `repeatedPremise`: duplicate `Prop` hypothesis binders in a declaration type.
 2. `premiseVariant`: definitionally-equivalent or symmetric-flipped `Prop`
    hypothesis variants in the same declaration.
@@ -19,6 +21,26 @@ repository names. Implements all five elaborated-`Environment` structural checks
    `PrimitiveFieldRule.targetPrefixes` (outside `wirePrefixes`) that declare
    non-`Prop` fields whose type mentions raw primitives (`String`, `Nat`,
    `Bool`, `Option`, or configured `forbiddenPrimitives`).
+7. `exceptStringReturn`: non-`Prop` declarations under a
+   `PureCoreRule.targetPrefixes` (outside `allowedPrefixes`) whose return type
+   is `Except String _` -- a stringly-typed error channel that belongs at a
+   wire/shell boundary, not in the functional core.
+8. `partialOrUnsafe`: `partial def` or `unsafe` declarations under a
+   `PureCoreRule.targetPrefixes` (outside `allowedPrefixes`) -- totality is a
+   functional-core invariant.
+9. `impureCoreOp`: declarations under a `PureCoreRule.targetPrefixes` (outside
+   `allowedPrefixes`) whose elaborated type or value references `IO`, a
+   `Lean.Json` boundary operation, a configured `forbiddenImpureConsts`
+   constant, or (approximated via the `ToString.toString` class projection
+   every `s!"..."` interpolation inserts) ad hoc string interpolation.
+10. `deadDeclaration`: user declarations under a `DeadDeclRule.targetPrefixes`
+    (outside `allowedPrefixes`) that are not transitively reachable, in the
+    elaborated `Environment`'s constant dependency graph, from any of
+    `DeadDeclRule.entryDecls`.
+11. `alphaClone`: pairs of distinct non-trivial definitions under a
+    `CloneRule.targetPrefixes` (outside `allowedPrefixes`) whose `.mdata`-
+    stripped values are alpha-equivalent (`Expr`'s own `BEq` instance already
+    ignores binder display names, so no separate renaming pass is needed).
 -/
 import Lean
 
@@ -30,7 +52,7 @@ namespace AspergillusLean.TypeDoctrine
 -- 1. Closed algebraic configuration and finding types
 -- ============================================================================
 
-/-- Closed enumeration of the six TypeDoctrine structural checks. -/
+/-- Closed enumeration of the eleven TypeDoctrine structural checks. -/
 inductive DoctrineCheckKind where
   | repeatedPremise
   | premiseVariant
@@ -38,6 +60,11 @@ inductive DoctrineCheckKind where
   | aliasHypothesis
   | layerDiscipline
   | rawPrimitiveField
+  | exceptStringReturn
+  | partialOrUnsafe
+  | impureCoreOp
+  | deadDeclaration
+  | alphaClone
   deriving Repr, BEq, Inhabited, DecidableEq
 
 /-- Canonical wire tag for a `DoctrineCheckKind`. -/
@@ -48,6 +75,11 @@ def DoctrineCheckKind.toWire : DoctrineCheckKind → String
   | .aliasHypothesis => "aliasHypothesis"
   | .layerDiscipline => "layerDiscipline"
   | .rawPrimitiveField => "rawPrimitiveField"
+  | .exceptStringReturn => "exceptStringReturn"
+  | .partialOrUnsafe => "partialOrUnsafe"
+  | .impureCoreOp => "impureCoreOp"
+  | .deadDeclaration => "deadDeclaration"
+  | .alphaClone => "alphaClone"
 
 /-- Layer encapsulation rule: declarations under `targetPrefixes` (except
 `allowedDecls`) must not directly call or unfold `forbiddenConsts`. -/
@@ -68,6 +100,38 @@ structure PrimitiveFieldRule where
   forbiddenPrimitives : List String := ["String", "Nat", "Bool", "Option"]
   deriving Repr, BEq, Inhabited
 
+/-- Functional-core/imperative-shell discipline rule: non-trivial
+declarations under `targetPrefixes` (outside `allowedPrefixes`) must not
+return `Except String _`, must not be `partial`/`unsafe`, and must not
+reference `IO`, a `Lean.Json` boundary operation, a configured
+`forbiddenImpureConsts` constant, or ad hoc string interpolation. -/
+structure PureCoreRule where
+  ruleName : String
+  targetPrefixes : List String
+  allowedPrefixes : List String := []
+  forbiddenImpureConsts : List String := []
+  deriving Repr, BEq, Inhabited
+
+/-- Dead-declaration reachability rule: user declarations under
+`targetPrefixes` (outside `allowedPrefixes`) must be transitively reachable,
+via the elaborated `Environment`'s constant dependency graph, from one of
+`entryDecls`. -/
+structure DeadDeclRule where
+  ruleName : String
+  targetPrefixes : List String
+  allowedPrefixes : List String := []
+  entryDecls : List String
+  deriving Repr, BEq, Inhabited
+
+/-- Alpha-equivalent clone rule: distinct non-trivial definitions under
+`targetPrefixes` (outside `allowedPrefixes`) whose `.mdata`-stripped values
+are alpha-equivalent duplicate logic that should be unified. -/
+structure CloneRule where
+  ruleName : String
+  targetPrefixes : List String
+  allowedPrefixes : List String := []
+  deriving Repr, BEq, Inhabited
+
 /-- Closed repo-agnostic configuration for TypeDoctrine checks. -/
 structure DoctrineConfig where
   rootPrefixes : List String
@@ -75,6 +139,9 @@ structure DoctrineConfig where
   reachableStateProjections : List String := []
   layerRules : List LayerRule := []
   primitiveFieldRules : List PrimitiveFieldRule := []
+  pureCoreRules : List PureCoreRule := []
+  deadDeclRules : List DeadDeclRule := []
+  cloneRules : List CloneRule := []
   deriving Repr, BEq, Inhabited
 
 /-- A single TypeDoctrine finding against one declaration. -/
@@ -148,6 +215,20 @@ def isDeclInScope (cfg : DoctrineConfig) (declName : Name) (modName? : Option Na
         (modName?.map (matchesAnyPrefix cfg.excludePrefixes ·) |>.getD false)
     inRoot && !inExcluded
 
+/-- Generic target-minus-allowed prefix scoping shared by `PureCoreRule`,
+`DeadDeclRule`, and `CloneRule`: `declName` (or its owning module) matches
+`target` and does not match `allowed`. -/
+def inScopedPrefixes
+    (target : List String) (allowed : List String) (declName : Name) (modName? : Option Name) :
+    Bool :=
+  let inTarget :=
+    matchesAnyPrefix target declName ||
+      (modName?.map (matchesAnyPrefix target ·) |>.getD false)
+  let inAllowed :=
+    matchesAnyPrefix allowed declName ||
+      (modName?.map (matchesAnyPrefix allowed ·) |>.getD false)
+  inTarget && !inAllowed
+
 -- ============================================================================
 -- 3. Structural expression helpers
 -- ============================================================================
@@ -196,6 +277,16 @@ partial def concludesInProp : Expr → Bool
   | .mdata _ b => concludesInProp b
   | .sort .zero => true
   | _ => false
+
+/-- The final (non-`forallE`/`letE`/`.mdata`) body of a function signature's
+type, without entering `MetaM` — the return type shape, read directly off
+the still-bound `Expr` (loose `bvar`s inside it do not affect head-shape
+recognition such as "is this `Except String _`?"). -/
+partial def finalReturnType : Expr → Expr
+  | .forallE _ _ b _ => finalReturnType b
+  | .letE _ _ _ b _ => finalReturnType b
+  | .mdata _ b => finalReturnType b
+  | other => other
 
 /-- Whether `c` is an in-scope `def`/`abbrev` whose body is a direct rename or
 eta-alias of another non-primitive predicate constant, or a `Prop`-valued `abbrev`. -/
@@ -568,10 +659,250 @@ def checkRawPrimitiveFields
   return findings
 
 -- ============================================================================
--- 7. Whole-environment check entrypoint
+-- 7. Checks 7-9: Pure-core discipline (except-String returns, partial/unsafe,
+-- impure IO/Json/interpolation operations)
 -- ============================================================================
 
-/-- Inspect a single in-scope declaration with all 6 TypeDoctrine checks. -/
+/-- Whether `e`'s return type (after peeling `forallE`/`letE`/`.mdata`) is
+`Except String _`. -/
+def isExceptStringReturn (returnTy : Expr) : Bool :=
+  let e := stripMData returnTy
+  e.isAppOfArity ``Except 2 && (stripMData (e.getArg! 0)).isConstOf ``String
+
+/-- Check 7 (`exceptStringReturn`) for one `PureCoreRule`. -/
+def checkSingleExceptStringReturn
+    (declName : Name) (modName? : Option Name) (declType : Expr) (rule : PureCoreRule) :
+    Option DoctrineFinding :=
+  if !inScopedPrefixes rule.targetPrefixes rule.allowedPrefixes declName modName? then
+    none
+  else if concludesInProp declType then
+    none
+  else if isExceptStringReturn (finalReturnType declType) then
+    some {
+      kind := .exceptStringReturn
+      declaration := declName
+      moduleName := modName?
+      detail := s!"declaration `{declName}` returns `Except String _`, violating pure-core rule `{rule.ruleName}`"
+      related := [rule.ruleName]
+    }
+  else
+    none
+
+/-- Whether `cinfo` is the `opaque`-looking wrapper `partial def` compiles
+its visible (kernel-checked, dummy-valued) declaration into — distinct from
+a hand-written `opaque` declaration, which never gets the paired
+`Lean.Compiler.mkUnsafeRecName` unsafe-recursive-implementation companion
+`partial def` always does. `ConstantInfo.isPartial` does NOT detect this:
+it only matches a `.defnInfo` whose `safety = .partial`, but `partial def`
+elaborates its VISIBLE declaration as `.opaqueInfo` (`isPartial` false on it
+by construction), not as a `.defnInfo` at all. -/
+def isPartialDefWrapper (env : Environment) (declName : Name) (cinfo : ConstantInfo) : Bool :=
+  (match cinfo with | .opaqueInfo _ => true | _ => false) &&
+    (env.find? (Lean.Compiler.mkUnsafeRecName declName)).isSome
+
+/-- Check 8 (`partialOrUnsafe`) for one `PureCoreRule`. -/
+def checkSinglePartialOrUnsafe
+    (env : Environment)
+    (declName : Name) (modName? : Option Name) (cinfo : ConstantInfo) (rule : PureCoreRule) :
+    Option DoctrineFinding :=
+  if !inScopedPrefixes rule.targetPrefixes rule.allowedPrefixes declName modName? then
+    none
+  else if cinfo.isUnsafe then
+    some {
+      kind := .partialOrUnsafe
+      declaration := declName
+      moduleName := modName?
+      detail := s!"declaration `{declName}` is `unsafe`, violating pure-core rule `{rule.ruleName}`"
+      related := [rule.ruleName]
+    }
+  else if cinfo.isPartial || isPartialDefWrapper env declName cinfo then
+    some {
+      kind := .partialOrUnsafe
+      declaration := declName
+      moduleName := modName?
+      detail := s!"declaration `{declName}` is `partial`, violating pure-core rule `{rule.ruleName}`"
+      related := [rule.ruleName]
+    }
+  else
+    none
+
+/-- The `Lean.Json` boundary operations `impureCoreOp` refuses unconditionally. -/
+def jsonBoundaryConsts : List Name :=
+  [ ``Lean.Json.mkObj, ``Lean.Json.getObjVal?, ``Lean.Json.getObjValAs?, ``Lean.Json.getObjValD ]
+
+/-- Check 9 (`impureCoreOp`) for one `PureCoreRule`, given every constant
+referenced (transitively, by name) in `declName`'s type and value. -/
+def checkSingleImpureCoreOp
+    (declName : Name) (modName? : Option Name) (usedConsts : List Name) (rule : PureCoreRule) :
+    Option DoctrineFinding :=
+  if !inScopedPrefixes rule.targetPrefixes rule.allowedPrefixes declName modName? then
+    none
+  else
+    let ioHit := usedConsts.any (matchesPrefix "IO")
+    let jsonHit := usedConsts.any jsonBoundaryConsts.contains
+    let configuredHit := usedConsts.any (fun c => rule.forbiddenImpureConsts.contains c.toString)
+    -- `s!"..."` always elaborates through the `ToString.toString` class
+    -- projection (`Init.Data.ToString.Macro`'s `macro_rules | `(s! $s) => ...
+    -- (← `(toString))`), including for a literal-only interpolated string —
+    -- so this is a sound (if coarse) elaborated-`Environment` proxy for "used
+    -- ad hoc string interpolation" with no access to the original `Syntax`.
+    let interpHit := usedConsts.contains ``ToString.toString
+    if !(ioHit || jsonHit || configuredHit || interpHit) then
+      none
+    else
+      let reason :=
+        if ioHit then "references `IO`"
+        else if jsonHit then "references a `Lean.Json` boundary operation"
+        else if configuredHit then "references a configured forbidden impure constant"
+        else "uses string interpolation (`s!\"...\"`)"
+      some {
+        kind := .impureCoreOp
+        declaration := declName
+        moduleName := modName?
+        detail := s!"declaration `{declName}` {reason}, violating pure-core rule `{rule.ruleName}`"
+        related := [rule.ruleName]
+      }
+
+/-- Checks 7-9 across all configured `PureCoreRule`s for one declaration. -/
+def checkPureCoreRules
+    (env : Environment)
+    (declName : Name) (modName? : Option Name) (cinfo : ConstantInfo) (cfg : DoctrineConfig) :
+    Array DoctrineFinding :=
+  let usedConsts := cinfo.getUsedConstantsAsSet.toList
+  cfg.pureCoreRules.foldl (init := #[]) fun acc rule =>
+    let acc := match checkSingleExceptStringReturn declName modName? cinfo.type rule with
+      | some f => acc.push f
+      | none => acc
+    let acc := match checkSinglePartialOrUnsafe env declName modName? cinfo rule with
+      | some f => acc.push f
+      | none => acc
+    match checkSingleImpureCoreOp declName modName? usedConsts rule with
+      | some f => acc.push f
+      | none => acc
+
+-- ============================================================================
+-- 8. Check 10: Dead-declaration reachability
+-- ============================================================================
+
+/-- Transitive closure, within `env`, of every constant reachable from
+`seeds` by repeatedly following each visited constant's type- and
+value-referenced constants (`ConstantInfo.getUsedConstantsAsSet`). A seed
+name absent from `env` contributes no edges (fails closed: every real
+target-scoped declaration stays unreached, and is reported, rather than the
+whole rule silently passing). -/
+partial def reachableConstants (env : Environment) (seeds : List Name) : NameSet :=
+  let rec go (frontier : List Name) (visited : NameSet) : NameSet :=
+    match frontier with
+    | [] => visited
+    | n :: rest =>
+      if visited.contains n then
+        go rest visited
+      else
+        let visited := visited.insert n
+        match env.find? n with
+        | some cinfo => go (rest ++ cinfo.getUsedConstantsAsSet.toList) visited
+        | none => go rest visited
+  go seeds {}
+
+/-- Check 10 (`deadDeclaration`) for one `DeadDeclRule` over every
+`(declName, modName?)` candidate already known to be in `cfg.rootPrefixes`
+scope. -/
+def checkDeadDeclRule
+    (env : Environment) (candidates : Array (Name × Option Name)) (rule : DeadDeclRule) :
+    Array DoctrineFinding :=
+  let reached := reachableConstants env (rule.entryDecls.map String.toName)
+  candidates.filterMap fun (declName, modName?) =>
+    if inScopedPrefixes rule.targetPrefixes rule.allowedPrefixes declName modName?
+        && !reached.contains declName then
+      some {
+        kind := .deadDeclaration
+        declaration := declName
+        moduleName := modName?
+        detail := s!"declaration `{declName}` under dead-decl rule `{rule.ruleName}` is not transitively reachable from its entry declaration(s)"
+        related := rule.entryDecls
+      }
+    else
+      none
+
+/-- Check 10 across all configured `DeadDeclRule`s. -/
+def checkDeadDeclRules
+    (env : Environment) (cfg : DoctrineConfig) (candidates : Array (Name × Option Name)) :
+    Array DoctrineFinding :=
+  cfg.deadDeclRules.foldl (init := #[]) fun acc rule =>
+    acc ++ checkDeadDeclRule env candidates rule
+
+-- ============================================================================
+-- 9. Check 11: Alpha-equivalent clones
+-- ============================================================================
+
+/-- Minimum `Expr.sizeWithoutSharing` a `.mdata`-stripped definition value
+must reach to be a "non-trivial" alpha-clone candidate — below this, a
+shared trivial body (e.g. a bare literal) is not meaningful duplicate logic. -/
+def cloneTrivialSizeFloor : Nat := 3
+
+/-- `declName`'s `.mdata`-stripped value when it is an in-scope, non-`Prop`,
+non-trivial `def` under `rule`'s target/allowed scope — `none` otherwise. -/
+def cloneCandidateValue
+    (declName : Name) (modName? : Option Name) (cinfo : ConstantInfo) (rule : CloneRule) :
+    Option Expr :=
+  if !inScopedPrefixes rule.targetPrefixes rule.allowedPrefixes declName modName? then
+    none
+  else
+    match cinfo with
+    | .defnInfo di =>
+      if concludesInProp di.type then
+        none
+      else
+        let norm := stripMData di.value
+        if norm.sizeWithoutSharing > cloneTrivialSizeFloor then some norm else none
+    | _ => none
+
+/-- Check 11 (`alphaClone`) for one `CloneRule`: every distinct pair of
+in-scope non-trivial definitions whose `.mdata`-stripped values are
+alpha-equivalent (`Expr`'s `BEq` instance, `Expr.eqv`, already ignores binder
+display names) is refused — both members of the pair. -/
+def checkCloneRule
+    (candidates : Array (Name × Option Name × ConstantInfo)) (rule : CloneRule) :
+    Array DoctrineFinding :=
+  let normed := candidates.filterMap fun (n, modName?, cinfo) =>
+    (cloneCandidateValue n modName? cinfo rule).map fun norm => (n, modName?, norm)
+  Id.run do
+    let mut findings := #[]
+    for i in [0 : normed.size] do
+      let (n1, mod1, v1) := normed[i]!
+      for j in [i + 1 : normed.size] do
+        let (n2, mod2, v2) := normed[j]!
+        if v1 == v2 then
+          findings := findings.push {
+            kind := .alphaClone
+            declaration := n1
+            moduleName := mod1
+            detail := s!"definition `{n1}` is an alpha-equivalent clone of `{n2}` under clone rule `{rule.ruleName}`"
+            related := [n2.toString, rule.ruleName]
+          }
+          findings := findings.push {
+            kind := .alphaClone
+            declaration := n2
+            moduleName := mod2
+            detail := s!"definition `{n2}` is an alpha-equivalent clone of `{n1}` under clone rule `{rule.ruleName}`"
+            related := [n1.toString, rule.ruleName]
+          }
+    return findings
+
+/-- Check 11 across all configured `CloneRule`s. -/
+def checkCloneRules
+    (cfg : DoctrineConfig) (candidates : Array (Name × Option Name × ConstantInfo)) :
+    Array DoctrineFinding :=
+  cfg.cloneRules.foldl (init := #[]) fun acc rule => acc ++ checkCloneRule candidates rule
+
+-- ============================================================================
+-- 10. Whole-environment check entrypoint
+-- ============================================================================
+
+/-- Inspect a single in-scope declaration with the per-declaration checks
+(1-4 signature/hypothesis discipline, 5 layer discipline, 6 raw-primitive
+fields, 7-9 pure-core discipline). Checks 10 (`deadDeclaration`) and 11
+(`alphaClone`) are whole-environment and run once in `checkEnvironment`. -/
 def inspectDeclaration
     (env : Environment)
     (cfg : DoctrineConfig)
@@ -589,22 +920,34 @@ def inspectDeclaration
     return f1 ++ f2
   let f3 ← checkLayerDiscipline env cfg declName modName? cinfo
   let f4 ← checkRawPrimitiveFields env cfg declName modName?
-  return sigFindings ++ f3 ++ f4
+  let f5 := checkPureCoreRules env declName modName? cinfo cfg
+  return sigFindings ++ f3 ++ f4 ++ f5
 
-/-- Run all 5 TypeDoctrine checks over every in-scope declaration in `env`. -/
+/-- Run all eleven TypeDoctrine checks over every in-scope declaration in
+`env`. Candidates are drawn WITHOUT excluding `unsafe` declarations (unlike
+the pre-pure-core-rules version of this function) because check 8
+(`partialOrUnsafe`) must be able to see `unsafe`/`partial` declarations; this
+is safe because every check remains additionally gated by its own
+rule-scoped `targetPrefixes`, so an unconfigured check (empty rule list)
+never evaluates the newly-admitted declarations. -/
 def checkEnvironment (cfg : DoctrineConfig) (env : Environment) : MetaM DoctrineVerdict := do
   if cfg.rootPrefixes.isEmpty then
     return { checkedDeclarations := 0, findings := #[] }
   let mut checked : Nat := 0
   let mut findings := #[]
-  let candidates := env.constants.toList.filter fun (n, info) =>
-    !info.isUnsafe && isDeclInScope cfg n (declModuleName? env n)
+  let candidates := env.constants.toList.filter fun (n, _info) =>
+    isDeclInScope cfg n (declModuleName? env n)
+  let mut candidateMeta : Array (Name × Option Name × ConstantInfo) := #[]
   for (declName, cinfo) in candidates do
     checked := checked + 1
     let modName? := declModuleName? env declName
+    candidateMeta := candidateMeta.push (declName, modName?, cinfo)
     let declFindings ← inspectDeclaration env cfg declName modName? cinfo
     findings := findings ++ declFindings
-  return { checkedDeclarations := checked, findings }
+  let cloneFindings := checkCloneRules cfg candidateMeta
+  let deadFindings :=
+    checkDeadDeclRules env cfg (candidateMeta.map fun (n, modName?, _) => (n, modName?))
+  return { checkedDeclarations := checked, findings := findings ++ cloneFindings ++ deadFindings }
 
 /-- Run `checkEnvironment` against an imported or elaborated `Environment` in `IO`. -/
 def runCheckEnvironment (cfg : DoctrineConfig) (env : Environment) : IO DoctrineVerdict :=
