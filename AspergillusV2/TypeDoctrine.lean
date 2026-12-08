@@ -553,6 +553,26 @@ private def isTypeSort (env : Environment) (e : Expr) : Bool :=
         | _ => false
   goExpr maxSteps {} e
 
+/-- `dom`, the type of a constructor field, is itself a `Type`-level type (a data field) rather than a
+    proposition (an invariant field). `isTypeSort` answers a different question (is the expression a
+    sort?), so a field type is classified through the result sort of its head constant: `Nat : Type`
+    and `Option α : Type` are data, `Eq a b : Prop` and `n > 0 : Prop` are invariants. Pi-types are
+    classified by their codomain; heads that are not constants (type variables) count as data. -/
+private def isDataFieldType (env : Environment) : Expr → Bool
+  | .mdata _ inner => isDataFieldType env inner
+  | .forallE _ _ body _ => isDataFieldType env body
+  | e =>
+    match e.getAppFn with
+    | .const nm _ =>
+      match env.find? nm with
+      | some ci =>
+        let rec stripArgs : Nat → Expr → Expr
+          | k + 1, .forallE _ _ b _ => stripArgs k b
+          | _, t => t
+        isTypeSort env (stripArgs e.getAppNumArgs ci.type)
+      | none => true
+    | _ => true
+
 private def stripLeadingLambdas : Expr → Expr
   | .lam _ _ body _ => stripLeadingLambdas body
   | .mdata _ inner => stripLeadingLambdas inner
@@ -646,8 +666,9 @@ private def checkInductiveTypeDiscipline (env : Environment) (indName : Name) (i
           let isPrivateCtor := Lean.isPrivateName ctorName
           let rec inspectFields (hasPropRef : Bool) (hasCarrier : Bool) : Expr → (Bool × Bool)
             | .forallE _ dom body _ =>
-              let isPropField := !isTypeSort env dom && dom.hasLooseBVars
-              inspectFields (hasPropRef || isPropField) (hasCarrier || isTypeSort env dom) body
+              let isData := isDataFieldType env dom
+              let isPropField := !isData && dom.hasLooseBVars
+              inspectFields (hasPropRef || isPropField) (hasCarrier || isData) body
             | .mdata _ inner => inspectFields hasPropRef hasCarrier inner
             | _ => (hasPropRef, hasCarrier)
           let (hasPropRef, hasCarrier) := inspectFields false false fieldExpr
@@ -660,7 +681,7 @@ private def checkInductiveTypeDiscipline (env : Environment) (indName : Name) (i
           let rec checkFields (idx : Nat) : Expr → List ViolationKind
             | .forallE binderName dom body _ =>
               let thisViol :=
-                if isTypeSort env dom then
+                if isDataFieldType env dom then
                   match findBannedPrimitive env dom with
                   | .clean => []
                   | .bannedPrimitive prim =>
