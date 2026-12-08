@@ -1,6 +1,7 @@
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.Store
 import AspergillusV2Shell.Doctrine
+import AspergillusV2Shell.Trampoline
 
 /-!
   `AspergillusV2Shell`: Thin imperative shell driving `AspergillusV2` over real
