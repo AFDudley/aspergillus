@@ -120,4 +120,49 @@ theorem topoAux_cycle_nonempty (names done : List NonEmptyText) (rest : List Mod
   | case2 => (injection h with h; rw [← h]; simp)
   | case3 _ _ _ _ _ _ ih1 => exact ih1 remaining h
 
+/-- `a` occurs in `l` strictly before some later occurrence of `b`. -/
+def AppearsBefore (l : List NonEmptyText) (a b : NonEmptyText) : Prop :=
+  ∃ pre mid suf, l = pre ++ a :: (mid ++ b :: suf)
+
+/-- An ordered result extends the modules already placed. -/
+theorem topoAux_ordered_prefix (names done : List NonEmptyText) (rest : List ModuleDeps)
+    (out : List NonEmptyText) (h : topoAux names done rest = .ordered out) :
+    ∃ suf, out = done ++ suf := by
+  fun_induction topoAux names done rest generalizing out with
+  | case1 => exact ⟨[], by simp_all⟩
+  | case2 => simp_all
+  | case3 done r rs x xs hm ih1 =>
+    obtain ⟨suf, hs⟩ := ih1 out h
+    exact ⟨(x :: xs).map (·.module) ++ suf, by rw [hs, List.append_assoc]⟩
+
+/-- Every remaining module comes after each of its in-graph imports. -/
+theorem topoAux_ordered_before (names done : List NonEmptyText) (rest : List ModuleDeps)
+    (out : List NonEmptyText) (h : topoAux names done rest = .ordered out) :
+    ∀ m ∈ rest, ∀ d ∈ m.imports, d ∈ names → AppearsBefore out d m.module := by
+  fun_induction topoAux names done rest generalizing out with
+  | case1 => simp_all
+  | case2 => simp_all
+  | case3 done r rs x xs hm ih1 =>
+    intro m hmem d hd hdn
+    by_cases hp : isReady names done m = true
+    · have hdone : d ∈ done := by
+        have := List.all_eq_true.mp hp d hd
+        simp only [decide_eq_true_eq] at this
+        exact this.resolve_left (fun hn => hn hdn)
+      have hchunk : m.module ∈ (x :: xs).map (·.module) :=
+        List.mem_map.mpr ⟨m, by rw [← hm]; simp [hmem, hp], rfl⟩
+      obtain ⟨suf, hs⟩ := topoAux_ordered_prefix _ _ _ out h
+      obtain ⟨p1, p2, hp12⟩ := List.append_of_mem hdone
+      obtain ⟨q1, q2, hq12⟩ := List.append_of_mem hchunk
+      refine ⟨p1, p2 ++ q1, q2 ++ suf, ?_⟩
+      rw [hs, hp12, hq12]
+      simp
+    · exact ih1 out h m (by simp [hmem, hp]) d hd hdn
+
+/-- A successful order places every module after each of its imports that lies in the graph. -/
+theorem topoOrder_ordered_before (graph : List ModuleDeps) (out : List NonEmptyText)
+    (h : topoOrder graph = .ordered out) :
+    ∀ m ∈ graph, ∀ d ∈ m.imports, d ∈ graph.map (·.module) → AppearsBefore out d m.module :=
+  topoAux_ordered_before _ _ _ out h
+
 end AspergillusV2.Mend

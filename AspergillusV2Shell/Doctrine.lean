@@ -4,6 +4,7 @@ import Lake.Load.Toml
 import Lake.Config.Glob
 import Lake.Toml.Decode
 import AspergillusV2.TypeDoctrine
+import AspergillusV2.ProofQuality
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Domain
 import AspergillusV2Shell.ExternalTool
@@ -447,7 +448,7 @@ def runDoctrineCheck : ShellM CheckOutcome := do
     let prodSafetyViols := checkProdSafety env bg.shellAndExeModules
     let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
-    let evalViolsNested ← bg.pureModules.mapM fun (modNE : NonEmptyText) => do
+    let pureSourceFacts ← bg.pureModules.mapM fun (modNE : NonEmptyText) => do
       let rel : String := match disc.modToRelPath.get? modNE.raw with
         | some r => r
         | none   => moduleRelPathIn disc.pkgSrcDirNorm modNE.raw
@@ -455,12 +456,14 @@ def runDoctrineCheck : ShellM CheckOutcome := do
       let src ← tryShellIO "lean-parse: " envRemedy (IO.FS.readFile fullPath)
       let inputCtx := Lean.Parser.mkInputContext src rel
       let (_, initSt, _) ← tryShellIO "lean-parse: " envRemedy (Lean.Parser.parseHeader inputCtx)
-      pure (checkPureSourceCommands env modNE.raw.toName inputCtx initSt)
-    let evalViols := evalViolsNested.flatten
+      pure (extractPureSourceFacts env modNE inputCtx initSt)
+    let evalViols := (pureSourceFacts.map (·.violations)).flatten
+    let simpGrindMods := (pureSourceFacts.map (·.simpGrindModules)).flatten
+    let proofQualityViols := AspergillusV2.ProofQuality.checkProofQuality env bg.pureModules simpGrindMods
 
     let allViolations :=
       bg.violations ++ shellProcViols ++ prodSafetyViols ++ evalViols ++
-      conceptViols ++ rep.violations
+      conceptViols ++ rep.violations ++ proofQualityViols
 
     if !allViolations.isEmpty then
       return .violations allViolations

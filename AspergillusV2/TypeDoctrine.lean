@@ -37,15 +37,6 @@ open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
 
-private theorem prefix_append_ne_empty (pfx s : String) (h : pfx ≠ "") : pfx ++ s ≠ "" := by
-  intro heq
-  have hsz := congrArg String.utf8ByteSize heq
-  simp [String.utf8ByteSize_append] at hsz
-  exact h hsz.1
-
-private def renderNonEmpty (pfx s : String) (h : pfx ≠ "" := by decide) : NonEmptyText :=
-  NonEmptyText.ofLiteral (pfx ++ s) (prefix_append_ne_empty pfx s h)
-
 /-- Closed diagnostic tag for every `TypeDoctrine` refusal class. -/
 inductive ViolationTag where
   | sorryInDeclaration
@@ -64,6 +55,14 @@ inductive ViolationTag where
   | weakBuildOption
   | invalidBuildGraph
   | invalidConceptDocstring
+  -- Software-proof quality classes (`docs/writing-proofs.md`), detected by `AspergillusV2.ProofQuality`.
+  | reexportWrapperTheorem
+  | trivialCasesRflRestatement
+  | echoingOrHardcodedNegationHyp
+  | duplicatedPrivateHelperLemma
+  | rawScalarIfChain
+  | anonymousNestedConjProp
+  | manualBitBlastOrMissingSimpApi
   deriving Repr, BEq, DecidableEq
 
 namespace ViolationTag
@@ -85,8 +84,15 @@ def code : ViolationTag → String
   | .weakBuildOption          => "weakBuildOption"
   | .invalidBuildGraph        => "invalidBuildGraph"
   | .invalidConceptDocstring  => "invalidConceptDocstring"
+  | .reexportWrapperTheorem          => "reexportWrapperTheorem"
+  | .trivialCasesRflRestatement      => "trivialCasesRflRestatement"
+  | .echoingOrHardcodedNegationHyp   => "echoingOrHardcodedNegationHyp"
+  | .duplicatedPrivateHelperLemma    => "duplicatedPrivateHelperLemma"
+  | .rawScalarIfChain                => "rawScalarIfChain"
+  | .anonymousNestedConjProp         => "anonymousNestedConjProp"
+  | .manualBitBlastOrMissingSimpApi  => "manualBitBlastOrMissingSimpApi"
 
-def allViolationTags : List ViolationTag := [
+def all : List ViolationTag := [
   .sorryInDeclaration,
   .unsafeInPureCore,
   .nonStandardAxiom,
@@ -102,8 +108,22 @@ def allViolationTags : List ViolationTag := [
   .evalInPureSource,
   .weakBuildOption,
   .invalidBuildGraph,
-  .invalidConceptDocstring
+  .invalidConceptDocstring,
+  .reexportWrapperTheorem,
+  .trivialCasesRflRestatement,
+  .echoingOrHardcodedNegationHyp,
+  .duplicatedPrivateHelperLemma,
+  .rawScalarIfChain,
+  .anonymousNestedConjProp,
+  .manualBitBlastOrMissingSimpApi
 ]
+
+theorem mem_all (t : ViolationTag) : t ∈ all := by cases t <;> simp [all]
+
+theorem all_nodup : all.Nodup := by decide
+
+theorem code_injective (a b : ViolationTag) (h : a.code = b.code) : a = b := by
+  cases a <;> cases b <;> simp_all [code]
 
 end ViolationTag
 
@@ -121,14 +141,14 @@ def render (v : ViolationKind) : String :=
 
 end ViolationKind
 
-private def mkViol (tag : ViolationTag) (target : String) (detail : String) : ViolationKind :=
+def mkViol (tag : ViolationTag) (target : String) (detail : String) : ViolationKind :=
   { tag    := tag
     target := match NonEmptyText.parse target with
       | .ok ne => ne
-      | .error _ => renderNonEmpty "<target>:" target
+      | .error _ => NonEmptyText.prependLiteral "<target>:" target
     detail := match NonEmptyText.parse detail with
       | .ok ne => ne
-      | .error _ => renderNonEmpty "violation: " detail }
+      | .error _ => NonEmptyText.prependLiteral "violation: " detail }
 
 /-- One decoded Lean option key/value pair from Lake's TOML config. -/
 structure DecodedLeanOption where
@@ -805,7 +825,7 @@ def checkEnvironment (env : Environment) (domainPureMods : List NonEmptyText)
           | none => false
         let nameNE := match NonEmptyText.parse nm.toString with
           | .ok ne => ne
-          | .error _ => renderNonEmpty "<decl>:" nm.toString
+          | .error _ => NonEmptyText.prependLiteral "<decl>:" nm.toString
         let decls' := nameNE :: decls
         let usedSet := ci.getUsedConstantsAsSet
         let sorryViols :=
@@ -909,32 +929,53 @@ private def isAllowedPureCommandKind (k : SyntaxNodeKind) : Bool :=
   k == ``Lean.Parser.Command.mutual ||
   k == ``Lean.Parser.Command.eoi
 
+/-- The command declares (or attaches) a `@[simp]`/`@[grind]` attribute, read off the parsed
+    `Lean.Syntax` (no text matching). Under `loadExts := false` the `simp`/`grind` attribute syntaxes
+    are not registered, so they parse as `Attr.simple` with the attribute name as identifier; with
+    extensions loaded they parse as `Attr.simp`/`Attr.grind`. -/
+def declaresSimpOrGrind (cmd : Syntax) : Bool :=
+  (cmd.find? fun s =>
+    s.isOfKind ``Lean.Parser.Attr.simp || s.isOfKind ``Lean.Parser.Attr.grind ||
+    (s.isOfKind ``Lean.Parser.Attr.simple &&
+      ((s.getArg 0).getId == `simp || (s.getArg 0).getId == `grind))).isSome
+
+/-- Everything learned about one pure module from a single `Lean.Parser.parseCommand` pass. -/
+structure PureSourceFacts where
+  violations       : List ViolationKind
+  /-- The module itself when its source declares a `@[simp]`/`@[grind]` lemma, else empty. -/
+  simpGrindModules : List NonEmptyText
+
 /-- Inspect every top-level command in a pure-library `.lean` source file using Lean's real parser
-    (`Lean.Parser.parseCommand`) against the closed pure command allowlist.
+    (`Lean.Parser.parseCommand`): the closed pure command allowlist, and whether the module declares
+    `@[simp]`/`@[grind]` lemmas (needed by `ProofQuality` because `loadExts := false` environments
+    carry no simp/grind extension state).
     Terminates structurally on remaining input bytes (zero arbitrary fuel). -/
-def checkPureSourceCommands (env : Environment) (modName : Name)
+def extractPureSourceFacts (env : Environment) (modName : NonEmptyText)
     (inputCtx : Lean.Parser.InputContext) (initState : Lean.Parser.ModuleParserState) :
-    List ViolationKind :=
+    PureSourceFacts :=
   let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
   let totalBytes := inputCtx.inputString.utf8ByteSize
-  let rec go (st : Lean.Parser.ModuleParserState) (acc : List ViolationKind) : List ViolationKind :=
+  let rec go (st : Lean.Parser.ModuleParserState) (acc : List ViolationKind) (api : Bool) :
+      List ViolationKind × Bool :=
     if _hlt : st.pos.byteIdx < totalBytes then
       let (cmd, st', _) := Lean.Parser.parseCommand inputCtx pmctx st {}
       let acc1 :=
         if !isAllowedPureCommandKind cmd.getKind then
-          mkViol .evalInPureSource modName.toString
+          mkViol .evalInPureSource modName.raw
             s!"disallowed command '{cmd.getKind}' in pure module (only pure declarations and scoping allowed)" :: acc
         else acc
+      let api1 := api || declaresSimpOrGrind cmd
       if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
-        go st' acc1
+        go st' acc1 api1
       else
-        if cmd.getKind == ``Lean.Parser.Command.eoi then acc1
-        else mkViol .evalInPureSource modName.toString s!"Lean parser stalled at byte {st.pos.byteIdx}" :: acc1
+        if cmd.getKind == ``Lean.Parser.Command.eoi then (acc1, api1)
+        else (mkViol .evalInPureSource modName.raw s!"Lean parser stalled at byte {st.pos.byteIdx}" :: acc1, api1)
     else
-      acc
+      (acc, api)
   termination_by totalBytes - st.pos.byteIdx
   decreasing_by omega
-  (go initState []).reverse
+  let (viols, api) := go initState [] false
+  { violations := viols.reverse, simpGrindModules := if api then [modName] else [] }
 
 /-! ### Section 5: Strict 1-to-1 `/-- Concept: ... -/` Docstring Extraction -/
 

@@ -6,7 +6,6 @@ import AspergillusV2.Types.Values.Span
   `Core/Classify`. `classify` is pure and total. Lean's message `kind` decides first because it
   does not depend on wording; where Lean names no kind (`[anonymous]`, modelled as
   `OptionalText.absent`) the message text decides, compared without case.
-  Real `lean --json` samples (v4.29.0, v4.35.0) are exercised in `Tests/CertMendTest.lean`.
 -/
 
 namespace AspergillusV2.Mend
@@ -94,14 +93,33 @@ private inductive KindClass where
   | named (c : ErrorClass)
   | unnamed
 
+/-- The message kinds Lean names that decide a class before the text does. -/
+private inductive KnownKind where
+  | unknownIdentifier
+  | heartbeat
+  | unsolvedGoals
+  | synthInstanceFailed
+
+private def KnownKind.wire : KnownKind → String
+  | .unknownIdentifier => "lean.unknownIdentifier._namedError"
+  | .heartbeat => "runtime.maxHeartbeats"
+  | .unsolvedGoals => "Tactic.unsolvedGoals"
+  | .synthInstanceFailed => "lean.synthInstanceFailed._namedError"
+
+private def KnownKind.all : List KnownKind :=
+  [.unknownIdentifier, .heartbeat, .unsolvedGoals, .synthInstanceFailed]
+
+private def KnownKind.ofWire (kind : String) : Option KnownKind :=
+  KnownKind.all.find? fun k => k.wire == kind
+
 private def classOfKind (kind : String) (text : String) : KindClass :=
-  match kind with
-  | "lean.unknownIdentifier._namedError" => .named .unknownIdentifier
-  | "runtime.maxHeartbeats" => .named .heartbeat
-  | "Tactic.unsolvedGoals" => .named .unsolvedGoals
-  | "lean.synthInstanceFailed._namedError" =>
+  match KnownKind.ofWire kind with
+  | some .unknownIdentifier => .named .unknownIdentifier
+  | some .heartbeat => .named .heartbeat
+  | some .unsolvedGoals => .named .unsolvedGoals
+  | some .synthInstanceFailed =>
     if has text "Decidable" then .named .missingDecidable else .named .unknown
-  | _ => .unnamed
+  | none => .unnamed
 
 /-- The class from the message text, in precedence order. -/
 def classOfText (t : String) : ErrorClass :=
@@ -133,17 +151,17 @@ def classify (d : Diagnostic) : ErrorClass :=
 @[simp] theorem classify_unknownIdentifier_kind (d : Diagnostic) (k : NonEmptyText)
     (hk : d.kind = .present k) (h : k.raw = "lean.unknownIdentifier._namedError") :
     classify d = .unknownIdentifier := by
-  simp [classify, hk, h, classOfKind]
+  simp [classify, hk, h, classOfKind, KnownKind.ofWire, KnownKind.all, KnownKind.wire]
 
 @[simp] theorem classify_heartbeat_kind (d : Diagnostic) (k : NonEmptyText)
     (hk : d.kind = .present k) (h : k.raw = "runtime.maxHeartbeats") :
     classify d = .heartbeat := by
-  simp [classify, hk, h, classOfKind]
+  simp [classify, hk, h, classOfKind, KnownKind.ofWire, KnownKind.all, KnownKind.wire]
 
 @[simp] theorem classify_unsolvedGoals_kind (d : Diagnostic) (k : NonEmptyText)
     (hk : d.kind = .present k) (h : k.raw = "Tactic.unsolvedGoals") :
     classify d = .unsolvedGoals := by
-  simp [classify, hk, h, classOfKind]
+  simp [classify, hk, h, classOfKind, KnownKind.ofWire, KnownKind.all, KnownKind.wire]
 
 /-- An absent kind is classified by text alone. -/
 @[simp] theorem classify_absent (d : Diagnostic) (hk : d.kind = .absent) :

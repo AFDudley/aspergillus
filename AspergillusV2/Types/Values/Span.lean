@@ -56,13 +56,27 @@ instance (outer inner : ByteSpan) : Decidable (outer.contains inner) := by
 @[simp] theorem start_empty (pos : Nat) : (empty pos).start = pos := rfl
 @[simp] theorem stop_empty (pos : Nat) : (empty pos).stop = pos := rfl
 
-@[simp] theorem parse_ok (start stop : Nat) (h : start ≤ stop) :
-    parse start stop = .ok (ofProof start stop h) := by
-  simp [parse, ofProof, h]
+/-- Parsing yields exactly the span with the given endpoints. -/
+@[simp] theorem parse_eq_ok_iff (start stop : Nat) (s : ByteSpan) :
+    parse start stop = .ok s ↔ s.start = start ∧ s.stop = stop := by
+  constructor
+  · intro h
+    unfold parse at h
+    split at h
+    · injection h with h; subst h; exact ⟨rfl, rfl⟩
+    · cases h
+  · rintro ⟨rfl, rfl⟩
+    cases s
+    simp [parse, *]
 
-theorem parse_error (start stop : Nat) (h : ¬ start ≤ stop) :
-    ∃ e, parse start stop = .error e := by
-  simp [parse, h]
+/-- Parsing succeeds exactly on well-ordered endpoints. -/
+@[simp] theorem parse_isOk_iff (start stop : Nat) : (parse start stop).isOk = true ↔ start ≤ stop := by
+  unfold parse
+  split
+  · simp_all [Except.isOk, Except.toBool]
+  · rename_i h
+    simp only [Except.isOk, Except.toBool, Bool.false_eq_true, false_iff]
+    omega
 
 @[simp] theorem length_eq (s : ByteSpan) : s.length = s.stop - s.start := rfl
 

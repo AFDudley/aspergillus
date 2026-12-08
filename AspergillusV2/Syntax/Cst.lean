@@ -165,13 +165,13 @@ inductive SpecGap where
 def SpecGap.classify (accepts : CstNode → Bool) (deleted : CstNode) : SpecGap :=
   if accepts deleted then .removableBloat else .missingSpecClause
 
-@[simp] theorem SpecGap.classify_of_accepts (accepts : CstNode → Bool) (t : CstNode)
-    (h : accepts t = true) : SpecGap.classify accepts t = .removableBloat := by
-  simp [SpecGap.classify, h]
+@[simp] theorem SpecGap.classify_eq_removableBloat (accepts : CstNode → Bool) (t : CstNode) :
+    SpecGap.classify accepts t = .removableBloat ↔ accepts t = true := by
+  cases h : accepts t <;> simp [SpecGap.classify, h]
 
-@[simp] theorem SpecGap.classify_of_rejects (accepts : CstNode → Bool) (t : CstNode)
-    (h : accepts t = false) : SpecGap.classify accepts t = .missingSpecClause := by
-  simp [SpecGap.classify, h]
+@[simp] theorem SpecGap.classify_eq_missingSpecClause (accepts : CstNode → Bool) (t : CstNode) :
+    SpecGap.classify accepts t = .missingSpecClause ↔ accepts t = false := by
+  cases h : accepts t <;> simp [SpecGap.classify, h]
 
 mutual
   /-- Every non-root child-index path, outermost subtrees first. -/
