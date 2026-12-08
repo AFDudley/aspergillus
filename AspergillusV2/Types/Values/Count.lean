@@ -22,9 +22,11 @@ def parse (n : Nat) : Except String FiniteCount :=
 def ofLiteral (n : Nat) (h : n < UInt64.size := by decide) : FiniteCount :=
   ⟨n, h⟩
 
-@[simp] theorem parse_val (n : Nat) (h : n < UInt64.size) :
-    (parse n).toOption.map FiniteCount.val = some n := by
-  simp [parse, h, Except.toOption]
+@[simp] theorem parse_eq_ok_iff (n : Nat) (c : FiniteCount) :
+    parse n = .ok c ↔ c.val = n := by
+  rcases c with ⟨v, hv⟩
+  unfold parse
+  split <;> simp_all <;> omega
 
 @[simp] theorem ofLiteral_val (n : Nat) (h : n < UInt64.size := by decide) :
     (ofLiteral n h).val = n := rfl
