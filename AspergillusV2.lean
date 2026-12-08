@@ -4,6 +4,7 @@ import AspergillusV2.Types.LawfulText
 import AspergillusV2.Types.Values.Span
 import AspergillusV2.Types.Domain
 import AspergillusV2.TypeDoctrine
+import AspergillusV2.ProofQuality
 import AspergillusV2.Syntax.Edit
 import AspergillusV2.Syntax.Cst
 import AspergillusV2.Certificate
