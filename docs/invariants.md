@@ -42,17 +42,17 @@ type and proof invariants now and wire into CLI verbs in Slices 1–2.
 - **INV-ARCH-02** (`machine-clause`, rung: `Construction`):
   No pure core executes a side-effect (`IO`, `EIO`, `BaseIO`, `EST`, `Init.Util.*`, `Init.System.*`, `unsafe`, local `@[extern]`/`@[implemented_by]`).
 - **INV-ARCH-03** (`machine-clause`, rung: `Construction`):
-  No domain `structure` or `inductive` field outside `*.Types.Values.*` carries a raw primitive (`String`, `Nat`, `Bool`, `Option`, fixed-width integers); every value wrapper in `*.Types.Values.*` uses `private mk ::` with a non-trivial `Prop` invariant.
+  No domain `structure` or `inductive` field, value parameter or index outside `*.Types.Values.*` carries a raw primitive (`String`, `Nat`, `Bool`, `Option`, `ByteArray`, `FloatArray`, `String.Pos.Raw`, fixed-width integers); every value wrapper in `*.Types.Values.*` uses `private mk ::` and gives every carrier field a non-trivial `Prop` invariant that mentions it (`True`, `a = a`, `a ≤ a`, `a < a + 1`, `P ∧ True`, `P ∨ ¬P`, and helper defs unfolding to them, are trivial).
 - **INV-ARCH-04** (`machine-clause`, rung: `Construction`):
-  Every external tool invocation (`IO.Process.*`, `Lean.findSysroot`) is confined strictly to `AspergillusV2Shell.ExternalTool` over the closed `ExternalTool` sum with an explicit `ExitPolicy`.
+  Every external tool invocation (`IO.Process.*`, `Lean.findSysroot`) is confined strictly to `AspergillusV2Shell.ExternalTool` over the closed `ExternalTool` sum with an explicit `ExitPolicy`; the confinement is transitive (a shell/exe declaration reaching a spawn primitive through `Lake.*`/`Lean.*` is refused) and shell/exe modules declare no local `@[extern]`/`@[implemented_by]`.
 - **INV-ARCH-05** (`machine-clause`, rung: `Construction`):
-  Zero `partial`, zero `sorry`, zero `unsafe`, zero `!`/`getD`/`panic*`/`pathExists` escape hatches in any production library or executable.
+  Zero `partial`, zero `sorry`, zero `unsafe`, zero escape hatches in any production library or executable: any constant whose last name component contains `!`, `getD`/`headD`/`getLastD`/`getDM`, `panic*`/`outOfBounds`, `pathExists`.
 - **INV-ARCH-06** (`machine-clause`, rung: `Construction + Proof`):
   Zero arbitrary hardcoded fuel constants (e.g., `exprFuel := 256`) in pure checkers or traversals; every recursion terminates structurally on AST/`Expr`/`List` structure or by well-founded measure (`termination_by`).
 - **INV-ARCH-07** (`machine-clause`, rung: `Construction + Proof`):
   `aspergillus --help` text and CLI parsing share one derived closed token table (`allSubcommands`, `allGlobalFlags` with kernel completeness proofs); unknown leading tokens are proved rejected.
 - **INV-ARCH-08** (`machine-clause`, rung: `Check`):
-  Build-graph verification rejects `lakefile.lean`, weak compiler options, missing `lean-toolchain`, stale `.olean` artifacts (via `lake --no-build --rehash build`), and `.setup.json` option mismatches fail-closed.
+  Build-graph verification rejects `lakefile.lean`, weak compiler options (including `-Dweak.…` overrides of `autoImplicit`, `relaxedAutoImplicit`, `warningAsError`), missing `lean-toolchain`, stale `.olean` artifacts (via `lake --no-build --rehash build`), and `.setup.json` option mismatches fail-closed.
 
 ## 4. Four Logical System Pillars (`process.md` §3.1)
 

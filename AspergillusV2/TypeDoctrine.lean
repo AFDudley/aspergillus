@@ -19,14 +19,15 @@ import AspergillusV2.Types.Domain
        (catching `dbgTrace`, `dbgTraceIfShared`, `dbgSleep`, `dbgStackTrace`, `unsafeIO`,
        `unsafeBaseIO`, and local `@[implemented_by]`/`@[extern]` as a single structural class).
     3. Structural escape-hatch ban across all production libraries & executables: any constant
-       whose last name component ends with `!` (`head!`, `get!`, `getElem!`, `pos!`, ...) or
-       equals `getD` (`Option.getD`, `List.getD`, `Array.getD`, ...), plus `panic`/`panicCore`/
-       `panicWithPosWithDecl`/`System.FilePath.pathExists`.
+       whose last name component contains `!` (`head!`, `get!Internal`, `getElem!`, `panic!`, ...)
+       or equals `getD`, plus `panic`/`panicCore`/`panicWithPos`/`panicWithPosWithDecl`/
+       `outOfBounds`/`List.headD`/`List.getLastD`/`Option.getDM`/`System.FilePath.pathExists`.
     4. Pure source command allowlist via `Lean.Parser.parseCommand` with structural termination on
-       remaining bytes (catching `#eval`, `#eval!`, `#guard`, `run_cmd`, `run_elab`, `run_meta`,
-       `set_option`, `elab`, `macro`, `syntax` as a single class).
-    5. Decidable structural value-wrapper check in `*.Types.Values` (`private mk` + at least one
-       `Prop` invariant field referencing the carrier).
+       remaining bytes: `Command.in` wrappers are allowlisted recursively, an `eoi` before true end
+       of file is refused, and a lexical scan (comment/string aware) refuses every `#…` command and
+       `run_cmd`/`run_meta`/`run_elab` even where parser error recovery swallowed them.
+    5. Decidable structural value-wrapper check in `*.Types.Values` (`private mk` + every carrier
+       field referenced by a non-trivial `Prop` invariant field, helper defs unfolded).
     6. Strict 1-to-1 `/-- Concept: ... -/` docstring extraction from `Lean.Environment`.
 -/
 
@@ -123,7 +124,7 @@ theorem mem_all (t : ViolationTag) : t ∈ all := by cases t <;> simp [all]
 theorem all_nodup : all.Nodup := by decide
 
 theorem code_injective (a b : ViolationTag) (h : a.code = b.code) : a = b := by
-  cases a <;> cases b <;> simp_all [code]
+  cases a <;> cases b <;> first | rfl | (exfalso; revert h; decide)
 
 end ViolationTag
 
@@ -213,26 +214,44 @@ structure DoctrineReport where
 
 /-! ### Section 1: Closed Build-Graph & Option Verification (Lake-decoded, zero hand-rolled TOML) -/
 
+/-- Split a Lean option name (optionally written as the CLI flag `-Dname`) into its canonical name
+    and whether it was addressed through the `weak.` namespace. Lean applies `weak.` options after
+    `leanOptions` and does not record them in `.setup.json`, so they must be refused outright. -/
+private def splitOptionName (raw : String) : String × Bool :=
+  let flagless := if raw.startsWith "-D" then (raw.drop 2).toString else raw
+  let segments := flagless.splitOn "."
+  let canonical := segments.dropWhile (· == "weak")
+  (".".intercalate canonical, canonical.length < segments.length)
+
+/-- The value each strict option must keep (`INV-ARCH-08`). -/
+private def strictOptionValue (name : String) : Option String :=
+  if name == "autoImplicit" || name == "relaxedAutoImplicit" then some "false"
+  else if name == "warningAsError" then some "true"
+  else none
+
+/-- Why setting `key := value` weakens the build, if it does. -/
+private def weakeningReason (key value : String) : Option String :=
+  let (name, weakPrefixed) := splitOptionName key
+  match strictOptionValue name with
+  | none => none
+  | some required =>
+    if weakPrefixed then some s!"{name} overridden through the `weak.` namespace (forbidden)"
+    else if value != required then some s!"{name} weakened to '{value}' (must be {required})"
+    else none
+
 private def checkLeanArgsWeakening (scope : String) (args : List NonEmptyText) : List ViolationKind :=
-  args.foldl (init := []) fun acc arg =>
-    let s := arg.raw
-    if s == "-DautoImplicit=true" || s == "autoImplicit=true" then
-      mkViol .weakBuildOption scope s!"forbidden Lean CLI option weakening: {s}" :: acc
-    else if s == "-DrelaxedAutoImplicit=true" || s == "relaxedAutoImplicit=true" then
-      mkViol .weakBuildOption scope s!"forbidden Lean CLI option weakening: {s}" :: acc
-    else if s == "-DwarningAsError=false" || s == "warningAsError=false" then
-      mkViol .weakBuildOption scope s!"forbidden Lean CLI option weakening: {s}" :: acc
-    else acc
+  args.filterMap fun arg =>
+    let (key, value) :=
+      match arg.raw.splitOn "=" with
+      | k :: v => (k, "=".intercalate v)
+      | [] => (arg.raw, "")
+    (weakeningReason key value).map fun why =>
+      mkViol .weakBuildOption scope s!"forbidden Lean CLI option weakening: {arg.raw} ({why})"
 
 private def checkTargetOptionsWeakening (scope : String) (opts : List DecodedLeanOption) : List ViolationKind :=
-  opts.foldl (init := []) fun acc opt =>
-    if opt.key.raw == "autoImplicit" && opt.value.raw != "false" then
-      mkViol .weakBuildOption scope s!"{opt.key.raw} weakened to '{opt.value.raw}' (must be false)" :: acc
-    else if opt.key.raw == "relaxedAutoImplicit" && opt.value.raw != "false" then
-      mkViol .weakBuildOption scope s!"{opt.key.raw} weakened to '{opt.value.raw}' (must be false)" :: acc
-    else if opt.key.raw == "warningAsError" && opt.value.raw != "true" then
-      mkViol .weakBuildOption scope s!"{opt.key.raw} weakened to '{opt.value.raw}' (must be true)" :: acc
-    else acc
+  opts.filterMap fun opt =>
+    (weakeningReason opt.key.raw opt.value.raw).map fun why =>
+      mkViol .weakBuildOption scope s!"leanOptions {opt.key.raw}: {why}"
 
 private def checkRequiredPkgOption (opts : List DecodedLeanOption) (k expected : String) : List ViolationKind :=
   let matching := opts.filter (fun o => o.key.raw == k)
@@ -249,6 +268,8 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
     checkRequiredPkgOption snap.pkgLeanOptions "autoImplicit" "false" ++
     checkRequiredPkgOption snap.pkgLeanOptions "relaxedAutoImplicit" "false" ++
     checkRequiredPkgOption snap.pkgLeanOptions "warningAsError" "true" ++
+    checkTargetOptionsWeakening "lakefile.toml [package]"
+      (snap.pkgLeanOptions.filter fun o => (splitOptionName o.key.raw).2) ++
     checkLeanArgsWeakening "lakefile.toml [package]" (snap.pkgMoreLeanArgs ++ snap.pkgWeakLeanArgs)
   let libOptViols := snap.libs.foldl (init := []) fun acc l =>
     acc ++ checkTargetOptionsWeakening s!"[[lean_lib]] {l.name.raw}" l.leanOptions
@@ -317,26 +338,20 @@ private def envModuleImports (env : Environment) (modName : Name) : Option (List
       some (env.header.moduleData[idx].imports.toList.map (·.module))
     else none
 
-/-- Compute the transitive closure of local (non-stdlib) modules imported by `seeds` in `env`.
-    Uses exact cardinality of `env.header.moduleNames` as pigeonhole termination bound. -/
+/-- Transitive closure of the local (non-stdlib) modules imported by `seeds` in `env`.
+    `Environment.header.moduleNames` lists every module after all of its imports (import
+    post-order), so a single pass from the last module to the first sees every importer before
+    its imports: the closure is exact, with no fuel and no partial result. -/
 private def transitiveLocalModules (env : Environment) (seeds : List Name) : NameSet :=
   let initSet := seeds.foldl (fun s n => s.insert n) ({} : NameSet)
-  let rec go (rem : Nat) (visited : NameSet) : List Name → NameSet
-    | [] => visited
-    | cur :: queue =>
-      match rem with
-      | 0 => visited
-      | r + 1 =>
-        let imps := match envModuleImports env cur with
-          | some xs => xs
-          | none => []
-        let (vis', next) := imps.foldl (init := (visited, queue)) fun (v, q) imp =>
-          if isStdlibOrCoreModule imp || v.contains imp then (v, q)
-          else (v.insert imp, imp :: q)
-        go r vis' next
-  go (env.header.moduleNames.size + seeds.length + 1) initSet seeds
+  (env.header.moduleNames.zip env.header.moduleData).reverse.foldl (init := initSet) fun visited (mn, data) =>
+    if visited.contains mn then
+      data.imports.foldl (init := visited) fun v imp =>
+        if isStdlibOrCoreModule imp.module then v else v.insert imp.module
+    else visited
 
-private def dedupNonEmpty (xs : List NonEmptyText) : List NonEmptyText :=
+/-- Order-preserving deduplication of non-empty texts. -/
+def dedupNonEmpty (xs : List NonEmptyText) : List NonEmptyText :=
   (xs.foldl (init := (({} : Std.HashSet String), ([] : List NonEmptyText))) fun (seen, acc) x =>
     if seen.contains x.raw then (seen, acc)
     else (seen.insert x.raw, x :: acc)).2.reverse
@@ -350,7 +365,7 @@ private def dedupNonEmpty (xs : List NonEmptyText) : List NonEmptyText :=
     - Enforces `INV-ARCH-01`: no pure module may import any shell module (or `Lake.*`), and no
       domain pure module may import `Lean.*`. -/
 def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment) : BuildGraphReport :=
-  let baseViols := checkBuildGraphSnapshot snap
+  -- Precondition: the caller already ran `checkBuildGraphSnapshot snap` and refused on violations.
   let isShellLib (l : LibTargetSnapshot) : Bool :=
     match snap.shellLib with
     | .named s => l.name == s
@@ -439,17 +454,22 @@ def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment) : B
     inspectionPureModules := inspMods
     shellAndExeModules    := shellAndExeMods
     authorizedToolModules := authorizedToolMods
-    violations            := baseViols ++ importViols }
+    violations            := importViols }
 
 /-! ### Section 3: Structural Kernel Purity, Escape-Hatch, and Type-Discipline Checks -/
 
-private def moduleNameOf (env : Environment) (n : Name) : Option Name :=
+/-- Name of the module that defines `n` in `env`, if it is an imported constant. -/
+def moduleNameOf (env : Environment) (n : Name) : Option Name :=
   match env.getModuleIdxFor? n with
   | some idx =>
     if h : idx.toNat < env.header.moduleNames.size then
       some env.header.moduleNames[idx.toNat]
     else none
   | none => none
+
+/-- Fold over every constant of `env` (imported and local) without materialising a list. -/
+def foldConstants {β : Type} (env : Environment) (init : β) (f : β → Name → ConstantInfo → β) : β :=
+  env.constants.fold f init
 
 private def isInModuleSet (env : Environment) (mods : Std.HashSet String) (n : Name) : Bool :=
   match moduleNameOf env n with
@@ -507,6 +527,7 @@ private def isForbiddenJson (n : Name) : Bool :=
 private def isBannedDomainPrimitive (n : Name) : Bool :=
   n == ``String || n == ``Nat || n == ``Bool || n == ``Option ||
   n == ``Int || n == ``Char || n == ``Float || n == ``Substring ||
+  n == ``ByteArray || n == ``FloatArray || n == ``String.Pos.Raw ||
   n == ``UInt8 || n == ``UInt16 || n == ``UInt32 || n == ``UInt64 || n == ``USize ||
   n == ``Int8 || n == ``Int16 || n == ``Int32 || n == ``Int64 || n == ``ISize
 
@@ -516,22 +537,38 @@ private def isProcessSpawnConst (n : Name) : Bool :=
   s.startsWith "IO.Process.Child." || s == "Lean.findSysroot"
 
 /-- Structural escape-hatch / fallback / panic ban across ALL production code:
-    - Any constant whose last component ends with `!` (`head!`, `get!`, `getElem!`, `pos!`, `panic!`, ...)
-    - Any constant whose last component is `getD` (`Option.getD`, `List.getD`, `Array.getD`, `HashMap.getD`, ...)
-    - `panic`, `panicCore`, `panicWithPosWithDecl`, `System.FilePath.pathExists`. -/
+    - Any constant whose last component contains `!` (`head!`, `get!`, `get!Internal`, `getElem!`,
+      `pos!`, `panic!`, `unreachable!`, `assert!`, ...) — one class, not a list of spellings.
+    - Any constant whose last component is `getD` (`Option.getD`, `List.getD`, `Array.getD`, ...)
+      and its siblings `List.headD`, `List.getLastD`, `Option.getDM`.
+    - `panic`, `panicCore`, `panicWithPos`, `panicWithPosWithDecl`, `outOfBounds`,
+      `System.FilePath.pathExists`. -/
 private def isForbiddenEscapeHatch (n : Name) : Bool :=
   n == ``System.FilePath.pathExists ||
   n == ``panic ||
   n == ``panicCore ||
+  n == ``panicWithPos ||
   n == ``panicWithPosWithDecl ||
+  n == `outOfBounds ||
+  n == `List.headD ||
+  n == `List.getLastD ||
+  n == `Option.getDM ||
   match n with
-  | .str _ last => last.endsWith "!" || last == "getD"
+  | .str _ last => last.contains '!' || last == "getD"
   | _ => false
+
+/-- Number of constants in `env` (bounds every definition-unfolding chain exactly). -/
+private def constantCount (env : Environment) : Nat :=
+  env.constants.map₂.foldl (fun n _ _ => n + 1) env.constants.map₁.size
+
+/-- Constants referenced by the type or value of `ci`. -/
+private def usedConstants (ci : ConstantInfo) : List Name :=
+  ci.getUsedConstantsAsSet.foldl (init := []) fun acc c => c :: acc
 
 /-- Determine whether `e` is a Type-level sort (`Sort u` with `u ≠ 0`) by unfolding type aliases
     strictly within the finite environment cardinality (failing closed if budget exhausted). -/
 private def isTypeSort (env : Environment) (e : Expr) : Bool :=
-  let maxSteps := env.constants.map₁.size + env.constants.map₂.toList.length + 1024
+  let maxSteps := constantCount env + 1024
   let rec goExpr (budget : Nat) (unfolded : NameSet) (expr : Expr) : Bool :=
     match budget with
     | 0 => true -- fail-closed
@@ -593,7 +630,7 @@ private inductive PrimSearchResult where
     and recursing strictly into `Type`-level arguments of applied type constructors (`Fin n`, `Vector α n`).
     Fails closed on unresolved constants or traversal budget exhaustion. -/
 private def findBannedPrimitive (env : Environment) (e : Expr) : PrimSearchResult :=
-  let maxSteps := env.constants.map₁.size + env.constants.map₂.toList.length + 1024
+  let maxSteps := constantCount env + 1024
   let rec go (budget : Nat) (unfolded : NameSet) (expr : Expr) : PrimSearchResult :=
     match budget with
     | 0 => .unresolved `AspergillusV2.traversalBudgetExceeded -- fail-closed
@@ -646,10 +683,141 @@ private def findBannedPrimitive (env : Environment) (e : Expr) : PrimSearchResul
         | _ => .clean
   go maxSteps {} e
 
+/-! #### Value-wrapper invariants and binder discipline (`INV-ARCH-03`) -/
+
+/-- `e` with every leading `∀` removed. -/
+private def stripForalls : Expr → Expr
+  | .forallE _ _ b _ => stripForalls b
+  | .mdata _ b => stripForalls b
+  | e => e
+
+/-- `dom` is a type former (`Sort u`, `α → Sort u`): a type parameter, not a value. -/
+private def isTypeFormerDomain (dom : Expr) : Bool :=
+  match stripForalls dom with
+  | .sort _ => true
+  | _ => false
+
+/-- The type's final codomain is `Prop`. -/
+private def resultIsProp (ty : Expr) : Bool :=
+  match stripForalls ty with
+  | .sort .zero => true
+  | _ => false
+
+/-- One unfolding step of a non-stdlib `Prop`-valued helper definition applied in `e`. -/
+private def unfoldPropHelper? (env : Environment) (e : Expr) : Option Expr :=
+  match e.getAppFn with
+  | .const c lvls =>
+    match env.find? c, moduleNameOf env c with
+    | some (.defnInfo dv), some mn =>
+      if resultIsProp dv.type && !isStdlibOrCoreModule mn then
+        some ((dv.value.instantiateLevelParams dv.levelParams lvls).beta e.getAppArgs)
+      else none
+    | _, _ => none
+  | _ => none
+
+/-- Unfold every local `Prop` helper application in `e`, round by round, to a fixed point. Each
+    productive round expands at least one definition, so `rounds = |constants|` is exact. -/
+private def unfoldPropHelpers (env : Environment) : Nat → Expr → Expr
+  | 0, e => e
+  | rounds + 1, e =>
+    let e' := e.replace (unfoldPropHelper? env)
+    if e'.eqv e then e else unfoldPropHelpers env rounds e'
+
+private def natLiteral? : Expr → Option Nat
+  | .mdata _ b => natLiteral? b
+  | .lit (.natVal n) => some n
+  | e =>
+    match e.getAppFn, e.getAppArgs.toList with
+    | .const nm _, [_, .lit (.natVal n), _] => if nm == ``OfNat.ofNat then some n else none
+    | _, _ => none
+
+/-- `b` is syntactically `a + k` with a positive literal `k`, or `Nat.succ a`. -/
+private def isSuccessorOf (a b : Expr) : Bool :=
+  match b.getAppFn, b.getAppArgs.toList with
+  | .const nm _, [_, _, _, _, x, y] => nm == ``HAdd.hAdd && x.eqv a && (natLiteral? y).any (· ≥ 1)
+  | .const nm _, [x] => nm == ``Nat.succ && x.eqv a
+  | _, _ => false
+
+/-- Atomic tautology shapes: `a = a`, `a ↔ a`, `a ≤ a`, `0 ≤ n`, `a < a + 1` (and `≥`/`>` mirrors). -/
+private def isTautologyShape (e : Expr) : Bool :=
+  match e.getAppFn, e.getAppArgs.toList with
+  | .const nm _, [_, a, b] => nm == ``Eq && a.eqv b
+  | .const nm _, [a, b] => nm == ``Iff && a.eqv b
+  | .const nm _, [t, _, a, b] =>
+    if nm == ``LE.le then a.eqv b || (t.isConstOf ``Nat && natLiteral? a == some 0) || isSuccessorOf a b
+    else if nm == ``GE.ge then a.eqv b || (t.isConstOf ``Nat && natLiteral? b == some 0) || isSuccessorOf b a
+    else if nm == ``LT.lt then isSuccessorOf a b
+    else if nm == ``GT.gt then isSuccessorOf b a
+    else false
+  | _, _ => false
+
+/-- The statement negated by `¬ p` or `a ≠ b`. -/
+private def negatedStatement? (e : Expr) : Option Expr :=
+  match e.getAppFn, e.getAppArgs.toList with
+  | .const nm _, [p] => if nm == ``Not then some p else none
+  | .const nm lvls, [α, a, b] => if nm == ``Ne then some (mkApp3 (.const ``Eq lvls) α a b) else none
+  | _, _ => none
+
+private def isTrueConst : Expr → Bool
+  | .mdata _ b => isTrueConst b
+  | .const nm _ => nm == ``True
+  | _ => false
+
+/-- The proposition carries no information: `True`, an atomic tautology, `P ∧ True`/`True ∧ P`, an
+    excluded-middle disjunction, or a `∀`/`∧`/`∨` built only from such parts. Helper definitions must
+    already be unfolded (`unfoldPropHelpers`). -/
+private def isTrivialProp : Expr → Bool
+  | .mdata _ b => isTrivialProp b
+  | .forallE _ _ b _ => isTrivialProp b
+  | e@(.app (.app (.const nm _) p) q) =>
+    if nm == ``And then isTrueConst p || isTrueConst q || (isTrivialProp p && isTrivialProp q)
+    else if nm == ``Or then
+      isTrivialProp p || isTrivialProp q ||
+      (negatedStatement? q).any (·.eqv p) || (negatedStatement? p).any (·.eqv q)
+    else isTautologyShape e
+  | e => isTrueConst e || isTautologyShape e
+
+/-- Constructor fields in order: `(is a carrier, is a Prop invariant, field type with helper defs
+    unfolded)`. A carrier is a data field that is not itself a type. -/
+private def valueFieldRoles (env : Environment) : Expr → List (Bool × Bool × Expr)
+  | .forallE _ dom body _ =>
+    let isData := isDataFieldType env dom
+    (isData && !isTypeFormerDomain dom, !isData, unfoldPropHelpers env (constantCount env) dom) ::
+      valueFieldRoles env body
+  | .mdata _ inner => valueFieldRoles env inner
+  | _ => []
+
+/-- Indices of carrier fields that no non-trivial `Prop` invariant field mentions. -/
+private def unreferencedCarriers (fields : List (Bool × Bool × Expr)) : List Nat :=
+  let indexed := fields.zipIdx
+  (indexed.filter fun ((carrier, _, _), k) =>
+    carrier && !(indexed.any fun ((_, invariant, dom), j) =>
+      invariant && k < j && !isTrivialProp dom && dom.hasLooseBVar (j - 1 - k))).map (·.2)
+
+private def primitiveViolations (env : Environment) (indName : Name) (what : String) (dom : Expr) :
+    List ViolationKind :=
+  match findBannedPrimitive env dom with
+  | .clean => []
+  | .bannedPrimitive prim =>
+    [mkViol .rawPrimitiveInDomainType indName.toString s!"{what} carries raw primitive '{prim}'"]
+  | .unresolved nm =>
+    [mkViol .unresolvedConstant indName.toString s!"unresolved type constant '{nm}' while checking {what}"]
+
+/-- Value parameters and indices of an inductive (`structure S (n : Nat)`, `inductive S : Nat → Type`)
+    are domain data too; type parameters (`α : Type`) stay polymorphic. -/
+private def checkTypeBinders (env : Environment) (indName : Name) : Expr → List ViolationKind
+  | .forallE binderName dom body _ =>
+    (if !isTypeFormerDomain dom && isDataFieldType env dom then
+      primitiveViolations env indName s!"parameter/index '{binderName}' of '{indName}'" dom
+     else []) ++ checkTypeBinders env indName body
+  | .mdata _ inner => checkTypeBinders env indName inner
+  | _ => []
+
 private def checkInductiveTypeDiscipline (env : Environment) (indName : Name) (indVal : InductiveVal) :
     List ViolationKind :=
   if isTypeSort env indVal.type then
     let inValuesMod := isValuesWrapperModule env indName
+    let binderViols := if inValuesMod then [] else checkTypeBinders env indName indVal.type
     let checkCtor (ctorName : Name) : List ViolationKind :=
       match env.find? ctorName with
       | none =>
@@ -662,170 +830,134 @@ private def checkInductiveTypeDiscipline (env : Environment) (indName : Name) (i
           | _, e => e
         let fieldExpr := stripParams indVal.numParams cinfo.type
         if inValuesMod then
-          -- Decidable structural value-wrapper check: private constructor + ≥ 1 Prop field referencing carrier
-          let isPrivateCtor := Lean.isPrivateName ctorName
-          let rec inspectFields (hasPropRef : Bool) (hasCarrier : Bool) : Expr → (Bool × Bool)
-            | .forallE _ dom body _ =>
-              let isData := isDataFieldType env dom
-              let isPropField := !isData && dom.hasLooseBVars
-              inspectFields (hasPropRef || isPropField) (hasCarrier || isData) body
-            | .mdata _ inner => inspectFields hasPropRef hasCarrier inner
-            | _ => (hasPropRef, hasCarrier)
-          let (hasPropRef, hasCarrier) := inspectFields false false fieldExpr
-          if hasCarrier && (!isPrivateCtor || !hasPropRef) then
+          -- Private constructor + every carrier referenced by a non-trivial `Prop` invariant field
+          let fields := valueFieldRoles env fieldExpr
+          if fields.any (·.1) && (!Lean.isPrivateName ctorName || !(unreferencedCarriers fields).isEmpty) then
             [mkViol .unvalidatedValueWrapper indName.toString
-              s!"value wrapper '{indName}' in *.Types.Values must use `private mk ::` with at least one `Prop` invariant field referencing its carrier"]
+              s!"value wrapper '{indName}' in *.Types.Values must use `private mk ::` and give every carrier field a non-trivial `Prop` invariant field that mentions it"]
           else []
         else
           -- Domain type outside *.Types.Values: zero raw primitives in non-Prop fields
           let rec checkFields (idx : Nat) : Expr → List ViolationKind
             | .forallE binderName dom body _ =>
-              let thisViol :=
-                if isDataFieldType env dom then
-                  match findBannedPrimitive env dom with
-                  | .clean => []
-                  | .bannedPrimitive prim =>
-                    [mkViol .rawPrimitiveInDomainType indName.toString
-                      s!"field '{binderName}' (#{idx}) of constructor '{ctorName}' carries raw primitive '{prim}'"]
-                  | .unresolved nm =>
-                    [mkViol .unresolvedConstant indName.toString
-                      s!"unresolved type constant '{nm}' while checking field '{binderName}'"]
-                else []
-              thisViol ++ checkFields (idx + 1) body
+              (if isDataFieldType env dom then
+                primitiveViolations env indName s!"field '{binderName}' (#{idx}) of constructor '{ctorName}'" dom
+               else []) ++ checkFields (idx + 1) body
             | .mdata _ inner => checkFields idx inner
             | _ => []
           checkFields 0 fieldExpr
-    (indVal.ctors.map checkCtor).flatten
+    binderViols ++ (indVal.ctors.map checkCtor).flatten
   else []
 
-/-- Single `O(V + E)` multi-source BFS checking non-standard axioms and unresolved constants
-    reachable from `roots`, preserving exact root attribution via `origin` map. -/
-private def checkReachableAxiomsBatch (env : Environment) (roots : List Name) : List ViolationKind :=
-  let maxNodes := env.constants.map₁.size + env.constants.map₂.toList.length + roots.length + 1
-  let (initOrigin, initQueue) :=
-    roots.foldl (init := (({} : Std.HashMap Name Name), ([] : List Name))) fun (orig, q) r =>
-      if orig.contains r then (orig, q)
-      else (orig.insert r r, r :: q)
-  let rec go (rem : Nat) (origin : Std.HashMap Name Name) (viols : List ViolationKind) :
-      List Name → List ViolationKind
-    | [] => viols
-    | cur :: queue =>
-      let root := match origin.get? cur with | some r => r | none => cur
-      match rem with
-      | 0 => mkViol .unresolvedConstant root.toString s!"axiom traversal exceeded environment size at '{cur}'" :: viols
-      | r + 1 =>
-        match env.find? cur with
-        | none =>
-          go r origin (mkViol .unresolvedConstant root.toString s!"unresolved constant '{cur}' in axiom walk" :: viols) queue
-        | some (.axiomInfo _) =>
-          let viols' :=
-            if isStandardAxiom cur then viols
-            else if cur == ``sorryAx then viols -- reported directly as sorryInDeclaration
-            else mkViol .nonStandardAxiom root.toString s!"depends on non-standard axiom '{cur}'" :: viols
-          go r origin viols' queue
-        | some ci =>
-          let (orig', next) := ci.getUsedConstantsAsSet.foldl (init := (origin, queue)) fun (o, q) c =>
-            if o.contains c then (o, q)
-            else (o.insert c root, c :: q)
-          go r orig' viols next
-  go maxNodes initOrigin [] initQueue
+/-! #### Visit-once constant walks -/
 
-/-- Single `O(V + E)` multi-source transitive structural purity walk over all pure declarations:
-    - Fails closed on `env.find? = none`.
-    - Checks every pure declaration's direct attributes (`isUnsafe`, `@[extern]`, `@[implemented_by]`)
-      and direct constant calls (`isForbiddenEscapeHatch`, `isForbiddenJson`, `IO`/`Init.Util`/`Init.System`).
-    - Walks the transitive non-stdlib closure ONCE (`O(V + E)` total!) preserving exact root attribution
-      for any transitively reached `unsafe`, local `@[extern]`/`@[implemented_by]`, `IO`/`Init.Util`/`Init.System`,
-      or `Lean.Json`. -/
+/-- Visit-once multi-source traversal of the constants of `env`. `marked` constants count as already
+    visited (their own checks ran elsewhere); `seeds` are visited first. `visit payload cur info`
+    returns the violations at `cur` and the constants to descend into. Every constant is visited at
+    most once, so `|constants| + |marked| + |seeds| + 1` visits are exact; the final arm cannot be
+    reached and fails closed. -/
+private def walkConstants {α : Type} (env : Environment) (marked seeds : List (Name × α))
+    (visit : α → Name → Option ConstantInfo → List ViolationKind × List Name)
+    (exhausted : α → Name → ViolationKind) : List ViolationKind :=
+  let fuel := constantCount env + marked.length + seeds.length + 1
+  let seen0 := marked.foldl (fun s (n, _) => s.insert n) ({} : Std.HashSet Name)
+  let (seen1, queue0) :=
+    seeds.foldl (init := (seen0, ([] : List (Name × α)))) fun (s, q) (n, a) =>
+      if s.contains n then (s, q) else (s.insert n, (n, a) :: q)
+  let rec go (rem : Nat) (seen : Std.HashSet Name) (viols : List ViolationKind) :
+      List (Name × α) → List ViolationKind
+    | [] => viols
+    | (cur, a) :: queue =>
+      match rem with
+      | 0 => exhausted a cur :: viols
+      | r + 1 =>
+        let (vs, next) := visit a cur (env.find? cur)
+        let (seen', queue') := next.foldl (init := (seen, queue)) fun (s, q) c =>
+          if s.contains c then (s, q) else (s.insert c, (c, a) :: q)
+        go r seen' (vs ++ viols) queue'
+  go fuel seen1 [] queue0
+
+/-- Non-standard axioms and unresolved constants reachable from `roots`, attributed to their root. -/
+private def checkReachableAxiomsBatch (env : Environment) (roots : List Name) : List ViolationKind :=
+  let visit (root : Name) (cur : Name) (info? : Option ConstantInfo) : List ViolationKind × List Name :=
+    match info? with
+    | none => ([mkViol .unresolvedConstant root.toString s!"unresolved constant '{cur}' in axiom walk"], [])
+    | some (.axiomInfo _) =>
+      -- `sorryAx` is reported directly as `sorryInDeclaration`
+      if isStandardAxiom cur || cur == ``sorryAx then ([], [])
+      else ([mkViol .nonStandardAxiom root.toString s!"depends on non-standard axiom '{cur}'"], [])
+    | some ci => ([], usedConstants ci)
+  walkConstants env [] (roots.map fun r => (r, r)) visit fun root cur =>
+    mkViol .unresolvedConstant root.toString s!"axiom traversal exceeded environment size at '{cur}'"
+
+/-- Direct purity checks of one pure declaration: `unsafe`, `@[extern]`, `@[implemented_by]` and
+    every directly used escape-hatch / JSON / IO constant. -/
+private def directPurityViolations (env : Environment) (root : Name) (info : ConstantInfo) :
+    List ViolationKind :=
+  let attrViols :=
+    (if info.isUnsafe then [mkViol .unsafeInPureCore root.toString "declaration is marked `unsafe`"] else []) ++
+    (if Lean.isExtern env root then [mkViol .unsafeInPureCore root.toString "pure declaration uses `@[extern]`"]
+     else []) ++
+    (match Lean.Compiler.getImplementedBy? env root with
+     | some impl => [mkViol .unsafeInPureCore root.toString s!"pure declaration uses `@[implemented_by {impl}]`"]
+     | none => [])
+  let usedViols := (usedConstants info).flatMap fun c =>
+    (if isForbiddenEscapeHatch c then
+      [mkViol .forbiddenEscapeHatch root.toString s!"uses forbidden escape hatch / partial / fallback '{c}'"]
+     else []) ++
+    (if isForbiddenJson c then
+      [mkViol .jsonInPureCore root.toString s!"references forbidden JSON constant '{c}'"]
+     else []) ++
+    (if isForbiddenIOMonadName c || (moduleNameOf env c).any isForbiddenImpureStdlibModule then
+      [mkViol .ioInPureCore root.toString s!"reaches impure/IO/debug constant '{c}'"]
+     else [])
+  attrViols ++ usedViols
+
+/-- Transitive structural purity walk over all pure declarations (each constant visited once):
+    fails closed on unresolved constants and reports any transitively reached `unsafe`, foreign
+    `@[extern]`/`@[implemented_by]`, `IO`/`Init.Util`/`Init.System`, or `Lean.Json` constant with its
+    exact pure root. The payload is `(root, may use Lean compiler modules)`. -/
 private def checkTransitivePureSafetyBatch (env : Environment)
     (pureDecls : List (Name × ConstantInfo × Bool)) : List ViolationKind :=
-  let maxNodes := env.constants.map₁.size + env.constants.map₂.toList.length + pureDecls.length + 1
-  -- Direct checks on every pure decl + seed queue with direct used constants
-  let (directViols, initOrigin, initQueue) :=
-    pureDecls.foldl (init := (([] : List ViolationKind), ({} : Std.HashMap Name (Name × Bool)), ([] : List Name)))
-      fun (accV, orig, q) (root, rootInfo, allowLean) =>
-        let v1 := if rootInfo.isUnsafe then
-            mkViol .unsafeInPureCore root.toString "declaration is marked `unsafe`" :: accV
-          else accV
-        let v2 := if Lean.isExtern env root then
-            mkViol .unsafeInPureCore root.toString "pure declaration uses `@[extern]`" :: v1
-          else v1
-        let v3 := match Lean.Compiler.getImplementedBy? env root with
-          | some impl => mkViol .unsafeInPureCore root.toString s!"pure declaration uses `@[implemented_by {impl}]`" :: v2
-          | none => v2
-        let used := rootInfo.getUsedConstantsAsSet
-        let v4 := used.foldl (init := v3) fun vs c =>
-          let vs1 :=
-            if isForbiddenEscapeHatch c then
-              mkViol .forbiddenEscapeHatch root.toString s!"uses forbidden escape hatch / partial / fallback '{c}'" :: vs
-            else vs
-          let vs2 :=
-            if isForbiddenJson c then
-              mkViol .jsonInPureCore root.toString s!"references forbidden JSON constant '{c}'" :: vs1
-            else vs1
-          let inImpureStd := match moduleNameOf env c with
-            | some mn => isForbiddenImpureStdlibModule mn
-            | none => false
-          if isForbiddenIOMonadName c || inImpureStd then
-            mkViol .ioInPureCore root.toString s!"reaches impure/IO/debug constant '{c}'" :: vs2
-          else vs2
-        let orig0 := orig.insert root (root, allowLean)
-        let (orig', q') := used.foldl (init := (orig0, q)) fun (o, qq) c =>
-          if o.contains c then (o, qq)
-          else (o.insert c (root, allowLean), c :: qq)
-        (v4, orig', q')
-  -- Transitive non-stdlib walk (visits each constant at most once!)
-  let rec go (rem : Nat) (origin : Std.HashMap Name (Name × Bool)) (viols : List ViolationKind) :
-      List Name → List ViolationKind
-    | [] => viols
-    | cur :: queue =>
-      let (root, allowLean) := match origin.get? cur with | some p => p | none => (cur, false)
-      match rem with
-      | 0 => mkViol .unresolvedConstant root.toString s!"purity traversal exceeded environment size at '{cur}'" :: viols
-      | r + 1 =>
-        match env.find? cur with
-        | none =>
-          go r origin (mkViol .unresolvedConstant root.toString s!"unresolved constant '{cur}' in Lean.Environment" :: viols) queue
-        | some ci =>
-          let mod? := moduleNameOf env cur
-          let inAllowedStd := match mod? with
-            | some mn => isAllowedPureStdlibModule mn
-            | none => false
-          let inAllowedLean := match mod? with
-            | some mn =>
-              allowLean &&
-              ((isLeanCompilerModule mn && !(mn.toString == "Lake" || mn.toString.startsWith "Lake.")) ||
-               mn.toString == "Init.Meta" || mn.toString.startsWith "Init.Meta.")
-            | none => false
-          let inImpureStd := match mod? with
-            | some mn => isForbiddenImpureStdlibModule mn
-            | none => false
-          let v1 := if isForbiddenJson cur then
-              mkViol .jsonInPureCore root.toString s!"transitively reaches forbidden JSON constant '{cur}'" :: viols
-            else viols
-          let v2 := if isForbiddenIOMonadName cur || inImpureStd then
-              mkViol .ioInPureCore root.toString s!"transitively reaches impure/IO/debug constant '{cur}'" :: v1
-            else v1
-          let v3 := if ci.isUnsafe && !inAllowedStd && !inAllowedLean then
-              mkViol .unsafeInPureCore root.toString s!"reaches unsafe declaration '{cur}'" :: v2
-            else v2
-          let v4 :=
-            if !inAllowedStd && !inAllowedLean then
-              let a1 := if Lean.isExtern env cur then
-                  mkViol .unsafeInPureCore root.toString s!"reaches local/unauthorized @[extern] declaration '{cur}'" :: v3
-                else v3
-              match Lean.Compiler.getImplementedBy? env cur with
-              | some impl => mkViol .unsafeInPureCore root.toString s!"reaches @[implemented_by {impl}] override on '{cur}'" :: a1
-              | none => a1
-            else v3
-          let shouldDescend := !inAllowedStd && !inAllowedLean && !inImpureStd
-          if shouldDescend then
-            let (orig', next) := ci.getUsedConstantsAsSet.foldl (init := (origin, queue)) fun (o, qq) c =>
-              if o.contains c then (o, qq) else (o.insert c (root, allowLean), c :: qq)
-            go r orig' v4 next
-          else
-            go r origin v4 queue
-  go maxNodes initOrigin directViols initQueue
+  let directViols := pureDecls.flatMap fun (root, info, _) => directPurityViolations env root info
+  let marked := pureDecls.map fun (root, _, allowLean) => (root, (root, allowLean))
+  let seeds := pureDecls.flatMap fun (root, info, allowLean) =>
+    (usedConstants info).map fun c => (c, (root, allowLean))
+  let visit (origin : Name × Bool) (cur : Name) (info? : Option ConstantInfo) :
+      List ViolationKind × List Name :=
+    let (root, allowLean) := origin
+    match info? with
+    | none => ([mkViol .unresolvedConstant root.toString s!"unresolved constant '{cur}' in Lean.Environment"], [])
+    | some ci =>
+      let mod? := moduleNameOf env cur
+      let inAllowedStd := mod?.any isAllowedPureStdlibModule
+      let inAllowedLean := mod?.any fun mn =>
+        allowLean &&
+        ((isLeanCompilerModule mn && !(mn.toString == "Lake" || mn.toString.startsWith "Lake.")) ||
+         mn.toString == "Init.Meta" || mn.toString.startsWith "Init.Meta.")
+      let inImpureStd := mod?.any isForbiddenImpureStdlibModule
+      let trusted := inAllowedStd || inAllowedLean
+      let viols :=
+        (if isForbiddenJson cur then
+          [mkViol .jsonInPureCore root.toString s!"transitively reaches forbidden JSON constant '{cur}'"]
+         else []) ++
+        (if isForbiddenIOMonadName cur || inImpureStd then
+          [mkViol .ioInPureCore root.toString s!"transitively reaches impure/IO/debug constant '{cur}'"]
+         else []) ++
+        (if ci.isUnsafe && !trusted then
+          [mkViol .unsafeInPureCore root.toString s!"reaches unsafe declaration '{cur}'"]
+         else []) ++
+        (if !trusted && Lean.isExtern env cur then
+          [mkViol .unsafeInPureCore root.toString s!"reaches local/unauthorized @[extern] declaration '{cur}'"]
+         else []) ++
+        (match Lean.Compiler.getImplementedBy? env cur with
+         | some impl =>
+           if trusted then []
+           else [mkViol .unsafeInPureCore root.toString s!"reaches @[implemented_by {impl}] override on '{cur}'"]
+         | none => [])
+      (viols, if trusted || inImpureStd then [] else usedConstants ci)
+  directViols ++ walkConstants env marked seeds visit fun (root, _) cur =>
+    mkViol .unresolvedConstant root.toString s!"purity traversal exceeded environment size at '{cur}'"
 
 /-- Inspect all declarations belonging to pure library modules in `env` in `O(V + E)` time. -/
 def checkEnvironment (env : Environment) (domainPureMods : List NonEmptyText)
@@ -863,31 +995,46 @@ def checkEnvironment (env : Environment) (domainPureMods : List NonEmptyText)
           | .inductInfo indVal => checkInductiveTypeDiscipline env nm indVal
           | _ => []
         (decls', thms', (nm, ci, allowLean) :: pureDecls, nm :: axiomRoots, sorryViols ++ axiomViols ++ typeViols ++ viols)
-  let (d1, t1, p1, a1, v1) := env.constants.map₁.fold (init := ([], [], [], [], [])) step
-  let (d2, t2, p2, a2, v2) := env.constants.map₂.toList.foldl (init := (d1, t1, p1, a1, v1)) fun acc (nm, ci) => step acc nm ci
-  let purityViols := checkTransitivePureSafetyBatch env p2
-  let axiomBatchViols := checkReachableAxiomsBatch env a2
-  { checkedDeclarations := d2, checkedTheorems := t2, violations := v2 ++ purityViols ++ axiomBatchViols }
+  let (d, t, p, a, v) := foldConstants env ([], [], [], [], []) step
+  { checkedDeclarations := d
+    checkedTheorems := t
+    violations := v ++ checkTransitivePureSafetyBatch env p ++ checkReachableAxiomsBatch env a }
 
 /-- Enforce subprocess confinement (`IO.Process.*`, `Lean.findSysroot`) strictly to authorized
-    `*.ExternalTool` modules across all shell libraries and production executables. -/
+    `*.ExternalTool` modules across all shell libraries and production executables. The check is
+    transitive: every non-authorized shell/exe declaration is walked through everything it uses
+    (`Lake.*` and `Lean.*` included) and the walk stops only at authorized `*.ExternalTool`
+    modules, pure stdlib data modules, and theorems (which cannot run). A local `@[extern]` or
+    `@[implemented_by]` in such a module is refused too: it could bind a spawn primitive under
+    another name. -/
 def checkShellSubprocessConfinement (env : Environment) (shellAndExeMods : List NonEmptyText)
     (authorizedToolMods : List NonEmptyText) : List ViolationKind :=
   let targetSet : Std.HashSet String := shellAndExeMods.foldl (fun s m => s.insert m.raw) {}
   let authSet : Std.HashSet String := authorizedToolMods.foldl (fun s m => s.insert m.raw) {}
-  let step (acc : List ViolationKind) (nm : Name) (ci : ConstantInfo) : List ViolationKind :=
-    if !isInModuleSet env targetSet nm || isInModuleSet env authSet nm then acc
-    else
+  let roots : List Name :=
+    foldConstants env [] fun acc nm ci =>
       match ci with
       | .quotInfo _ => acc
-      | _ =>
-        ci.getUsedConstantsAsSet.foldl (init := acc) fun a c =>
-          if isProcessSpawnConst c then
-            mkViol .unauthorizedSubprocess nm.toString
-              s!"unauthorized subprocess primitive '{c}' outside authorized ExternalTool module" :: a
-          else a
-  let v1 := env.constants.map₁.fold (init := []) step
-  env.constants.map₂.toList.foldl (init := v1) fun acc (nm, ci) => step acc nm ci
+      | _ => if isInModuleSet env targetSet nm && !isInModuleSet env authSet nm then nm :: acc else acc
+  let ffiViols := roots.filterMap fun nm =>
+    if Lean.isExtern env nm || (Lean.Compiler.getImplementedBy? env nm).isSome then
+      some (mkViol .unauthorizedSubprocess nm.toString
+        "shell/exe module declares a local `@[extern]`/`@[implemented_by]` binding (could bind a subprocess primitive)")
+    else none
+  let visit (root : Name) (cur : Name) (info? : Option ConstantInfo) : List ViolationKind × List Name :=
+    if isInModuleSet env authSet cur then ([], [])
+    else if isProcessSpawnConst cur then
+      ([mkViol .unauthorizedSubprocess root.toString
+          s!"reaches subprocess primitive '{cur}' outside authorized ExternalTool module"], [])
+    else
+      match info? with
+      | none => ([], [])
+      | some (.thmInfo _) => ([], [])
+      | some ci =>
+        if (moduleNameOf env cur).any isAllowedPureStdlibModule then ([], [])
+        else ([], usedConstants ci)
+  ffiViols ++ walkConstants env [] (roots.map fun r => (r, r)) visit fun root cur =>
+    mkViol .unresolvedConstant root.toString s!"subprocess traversal exceeded environment size at '{cur}'"
 
 /-- Enforce production safety (`sorry`, `unsafe`, non-standard axioms, and structural `!`/`getD`/panic/`pathExists`
     escape hatches) across all shell libraries and production executables in `O(V + E)` time. -/
@@ -925,15 +1072,15 @@ def checkProdSafety (env : Environment) (shellAndExeMods : List NonEmptyText) : 
             mkViol .forbiddenEscapeHatch nm.toString s!"uses forbidden escape hatch / partial / fallback '{c}'" :: a
           else a
         (roots', vSorry ++ vUnsafe ++ vAxiom ++ vEsc ++ viols)
-  let (r1, v1) := env.constants.map₁.fold (init := ([], [])) step
-  let (r2, v2) := env.constants.map₂.toList.foldl (init := (r1, v1)) fun acc (nm, ci) => step acc nm ci
-  v2 ++ checkReachableAxiomsBatch env r2
+  let (roots, viols) := foldConstants env ([], []) step
+  viols ++ checkReachableAxiomsBatch env roots
 
 /-! ### Section 4: Pure Source Command Allowlist (Zero Arbitrary Fuel) -/
 
 /-- Closed allowlist of legal pure Lean module/declaration top-level command syntax kinds.
-    Automatically refuses `#eval`, `#eval!`, `#guard`, `#check`, `run_cmd`, `run_elab`, `run_meta`,
-    `set_option`, `elab`, `macro`, `syntax`, etc. as ONE structural class! -/
+    `Command.in` is deliberately absent: `<cmd> in <cmd>` is inspected structurally
+    (`firstDisallowedKind`), so a wrapper can never hide `#eval`, `macro`, `set_option`, ….
+    `Command.eoi` is only legitimate at the true end of the file (`extractPureSourceFacts`). -/
 private def isAllowedPureCommandKind (k : SyntaxNodeKind) : Bool :=
   k == ``Lean.Parser.Command.declaration ||
   k == ``Lean.Parser.Command.deriving ||
@@ -945,47 +1092,206 @@ private def isAllowedPureCommandKind (k : SyntaxNodeKind) : Bool :=
   k == ``Lean.Parser.Command.variable ||
   k == ``Lean.Parser.Command.universe ||
   k == ``Lean.Parser.Command.attribute ||
-  k == ``Lean.Parser.Command.in ||
   k == ``Lean.Parser.Command.moduleDoc ||
   k == ``Lean.Parser.Command.mutual ||
   k == ``Lean.Parser.Command.eoi
 
-/-- The command declares (or attaches) a `@[simp]`/`@[grind]` attribute, read off the parsed
-    `Lean.Syntax` (no text matching). Under `loadExts := false` the `simp`/`grind` attribute syntaxes
-    are not registered, so they parse as `Attr.simple` with the attribute name as identifier; with
-    extensions loaded they parse as `Attr.simp`/`Attr.grind`. -/
-def declaresSimpOrGrind (cmd : Syntax) : Bool :=
-  (cmd.find? fun s =>
-    s.isOfKind ``Lean.Parser.Attr.simp || s.isOfKind ``Lean.Parser.Attr.grind ||
-    (s.isOfKind ``Lean.Parser.Attr.simple &&
-      ((s.getArg 0).getId == `simp || (s.getArg 0).getId == `grind))).isSome
+/-- First command kind in `stx` outside the allowlist, looking through `<cmd> in <cmd>` wrappers on
+    both sides. A `missing` node (parser error recovery) is refused as well. -/
+private def firstDisallowedKind : Syntax → Option SyntaxNodeKind
+  | .node _ k args =>
+    if k == ``Lean.Parser.Command.in then
+      args.attach.findSome? fun ⟨a, _⟩ => firstDisallowedKind a
+    else if isAllowedPureCommandKind k then none
+    else some k
+  | .atom .. => none
+  | .ident .. => none
+  | .missing => some `missing
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_ ∈ args›
+  simp_wf
+  omega
+
+/-- The command declares a *theorem* carrying `@[simp]`/`@[grind]`, read off the parsed
+    `Lean.Syntax` (no text matching), looking through `<cmd> in <cmd>` wrappers. `@[simp] def` and
+    `attribute [simp] Foreign.thm` do not build an equational API of this module and do not count.
+    Under `loadExts := false` the `simp`/`grind` attribute syntaxes are not registered, so they parse
+    as `Attr.simple` with the attribute name as identifier; with extensions loaded they parse as
+    `Attr.simp`/`Attr.grind`. -/
+def declaresSimpOrGrindTheorem : Syntax → Bool
+  | stx@(.node _ k args) =>
+    if k == ``Lean.Parser.Command.in then
+      args.attach.any fun ⟨a, _⟩ => declaresSimpOrGrindTheorem a
+    else if k == ``Lean.Parser.Command.declaration then
+      (stx.getArg 1).isOfKind ``Lean.Parser.Command.theorem &&
+      ((stx.getArg 0).find? fun s =>
+        s.isOfKind ``Lean.Parser.Attr.simp || s.isOfKind ``Lean.Parser.Attr.grind ||
+        (s.isOfKind ``Lean.Parser.Attr.simple &&
+          ((s.getArg 0).getId == `simp || (s.getArg 0).getId == `grind))).isSome
+    else false
+  | _ => false
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_ ∈ args›
+  simp_wf
+  omega
+
+/-! #### Lexical scan (comment/string aware) for commands the parser cannot see -/
+
+/-- Where the lexical scanner is relative to comments and literals. `depth` (a separate argument)
+    is the block-comment nesting depth or the number of `#` of a raw string. -/
+private inductive ScanMode where
+  | code
+  | lineComment
+  | blockComment
+  | string
+  | rawString
+  | charEscape
+
+private def byteIs (bs : ByteArray) (i : Nat) (c : Char) : Bool := bs[i]? == some c.toUInt8
+
+private def isAsciiLetter (b : UInt8) : Bool :=
+  ('a'.toUInt8 ≤ b && b ≤ 'z'.toUInt8) || ('A'.toUInt8 ≤ b && b ≤ 'Z'.toUInt8)
+
+private def isWordByte (b : UInt8) : Bool :=
+  isAsciiLetter b || ('0'.toUInt8 ≤ b && b ≤ '9'.toUInt8) || b == '_'.toUInt8
+
+/-- Bytes that continue an identifier (so a `#`/keyword right after them is not a token start). -/
+private def isIdentByte (b : UInt8) : Bool :=
+  isWordByte b || b == '\''.toUInt8 || b == '!'.toUInt8 || b == '?'.toUInt8 || b == '.'.toUInt8 || b ≥ 128
+
+private def prevIsIdent (bs : ByteArray) : Nat → Bool
+  | 0 => false
+  | k + 1 => (bs[k]?).any isIdentByte
+
+/-- Width of the UTF-8 sequence introduced by lead byte `b`. -/
+private def utf8Width (b : UInt8) : Nat :=
+  if b < 128 then 1 else if b < 0xE0 then 2 else if b < 0xF0 then 3 else 4
+
+/-- End of the `[A-Za-z0-9_]` run starting at `i`. -/
+private def wordEnd (bs : ByteArray) (i : Nat) : Nat :=
+  if h : i < bs.size then
+    if isWordByte bs[i] then wordEnd bs (i + 1) else i
+  else i
+termination_by bs.size - i
+
+/-- Number of consecutive `#` bytes from `i`. -/
+private def hashRun (bs : ByteArray) (i : Nat) : Nat :=
+  if h : i < bs.size then
+    if bs[i] == '#'.toUInt8 then hashRun bs (i + 1) + 1 else 0
+  else 0
+termination_by bs.size - i
+
+private def wordText (bs : ByteArray) (i e : Nat) : String :=
+  match String.fromUTF8? (bs.extract i e) with
+  | some t => t
+  | none => ""
+
+private def isExecutingCommandWord (w : String) : Bool :=
+  w == "run_cmd" || w == "run_meta" || w == "run_elab"
+
+/-- Every `#<word>` command token (`#eval`, `#guard`, `#reduce`, `#print`, …) and every
+    `run_cmd`/`run_meta`/`run_elab` token outside comments and literals, in source order (reversed
+    onto `acc`). `#[`, `#v[` and bit-vector literals `5#8` are terms, not commands. Under
+    `loadExts := false` the parser does not know these commands: it raises an error and its
+    recovery swallows them, so the parsed command stream cannot be trusted to show them.
+    Terminates because every step advances the position (zero fuel). -/
+private def scanSource (bs : ByteArray) (i : Nat) (mode : ScanMode) (depth : Nat)
+    (acc : List String) : List String :=
+  if h : i < bs.size then
+    let b := bs[i]
+    match mode with
+    | .lineComment =>
+      if b == '\n'.toUInt8 then scanSource bs (i + 1) .code 0 acc
+      else scanSource bs (i + 1) .lineComment 0 acc
+    | .blockComment =>
+      if byteIs bs i '-' && byteIs bs (i + 1) '/' then
+        if depth ≤ 1 then scanSource bs (i + 2) .code 0 acc
+        else scanSource bs (i + 2) .blockComment (depth - 1) acc
+      else if byteIs bs i '/' && byteIs bs (i + 1) '-' then
+        scanSource bs (i + 2) .blockComment (depth + 1) acc
+      else scanSource bs (i + 1) .blockComment depth acc
+    | .string =>
+      if b == '\\'.toUInt8 then scanSource bs (i + 2) .string 0 acc
+      else if b == '"'.toUInt8 then scanSource bs (i + 1) .code 0 acc
+      else scanSource bs (i + 1) .string 0 acc
+    | .rawString =>
+      if b == '"'.toUInt8 && (List.range depth).all (fun k => byteIs bs (i + 1 + k) '#') then
+        scanSource bs (i + 1 + depth) .code 0 acc
+      else scanSource bs (i + 1) .rawString depth acc
+    | .charEscape =>
+      if b == '\''.toUInt8 then scanSource bs (i + 1) .code 0 acc
+      else scanSource bs (i + 1) .charEscape 0 acc
+    | .code =>
+      if byteIs bs i '-' && byteIs bs (i + 1) '-' then scanSource bs (i + 2) .lineComment 0 acc
+      else if byteIs bs i '/' && byteIs bs (i + 1) '-' then scanSource bs (i + 2) .blockComment 1 acc
+      else if b == '"'.toUInt8 then scanSource bs (i + 1) .string 0 acc
+      else if b == '\''.toUInt8 && !prevIsIdent bs i then
+        if byteIs bs (i + 1) '\\' then scanSource bs (i + 3) .charEscape 0 acc
+        else
+          match bs[i + 1]? with
+          | some lead =>
+            if byteIs bs (i + 1 + utf8Width lead) '\'' then scanSource bs (i + 2 + utf8Width lead) .code 0 acc
+            else scanSource bs (i + 1) .code 0 acc
+          | none => scanSource bs (i + 1) .code 0 acc
+      else if b == 'r'.toUInt8 && !prevIsIdent bs i &&
+          byteIs bs (i + 1 + hashRun bs (i + 1)) '"' then
+        scanSource bs (i + 2 + hashRun bs (i + 1)) .rawString (hashRun bs (i + 1)) acc
+      else if b == '#'.toUInt8 && !prevIsIdent bs i then
+        match bs[i + 1]? with
+        | some c =>
+          if isAsciiLetter c then
+            let e := wordEnd bs (i + 1)
+            let w := wordText bs (i + 1) e
+            if w == "v" && byteIs bs e '[' then scanSource bs (i + 1) .code 0 acc
+            else scanSource bs (i + 1) .code 0 (s!"#{w} (byte {i})" :: acc)
+          else scanSource bs (i + 1) .code 0 acc
+        | none => scanSource bs (i + 1) .code 0 acc
+      else if isAsciiLetter b && !prevIsIdent bs i then
+        let w := wordText bs i (wordEnd bs i)
+        if isExecutingCommandWord w then scanSource bs (i + 1) .code 0 (s!"{w} (byte {i})" :: acc)
+        else scanSource bs (i + 1) .code 0 acc
+      else scanSource bs (i + 1) .code 0 acc
+  else acc
+termination_by bs.size - i
 
 /-- Everything learned about one pure module from a single `Lean.Parser.parseCommand` pass. -/
 structure PureSourceFacts where
   violations       : List ViolationKind
-  /-- The module itself when its source declares a `@[simp]`/`@[grind]` lemma, else empty. -/
+  /-- The module itself when its source declares a `@[simp]`/`@[grind]` theorem, else empty. -/
   simpGrindModules : List NonEmptyText
 
 /-- Inspect every top-level command in a pure-library `.lean` source file using Lean's real parser
-    (`Lean.Parser.parseCommand`): the closed pure command allowlist, and whether the module declares
-    `@[simp]`/`@[grind]` lemmas (needed by `ProofQuality` because `loadExts := false` environments
-    carry no simp/grind extension state).
+    (`Lean.Parser.parseCommand`) plus a lexical scan:
+    - the closed pure command allowlist, applied through `<cmd> in <cmd>` wrappers on both sides;
+    - `#…`, `run_cmd`, `run_meta`, `run_elab` tokens are refused wherever parser recovery put them.
+      Under `loadExts := false` the parser knows neither these commands nor any `Init` notation or
+      tactic (`=`, `≤`, `by omega`, …), so an `eoi` before the end of the file also arises for
+      perfectly legitimate trailing declarations: premature `eoi` is NOT evidence of a hidden
+      command, the comment/string-aware lexical scan is;
+    - whether the module declares `@[simp]`/`@[grind]` theorems (needed by `ProofQuality` because
+      `loadExts := false` environments carry no simp/grind extension state).
     Terminates structurally on remaining input bytes (zero arbitrary fuel). -/
 def extractPureSourceFacts (env : Environment) (modName : NonEmptyText)
     (inputCtx : Lean.Parser.InputContext) (initState : Lean.Parser.ModuleParserState) :
     PureSourceFacts :=
   let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
-  let totalBytes := inputCtx.inputString.utf8ByteSize
+  let bytes := inputCtx.inputString.toUTF8
+  let totalBytes := bytes.size
+  let lexical := (scanSource bytes 0 .code 0 []).reverse.map fun tok =>
+    mkViol .evalInPureSource modName.raw
+      s!"command token '{tok}' is not allowed in a pure module (evaluation, reduction or elaboration-time execution)"
   let rec go (st : Lean.Parser.ModuleParserState) (acc : List ViolationKind) (api : Bool) :
       List ViolationKind × Bool :=
     if _hlt : st.pos.byteIdx < totalBytes then
       let (cmd, st', _) := Lean.Parser.parseCommand inputCtx pmctx st {}
-      let acc1 :=
-        if !isAllowedPureCommandKind cmd.getKind then
-          mkViol .evalInPureSource modName.raw
-            s!"disallowed command '{cmd.getKind}' in pure module (only pure declarations and scoping allowed)" :: acc
-        else acc
-      let api1 := api || declaresSimpOrGrind cmd
+      let found : List ViolationKind :=
+        match firstDisallowedKind cmd with
+        | some k =>
+          [mkViol .evalInPureSource modName.raw
+            s!"disallowed command '{k}' in pure module (only pure declarations and scoping allowed)"]
+        | none => []
+      let acc1 := found ++ acc
+      let api1 := api || declaresSimpOrGrindTheorem cmd
       if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
         go st' acc1 api1
       else
@@ -996,7 +1302,7 @@ def extractPureSourceFacts (env : Environment) (modName : NonEmptyText)
   termination_by totalBytes - st.pos.byteIdx
   decreasing_by omega
   let (viols, api) := go initState [] false
-  { violations := viols.reverse, simpGrindModules := if api then [modName] else [] }
+  { violations := viols.reverse ++ lexical, simpGrindModules := if api then [modName] else [] }
 
 /-! ### Section 5: Strict 1-to-1 `/-- Concept: ... -/` Docstring Extraction -/
 
@@ -1052,8 +1358,7 @@ def extractAndCheckConceptDocstrings (env : Environment) (pureMods : List NonEmp
                 else
                   ((nm.toString, sentence, subjNorm) :: found, viols)
           else (found, viols)
-  let (f1, v1) := env.constants.map₁.fold (init := ([], [])) step
-  let (f2, v2) := env.constants.map₂.toList.foldl (init := (f1, v1)) fun acc (nm, ci) => step acc nm ci
+  let (f2, v2) := foldConstants env ([], []) step
   let sorted := f2.mergeSort (fun a b => a.1 ≤ b.1)
   let (_, dupViols) := sorted.foldl (init := (({} : Std.HashMap String String), ([] : List ViolationKind)))
     fun (seen, vs) (dn, _, subjNorm) =>

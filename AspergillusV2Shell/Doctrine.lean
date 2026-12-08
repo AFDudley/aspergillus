@@ -349,9 +349,6 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
     | some _ =>
       throw (mkRefusal "build-graph: " "lean_exe in lakefile.toml must be an array of tables" lakeRemedy)
 
-    let dedupNE (xs : List NonEmptyText) : List NonEmptyText :=
-      (xs.foldl (init := (({} : Std.HashSet String), ([] : List NonEmptyText))) fun (seen, acc) x =>
-        if seen.contains x.raw then (seen, acc) else (seen.insert x.raw, x :: acc)).2.reverse
     let dedupStr (xs : List String) : List String :=
       (xs.foldl (init := (({} : Std.HashSet String), ([] : List String))) fun (seen, acc) x =>
         if seen.contains x then (seen, acc) else (seen.insert x, x :: acc)).2.reverse
@@ -372,7 +369,7 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
       snapshot       := snap
       pkgSrcDirNorm  := pkgSrcDirNorm
       modToRelPath   := modToRel
-      checkedModules := dedupNE checkedMods
+      checkedModules := dedupNonEmpty checkedMods
       buildTargets   := dedupStr buildTargets.reverse
     }
 

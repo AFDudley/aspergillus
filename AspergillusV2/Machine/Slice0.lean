@@ -228,7 +228,7 @@ theorem startFrom_rank_lt (r : Except CliParseError CliInvocation) :
   | .ok ⟨_, .help⟩        => simp [startFrom, StepResult.nextState, State.rank]
   | .ok ⟨_, .check _⟩     => simp [startFrom, StepResult.nextState, State.rank]
 
-/-- Strict termination (`INV-LOGIC-01`, `INV-TEMP-01`): every transition out of a
+/-- Strict termination (`INV-TEMP-02`): every transition out of a
     non-terminal state strictly decreases `rank`. -/
 theorem step_rank_lt (s : State) (ev : Event) (h : 0 < s.rank) :
     (step s ev).nextState.rank < s.rank := by
@@ -249,7 +249,7 @@ theorem step_emit_rank_lt {s : State} {ev : Event} {next : State} {eff : Effect}
   | awaitingDoctrine mode repo =>
     simpa [h, StepResult.nextState] using step_rank_lt (.awaitingDoctrine mode repo) ev (by simp [State.rank])
 
-/-- Once `done`, no event sequence changes the outcome (`INV-TEMP-02`). -/
+/-- Once `done`, no event sequence changes the outcome, so admissibility is preserved (`INV-TEMP-01`). -/
 theorem step_done_absorbing (mode : OutputMode) (out : TerminalOutcome) (evs : List Event) :
     runEvents (.done mode out) evs = .done mode out := by
   induction evs with
@@ -257,7 +257,7 @@ theorem step_done_absorbing (mode : OutputMode) (out : TerminalOutcome) (evs : L
   | cons ev evs ih =>
     cases ev <;> simpa [step, StepResult.nextState] using ih
 
-/-- Controllability (`INV-TEMP-03`): a refusal event on an active state ends the run in
+/-- Controllability (`INV-TEMP-04`): a refusal event on an active state ends the run in
     `.refused`, whatever events follow. -/
 theorem step_refusal_terminates (mode : OutputMode) (r : Refusal) (evs : List Event) :
     runEvents (.awaitingRepoPath mode) (.repoPathRefused r :: evs) = .done mode (.refused r) ∧
@@ -266,7 +266,7 @@ theorem step_refusal_terminates (mode : OutputMode) (r : Refusal) (evs : List Ev
   ⟨by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs,
    fun _ => by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs⟩
 
-/-- Safety (`INV-TEMP-04`): reported violations end as `.checkViolations`, never `.checkClean`. -/
+/-- Safety (`INV-TEMP-01`): reported violations end as `.checkViolations`, never `.checkClean`. -/
 theorem step_violations_never_clean (mode : OutputMode) (repo : TargetRepo)
     (items : NonEmpty ViolationKind) (evs : List Event) :
     runEvents (.awaitingDoctrine mode repo) (.doctrineViolations items :: evs) =
@@ -291,7 +291,7 @@ private def sampleViolations : NonEmpty ViolationKind :=
 
 private def argsOf (xs : List String) : Event := .argsReceived (xs.map CliArg.ofString)
 
-/-- Liveness (`INV-TEMP-01`): every `State` constructor is reachable from `.awaitingArgs`. -/
+/-- Liveness (`INV-TEMP-03`): every `State` constructor is reachable from `.awaitingArgs`. -/
 theorem all_states_reachable :
     (∃ evs, runEvents .awaitingArgs evs = .awaitingArgs) ∧
     (∃ mode evs, runEvents .awaitingArgs evs = .awaitingRepoPath mode) ∧
@@ -337,5 +337,28 @@ def dedupViolationTagCodes (items : NonEmpty ViolationKind) : List String :=
 @[simp] theorem mem_dedupViolationTagCodes (items : NonEmpty ViolationKind) (c : String) :
     c ∈ dedupViolationTagCodes items ↔ ∃ v ∈ items.toList, v.tag.code = c := by
   simp [dedupViolationTagCodes, List.mem_eraseDups]
+
+private theorem eraseDupsBy_loop_nodup {α : Type} [BEq α] [LawfulBEq α] (as acc : List α)
+    (h : acc.Nodup) : (List.eraseDupsBy.loop (· == ·) as acc).Nodup := by
+  induction as generalizing acc with
+  | nil => exact List.pairwise_reverse.mpr (List.Pairwise.imp (fun hne e => hne e.symm) h)
+  | cons a as ih =>
+    simp only [List.eraseDupsBy.loop]
+    cases hf : acc.any (fun x => a == x) with
+    | true => simpa [hf] using ih acc h
+    | false =>
+      dsimp only
+      refine ih (a :: acc) ?_
+      rw [List.nodup_cons]
+      refine ⟨?_, h⟩
+      intro hmem
+      have := List.any_eq_false.mp hf a hmem
+      simp at this
+
+/-- Conservation (`INV-CONTRACT-03`): the JSON `violationTags` list never repeats a tag code. -/
+theorem dedupViolationTagCodes_nodup (items : NonEmpty ViolationKind) :
+    (dedupViolationTagCodes items).Nodup := by
+  unfold dedupViolationTagCodes List.eraseDups List.eraseDupsBy
+  exact eraseDupsBy_loop_nodup _ [] List.nodup_nil
 
 end AspergillusV2.Machine.Slice0

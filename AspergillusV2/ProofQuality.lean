@@ -69,14 +69,6 @@ private def lastComponent : Name → String
   | .str _ s => s
   | _ => ""
 
-private def moduleNameOf (env : Environment) (n : Name) : Option Name :=
-  match env.getModuleIdxFor? n with
-  | some idx =>
-    if h : idx.toNat < env.header.moduleNames.size then
-      some env.header.moduleNames[idx.toNat]
-    else none
-  | none => none
-
 /-- One inspected declaration together with its defining module. -/
 private structure Candidate where
   name   : Name
@@ -144,7 +136,8 @@ private def trueTerminatedAnds : Expr → Option Nat
   | _ => none
 
 private def isSplitConst (nm : Name) : Bool :=
-  nm == ``ite || nm == ``dite || nm == ``cond || nm == ``Decidable.byCases || nm == ``Classical.byCases
+  nm == ``ite || nm == ``dite || nm == ``cond || nm == ``Decidable.byCases || nm == ``Classical.byCases ||
+  nm == ``Or.elim || nm == ``Or.casesOn || nm == ``Or.rec
 
 private def countSplits : Expr → Nat
   | .const nm _ => if isSplitConst nm then 1 else 0
@@ -168,12 +161,34 @@ private def appNodes : Expr → List Expr
 
 /-! ### Class 1: `reexportWrapperTheorem` (`docs/writing-proofs.md` §3.3) -/
 
+/-- Peel proof-term wrappers that restate their argument unchanged: `have h := p; h`, `id p`,
+    `Eq.mp rfl p`, `(p.symm).symm`. Every result is a subterm of the input (structural recursion). -/
+private def peelProofWrappers : Expr → Expr
+  | .mdata _ b => peelProofWrappers b
+  | .letE _ _ v (.bvar 0) _ => peelProofWrappers v
+  | e@(.app (.app (.const nm _) _) x) => if nm == ``id then peelProofWrappers x else e
+  | e@(.app (.app (.app (.app (.const nm _) _) _) h) x) =>
+    if nm == ``Eq.mp && (h.getAppFn.isConstOf ``rfl || h.getAppFn.isConstOf ``Eq.refl) then
+      peelProofWrappers x
+    else if nm == ``letFun then
+      match x with
+      | .lam _ _ (.bvar 0) _ => peelProofWrappers h
+      | _ => e
+    else if nm == ``Eq.symm then
+      match x with
+      | .app (.app (.app (.app (.const nm2 _) _) _) _) y =>
+        if nm2 == ``Eq.symm then peelProofWrappers y else e
+      | _ => e
+    else e
+  | e => e
+
 private def reexportViolations (env : Environment) (d : Candidate) : List ViolationKind :=
   match d.info with
   | .thmInfo tv =>
-    match (stripLams tv.value).getAppFn with
+    match (peelProofWrappers (stripLams tv.value)).getAppFn with
     | .const c _ =>
-      if c == d.name || isAuxName c then []
+      -- `True.intro`/`trivial` prove the unit proposition: restating `True` is not a re-export.
+      if c == d.name || isAuxName c || c == ``True.intro || c == ``trivial then []
       else
         match env.find? c with
         | some (.thmInfo other) =>
@@ -196,7 +211,7 @@ private def isTrivialReflProof : Expr → Bool
     match e.getAppFn with
     | .const nm _ =>
       if nm == ``rfl || nm == ``Eq.refl then true
-      else if nm == ``Exists.intro then isTrivialReflProof a
+      else if nm == ``Exists.intro || nm == ``Or.inl || nm == ``Or.inr then isTrivialReflProof a
       else if nm == ``Eq.ndrec || nm == ``Eq.rec then
         -- `cases` on an indexed discriminant transports the branch proof along `Eq.ndrec`.
         match f with
@@ -259,7 +274,7 @@ private def eliminationAlternatives (env : Environment) (e : Expr) : List Expr :
         match env.find? nm with
         | some (.defnInfo dv) => (matcherAltPositions 0 none dv.type).filterMap (args[·]?)
         | _ => []
-      else if isCasesOnRecursor env nm || lastComponent nm == "casesOn" then
+      else if isCasesOnRecursor env nm || lastComponent nm == "casesOn" || lastComponent nm == "casesAuxOn" then
         match env.find? nm.getPrefix with
         | some (.inductInfo iv) =>
           (args.drop (iv.numParams + 1 + iv.numIndices + 1)).take iv.ctors.length
@@ -449,7 +464,7 @@ private def conjViolations (env : Environment) (d : Candidate) : List ViolationK
 /-! ### Class 7: `manualBitBlastOrMissingSimpApi` (`docs/writing-proofs.md` §1.1, §2, §5) -/
 
 private def bitBlastLemmas : List Name :=
-  [`Nat.eq_of_testBit_eq, `BitVec.eq_of_getLsbD_eq]
+  [`Nat.eq_of_testBit_eq, `BitVec.eq_of_getLsbD_eq, `BitVec.eq_of_getElem_eq]
 
 private def bitBlastViolations (d : Candidate) : List ViolationKind :=
   match d.info with
@@ -526,8 +541,7 @@ private def inspectedCandidates (env : Environment) (pureMods : List NonEmptyTex
     match moduleNameOf env nm with
     | some mn => if modSet.contains mn.toString && !isAuxName nm then ⟨nm, ci, mn⟩ :: acc else acc
     | none => acc
-  env.constants.map₂.toList.foldl (init := env.constants.map₁.fold (init := []) step)
-    fun acc (nm, ci) => step acc nm ci
+  foldConstants env [] step
 
 private def violationLess (a b : ViolationKind) : Bool :=
   a.target.raw < b.target.raw || (a.target.raw == b.target.raw && a.tag.code < b.tag.code)

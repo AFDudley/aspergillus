@@ -61,6 +61,7 @@ private def domainFile : String := "FixtureDomain.lean"
 private def inspectFile : String := "FixtureInspect.lean"
 private def mainFile : String := "FixtureMain.lean"
 private def lakefile : String := "lakefile.toml"
+private def valuesFile : String := "FixtureDomain/Types/Values.lean"
 
 private def lakefileEdit (needle replacement : String) : MutationPatch :=
   one s!"lakefile.toml: {needle.replace "\n" "\\n"} → {replacement.replace "\n" "\\n"}"
@@ -131,15 +132,36 @@ def counterexample : ViolationTag → Counterexample
           (.append domainFile "\ninductive RawStr where\n  | mk (s : String)\n"),
         one "Option field"
           (.append domainFile "\nstructure RawOpt where\n  o : Option FixtureDomain.Color\n"),
-        one "Bool field in inspection lib" (.append inspectFile "\nstructure RawBool where\n  b : Bool\n") ]⟩
-  | .unvalidatedValueWrapper => .binary ⟨
-      two "Types.Values wrapper with public constructor"
-        (.write "FixtureDomain/Types/Values.lean" "structure BareWrapper where\n  raw : Nat\n")
-        (.prepend domainFile "import FixtureDomain.Types.Values\n"),
-      [ two "Types.Values wrapper with private mk but no Prop invariant"
-          (.write "FixtureDomain/Types/Values.lean"
-            "structure NoInvariant where\n  private mk ::\n  raw : Nat\n")
-          (.prepend domainFile "import FixtureDomain.Types.Values\n") ]⟩
+        one "Bool field in inspection lib" (.append inspectFile "\nstructure RawBool where\n  b : Bool\n"),
+        one "ByteArray field" (.append domainFile "\nstructure RawBytes where\n  bytes : ByteArray\n"),
+        one "FloatArray field" (.append domainFile "\nstructure RawFloats where\n  xs : FloatArray\n"),
+        one "String.Pos.Raw field" (.append domainFile "\nstructure RawPos where\n  pos : String.Pos.Raw\n"),
+        one "value parameter of a structure" (.append domainFile "\nstructure Indexed (n : Nat) where\n  u : Unit\n"),
+        one "value index of an inductive family"
+          (.append domainFile "\ninductive IndexedFam : Nat → Type where\n  | mk : IndexedFam 0\n") ]⟩
+  | .unvalidatedValueWrapper =>
+    let valuesPatch (label body : String) : MutationPatch :=
+      two label (.write valuesFile body) (.prepend domainFile "import FixtureDomain.Types.Values\n")
+    .binary ⟨
+      valuesPatch "Types.Values wrapper with public constructor" "structure BareWrapper where\n  raw : Nat\n",
+      [ valuesPatch "Types.Values wrapper with private mk but no Prop invariant"
+          "structure NoInvariant where\n  private mk ::\n  raw : Nat\n",
+        valuesPatch "invariant `raw = raw`"
+          "structure Refl where\n  private mk ::\n  raw : Nat\n  ok : raw = raw\n",
+        valuesPatch "invariant `raw ≤ raw`"
+          "structure Le where\n  private mk ::\n  raw : Nat\n  ok : raw ≤ raw\n",
+        valuesPatch "invariant `raw.length < raw.length + 1`"
+          "structure Succ where\n  private mk ::\n  raw : String\n  ok : raw.length < raw.length + 1\n",
+        valuesPatch "invariant that reduces to True through a helper def"
+          "def Triv (_ : Nat) : Prop := True\n\nstructure ViaHelper where\n  private mk ::\n  raw : Nat\n  ok : Triv raw\n",
+        valuesPatch "excluded-middle invariant"
+          "structure Middle where\n  private mk ::\n  raw : Nat\n  ok : raw = 0 ∨ raw ≠ 0\n",
+        valuesPatch "invariant padded with `∧ True`"
+          "structure Padded where\n  private mk ::\n  raw : Nat\n  ok : raw ≠ 0 ∧ True\n",
+        valuesPatch "constant ∀ around a trivial invariant"
+          "structure Forall where\n  private mk ::\n  raw : Nat\n  ok : ∀ _ : Unit, raw = raw\n",
+        valuesPatch "second carrier field without any invariant"
+          "structure Unreferenced where\n  private mk ::\n  raw : Nat\n  other : Nat\n  ok : other ≠ 0\n" ]⟩
   | .pureImportsShell => .binary ⟨
       one "inspection lib imports shell module"
         (.prepend inspectFile "import FixtureShell.ExternalTool\n"),
@@ -148,20 +170,36 @@ def counterexample : ViolationTag → Counterexample
   | .pureImportsLeanCompiler => .binary ⟨
       one "domain lib imports Lean.Data.Json" (.prepend domainFile "import Lean.Data.Json\n"),
       [ one "domain lib imports Lean" (.prepend domainFile "import Lean\n") ]⟩
-  | .unauthorizedSubprocess => .binary ⟨
-      two "IO.Process.output in unauthorized shell module"
-        (.write "FixtureShell/Rogue.lean"
-          "def rogue : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n")
-        (.prepend "FixtureShell.lean" "import FixtureShell.Rogue\n"),
+  | .unauthorizedSubprocess =>
+    let rogueModule (label body : String) : MutationPatch :=
+      two label (.write "FixtureShell/Rogue.lean" body) (.prepend "FixtureShell.lean" "import FixtureShell.Rogue\n")
+    .binary ⟨
+      rogueModule "IO.Process.output in unauthorized shell module"
+        "def rogue : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n",
       [ one "IO.Process.spawn in production exe"
           (.append mainFile "\ndef spawnRogue : IO Unit := do\n  let _ ← IO.Process.spawn { cmd := \"true\" }\n  pure ()\n"),
         two "Lean.findSysroot in production exe"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\ndef sysrootRogue : IO System.FilePath := Lean.findSysroot\n") ]⟩
+          (.append mainFile "\ndef sysrootRogue : IO System.FilePath := Lean.findSysroot\n"),
+        rogueModule "transitive Lake.captureProc in unauthorized shell module"
+          "import Lake\n\ndef rogue : IO Unit := do\n  let _ ← (Lake.captureProc { cmd := \"true\" } : Lake.LogIO String).run?\n  pure ()\n",
+        two "transitive Lake.captureProc in production exe"
+          (.prepend mainFile "import Lake\n")
+          (.append mainFile "\ndef rogue : IO Unit := do\n  let _ ← (Lake.captureProc { cmd := \"true\" } : Lake.LogIO String).run?\n  pure ()\n"),
+        rogueModule "local @[extern] binding of the spawn primitive in shell module"
+          "@[extern \"lean_io_process_spawn\"]\nopaque spawnRaw (args : IO.Process.SpawnArgs) : IO (IO.Process.Child args.toStdioConfig)\n\ndef rogue : IO Unit := do\n  let _ ← spawnRaw { cmd := \"true\" }\n  pure ()\n" ]⟩
   | .forbiddenEscapeHatch => .binary ⟨
       one "head!" (.append domainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n"),
       [ one "getD" (.append domainFile "\ndef withDefault (o : Option Nat) : Nat := o.getD 0\n"),
+        one "Array.get!Internal"
+          (.append domainFile "\ndef getInternal (xs : Array Nat) : Nat := Array.get!Internal xs 0\n"),
+        one "List.headD" (.append domainFile "\ndef headFallback (xs : List Nat) : Nat := xs.headD 0\n"),
+        one "List.getLastD" (.append domainFile "\ndef lastFallback (xs : List Nat) : Nat := xs.getLastD 0\n"),
         one "panic! in production exe" (.append mainFile "\ndef panics : Nat := panic! \"boom\"\n"),
+        one "panicWithPos in production exe"
+          (.append mainFile "\ndef panicsPos : Nat := panicWithPos \"M\" 1 1 \"boom\"\n"),
+        one "Array.get!Internal in production exe"
+          (.append mainFile "\ndef getInternal (xs : Array Nat) : Nat := Array.get!Internal xs 0\n"),
         one "pathExists in production exe"
           (.append mainFile "\ndef pathProbe : IO Bool := System.FilePath.pathExists \"x\"\n"),
         one "head! in production exe"
@@ -174,14 +212,39 @@ def counterexample : ViolationTag → Counterexample
       [ one "#print" (.append domainFile "\n#print Nat\n"),
         one "#check" (.append domainFile "\n#check Nat\n"),
         one "set_option" (.append domainFile "\nset_option maxRecDepth 1024\n"),
-        one "#print in inspection lib" (.append inspectFile "\n#print Nat\n") ]⟩
-  | .weakBuildOption => .binary ⟨
+        one "#print in inspection lib" (.append inspectFile "\n#print Nat\n"),
+        one "#guard (unparseable under loadExts := false)"
+          (.append domainFile "\n#guard true\n\ndef afterGuard : Nat := 1\n"),
+        one "#reduce (unparseable under loadExts := false)"
+          (.append domainFile "\n#reduce 1 + 1\n\ndef afterReduce : Nat := 1\n"),
+        one "#guard swallowed by error recovery after an unregistered term syntax"
+          (.append domainFile "\ndef interpolated (n : Nat) : String := s!\"n={n}\"\n\n#guard true\n"),
+        two "run_cmd with build-time IO in inspection lib"
+          (.prepend inspectFile "import Lean\n")
+          (.append inspectFile "\nrun_cmd Lean.logInfo \"x\"\n\ndef afterRunCmd : Nat := 1\n"),
+        two "run_meta in inspection lib"
+          (.prepend inspectFile "import Lean\n")
+          (.append inspectFile "\nrun_meta pure ()\n"),
+        one "open … in #eval" (.append domainFile "\nopen Nat in\n#eval 1\n"),
+        one "open … in open … in #eval" (.append domainFile "\nopen Nat in\nopen List in\n#eval 1\n"),
+        one "set_option … in #eval" (.append domainFile "\nset_option maxRecDepth 100 in\n#eval 1\n"),
+        one "open … in macro" (.append domainFile "\nopen Nat in\nmacro \"foo\" : term => `(1)\n"),
+        one "open … in #guard" (.append domainFile "\nopen Nat in\n#guard 1 + 1 == 2\n") ]⟩
+  | .weakBuildOption =>
+    let weakArg (needle : String) (file : String) : MutationPatch :=
+      two s!"moreLeanArgs -Dweak.warningAsError=false on {needle}"
+        (.replace lakefile s!"name = \"{needle}\"" s!"name = \"{needle}\"\nmoreLeanArgs = [\"-Dweak.warningAsError=false\"]")
+        (.append file "\ndef unusedVar (x : Nat) : Nat := 1\n")
+    .binary ⟨
       lakefileEdit "warningAsError = true" "warningAsError = false",
       [ lakefileEdit "autoImplicit = false" "autoImplicit = true",
         lakefileEdit "relaxedAutoImplicit = false" "relaxedAutoImplicit = true",
         lakefileEdit "relaxedAutoImplicit = false\n" "",
         lakefileEdit "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nleanOptions = {warningAsError = false}",
-        lakefileEdit "name = \"FixtureInspect\"" "name = \"FixtureInspect\"\nmoreLeanArgs = [\"-DwarningAsError=false\"]" ]⟩
+        lakefileEdit "name = \"FixtureInspect\"" "name = \"FixtureInspect\"\nmoreLeanArgs = [\"-DwarningAsError=false\"]",
+        weakArg "FixtureDomain" domainFile,
+        weakArg "FixtureShell" "FixtureShell/ExternalTool.lean",
+        weakArg "fixture_app" mainFile ]⟩
   | .invalidBuildGraph => .binary ⟨
       lakefileEdit "testDriver = \"fixture_tests\"" "testDriver = \"missing_exe\"",
       [ lakefileEdit "inspectionLib = \"FixtureInspect\"" "inspectionLib = \"NoSuchLib\"",
@@ -195,18 +258,32 @@ def counterexample : ViolationTag → Counterexample
         one "duplicate subject across declarations"
           (.append domainFile
             "\n/-- Concept: Dup is a thing. -/\ndef Left.dup : Nat := 1\n\n/-- Concept: Dup is another thing. -/\ndef Right.dup : Nat := 2\n") ]⟩
-  | .reexportWrapperTheorem => .binary ⟨
+  | .reexportWrapperTheorem =>
+    let base := "\ntheorem reexportBase (n : Nat) : n + 0 = n := by omega\n"
+    .binary ⟨
       one "theorem restating another theorem of identical type"
-        (.append domainFile
-          "\ntheorem reexportBase (n : Nat) : n + 0 = n := by omega\n\ntheorem reexportWrap (n : Nat) : n + 0 = n := reexportBase n\n"),
+        (.append domainFile (base ++ "\ntheorem reexportWrap (n : Nat) : n + 0 = n := reexportBase n\n")),
       [ one "wrapper of a core library theorem"
-          (.append domainFile "\ntheorem reexportCore (n : Nat) : n + 0 = n := Nat.add_zero n\n") ]⟩
+          (.append domainFile "\ntheorem reexportCore (n : Nat) : n + 0 = n := Nat.add_zero n\n"),
+        one "have h := base; exact h"
+          (.append domainFile (base ++ "\ntheorem reexportHave (n : Nat) : n + 0 = n := by\n  have h := reexportBase n\n  exact h\n")),
+        one "id (base n)"
+          (.append domainFile (base ++ "\ntheorem reexportId (n : Nat) : n + 0 = n := id (reexportBase n)\n")),
+        one "Eq.mp rfl (base n)"
+          (.append domainFile (base ++ "\ntheorem reexportMp (n : Nat) : n + 0 = n := Eq.mp rfl (reexportBase n)\n")),
+        one "(base n).symm.symm"
+          (.append domainFile (base ++ "\ntheorem reexportSymm (n : Nat) : n + 0 = n := (reexportBase n).symm.symm\n")) ]⟩
   | .trivialCasesRflRestatement => .binary ⟨
       one "cases <;> rfl"
         (.append domainFile "\ntheorem casesRfl (c : FixtureDomain.Color) : c.next.next = c := by\n  cases c <;> rfl\n"),
       [ one "match whose branches are all rfl"
           (.append domainFile
-            "\ntheorem matchRfl : (c : FixtureDomain.Color) → c.next.next = c\n  | .red => rfl\n  | .green => rfl\n") ]⟩
+            "\ntheorem matchRfl : (c : FixtureDomain.Color) → c.next.next = c\n  | .red => rfl\n  | .green => rfl\n"),
+        one "Nat cases <;> rfl (Nat.casesAuxOn)"
+          (.append domainFile "\ntheorem natCasesRfl (n : Nat) : n + 0 = n := by\n  cases n <;> rfl\n"),
+        one "cases <;> exact Or.inl rfl"
+          (.append domainFile
+            "\ntheorem casesOrInl (c : FixtureDomain.Color) : c.next.next = c ∨ c = c := by\n  cases c <;> exact Or.inl rfl\n") ]⟩
   | .echoingOrHardcodedNegationHyp => .binary ⟨
       one "hypothesis echoing the if-guard of the function in the conclusion"
         (.append domainFile
@@ -232,14 +309,21 @@ def counterexample : ViolationTag → Counterexample
         (.append domainFile
           "\ndef NestedConj : Nat → Prop\n  | 0 => True\n  | n + 1 => NestedConj n ∧ (n < 5 ∧ True)\n"),
       [] ⟩
-  | .manualBitBlastOrMissingSimpApi => .binary ⟨
+  | .manualBitBlastOrMissingSimpApi =>
+    let facts :=
+      "theorem fact1 (n : Nat) : n + 0 = n := by omega\n\ntheorem fact2 (n : Nat) : 0 + n = n := by omega\n\ntheorem fact3 (n : Nat) : n * 1 = n := by omega\n\ntheorem fact4 (n : Nat) : 1 * n = n := by omega\n\ntheorem fact5 (n : Nat) : n - 0 = n := by omega\n"
+    let factsModule (suffix : String) (label : String) : MutationPatch :=
+      two label (.write "FixtureDomain/Facts.lean" (facts ++ suffix)) (.prepend domainFile "import FixtureDomain.Facts\n")
+    .binary ⟨
       one "Nat.eq_of_testBit_eq with three case splits"
         (.append domainFile
           "\ntheorem bitBlast (a b : Nat) (h : ∀ i, a.testBit i = b.testBit i) : b = a := by\n  apply Eq.symm\n  apply Nat.eq_of_testBit_eq\n  intro i\n  by_cases _h1 : i = 0 <;> by_cases _h2 : i = 1 <;> by_cases _h3 : i = 2 <;> exact h i\n"),
-      [ two "module with five theorems and no simp/grind lemma"
-          (.write "FixtureDomain/Facts.lean"
-            "theorem fact1 (n : Nat) : n + 0 = n := by omega\n\ntheorem fact2 (n : Nat) : 0 + n = n := by omega\n\ntheorem fact3 (n : Nat) : n * 1 = n := by omega\n\ntheorem fact4 (n : Nat) : 1 * n = n := by omega\n\ntheorem fact5 (n : Nat) : n - 0 = n := by omega\n")
-          (.prepend domainFile "import FixtureDomain.Facts\n") ]⟩
+      [ one "BitVec.eq_of_getElem_eq with three case splits"
+          (.append domainFile
+            "\ntheorem bitBlastBv (a b : BitVec 8) (h : ∀ i (hi : i < 8), a[i] = b[i]) : a = b := by\n  apply BitVec.eq_of_getElem_eq\n  intro i hi\n  by_cases _h1 : i = 0 <;> by_cases _h2 : i = 1 <;> by_cases _h3 : i = 2 <;> exact h i hi\n"),
+        factsModule "" "module with five theorems and no simp/grind lemma",
+        factsModule "\n@[simp] def simpDef : Nat := 1\n" "five theorems whose only @[simp] is on a def",
+        factsModule "\nattribute [simp] Nat.add_comm\n" "five theorems whose only simp is `attribute [simp]` of a foreign theorem" ]⟩
 
 /-! ### Scratch repository plumbing -/
 
@@ -415,6 +499,60 @@ private def runEnvironmentProbe (tag : ViolationTag) (probe : IO (List Violation
     else pure (.error s!"probe tags {codes} ≠ [{tag.code}]")
   catch e => pure (.error s!"IO error: {e}")
 
+/-! ### Negative-control corpus: legitimate idioms the doctrine must keep accepting -/
+
+/-- Real, idiomatic pure Lean the checker must never refuse (`lake build` exit 0, `check` exit 0,
+    `"ok": true`, `"violationTags": []`). A false positive is as much a bug as a false negative. -/
+private def idiomEdits : List FileEdit := [
+  .append domainFile (
+    "\ntheorem trivialFact : True := trivial\n" ++
+    "\nopen Nat in\ntheorem addZeroOpen (n : Nat) : n + 0 = n := by omega\n" ++
+    "\nopen Nat in\nopen List in\ntheorem openTwice (xs : List Nat) : xs.length = xs.length := rfl\n" ++
+    "\nnamespace FixtureIdioms\n\n" ++
+    "structure Pick where\n  idx : Fin 5\n\n" ++
+    "structure Box (α : Type) where\n  val : α\n\n" ++
+    "inductive Tree (α : Type) where\n  | leaf\n  | node (l : Tree α) (v : α) (r : Tree α)\n\n" ++
+    "def greeting (n : Nat) : String := s!\"hello {n}\"\n\n" ++
+    "/-- Documentation may mention `#eval greeting 1` and `run_cmd` without being a command. -/\n" ++
+    "def documented : String := \"#guard #reduce run_cmd\"\n\n" ++
+    "-- #reduce 1 + 1 inside a line comment\n" ++
+    "/- block /- nested #print Nat -/ still a comment #eval 1 -/\n" ++
+    "def bits : BitVec 8 := 5#8\n\n" ++
+    "def rawLiteral : String := r#\"#eval \"quoted\" run_meta\"#\n\n" ++
+    "def charHash : Char := '#'\n\n" ++
+    "theorem greetingLen (n : Nat) : (greeting n).length = (greeting n).length := rfl\n\n" ++
+    "end FixtureIdioms\n\n" ++
+    "/-- Last command of the file: infix operators and tactics are unknown to the `loadExts := false` parser. -/\n" ++
+    "theorem lastLe (a b : Nat) (h : a ≤ b) : a ≤ b + 1 := by omega\n"),
+  .write "FixtureDomain/Types/Values.lean" (
+    "def NonZero (n : Nat) : Prop := n ≠ 0\n\n" ++
+    "structure Pos where\n  private mk ::\n  raw : Nat\n  valid : raw ≠ 0\n\n" ++
+    "structure ViaHelper where\n  private mk ::\n  raw : Nat\n  valid : NonZero raw\n\n" ++
+    "structure Ordered where\n  private mk ::\n  lo : Nat\n  hi : Nat\n  valid : lo ≤ hi\n"),
+  .prepend domainFile "import FixtureDomain.Types.Values\n",
+  .write "FixtureShell/Reader.lean" (
+    "import FixtureShell.ExternalTool\n\n" ++
+    "def readIt (p : System.FilePath) : IO String := do\n  IO.println \"reading\"\n  IO.FS.readFile p\n\n" ++
+    "def viaTool : IO UInt32 := FixtureShell.ExternalTool.runTrue\n"),
+  .prepend "FixtureShell.lean" "import FixtureShell.Reader\n"]
+
+private def runIdiomCorpus (bin template scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "idiom-corpus"
+  try
+    freshCopy template dir
+    for e in idiomEdits do applyEdit dir e
+    let built ← runIn dir "lake" #["build"]
+    if built.exitCode != 0 then
+      return .error (failureText "idiom corpus does not compile cleanly" built)
+    match ← runCheck bin dir with
+    | .error e => return .error e
+    | .ok v =>
+      if v.exitCode == 0 && v.ok && v.tags.isEmpty then return .ok ()
+      else return .error s!"legitimate idiom refused (false positive)\n{v.raw}"
+  catch e => return .error s!"IO error: {e}"
+  finally
+    IO.FS.removeDirAll dir
+
 /-! ### Shell-edge refusals (outside `ViolationKind`; asserted on the real binary) -/
 
 private structure ShellEdge where
@@ -558,7 +696,10 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
   let tagJobs := (ViolationTag.all.map (patchJobs bin template scratch)).flatten
   let edgeJobs := shellEdges.zipIdx.map fun (edge, idx) =>
     { label := s!"shell edge / {edge.label}", run := runShellEdge bin template scratch idx edge : Job }
-  runJobs failures (tagJobs ++ edgeJobs)
+  let corpusJobs : List Job := [
+    { label := "negative control / legitimate pure idiom corpus builds and checks clean"
+      run := runIdiomCorpus bin template scratch : Job }]
+  runJobs failures (tagJobs ++ edgeJobs ++ corpusJobs)
 
 def main : IO UInt32 := do
   let cwd ← IO.currentDir
