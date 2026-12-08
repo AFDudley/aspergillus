@@ -1,0 +1,99 @@
+# Stratum-1 Invariants (`aspergillus` v2)
+
+Every domain invariant of `aspergillus` v2, stated formally over `glossary.md`
+before choosing or finalizing data structures and transitions (Stratum 1 of
+`docs/process.md`).
+
+Each invariant is classified as a **`machine-clause`** (enforced at its highest
+applicable rung: `Construction → Proof → Check`) or a **`domain-assumption`**
+(an external boundary fact verified at runtime).
+
+**Slice-0 scope:** Slice 0 enforces all Core, Contract, Architecture/Purity,
+Logical-Pillar, Temporal, Double-Loop Testing, and Doctrine/Proof-Quality
+invariants end-to-end through the compiled `aspergillus` binary. Existing pure
+foundations (`ByteSpan`, `DisjointSpans`, `CstNode`/`Contraction`,
+`StatementCertificate`, `Mend.{Classify,Graph}`) also satisfy their Stratum-2/3
+type and proof invariants now and wire into CLI verbs in Slices 1–2.
+
+---
+
+## 1. Core Machine Invariant (`process.md` §1.2)
+
+- **INV-CORE-01** (`machine-clause`, rung: `Construction + Proof`):
+  Every CLI command executes through one pure explicit `Machine` (`State`, `Event`, `Effect`, `TerminalOutcome`, `step`) driven by one thin Topology-2 shell trampoline.
+- **INV-CORE-02** (`machine-clause`, rung: `Construction`):
+  No pure `Machine` transition performs I/O; every external observation enters as a closed `Event` produced by executing a closed `Effect`.
+- **INV-CORE-03** (`machine-clause`, rung: `Construction + Proof`):
+  One authoritative `ViolationTag` enum owns every `Doctrine` and proof-quality refusal class (zero split tag enums), with kernel-proved `mem_all`, `all_nodup`, and `code_injective`.
+
+## 2. Whole-Machine Precondition & Postcondition (`process.md` §1.3)
+
+- **INV-CONTRACT-01** (`machine-clause`, rung: `Check + Proof`, precondition):
+  Every `check` invocation parses its CLI arguments once into a closed `CliInvocation` before executing any effect, refusing unknown flags or malformed invocations with exit code `2`.
+- **INV-CONTRACT-02** (`machine-clause`, rung: `Construction + Proof`, postcondition):
+  Every `Machine.step` transitions any admissible state to either a strictly closer-to-terminal state with a closed `Effect`, or a closed `TerminalOutcome` (`.help`, `.checkClean`, `.checkViolations`, `.parseError`, `.refused`).
+- **INV-CONTRACT-03** (`machine-clause`, rung: `Check`, postcondition):
+  Every `aspergillus --json check <repo>` refusal emits valid JSON with `"ok": false` and exact deduplicated `"violationTags"` drawn strictly from `ViolationTag.code`.
+
+## 3. Architecture, FCIS Purity, External Boundary, and Zero Fuel
+
+- **INV-ARCH-01** (`machine-clause`, rung: `Construction`):
+  No pure core (`AspergillusV2`) imports a shell (`AspergillusV2Shell`) or `Lean.Json`.
+- **INV-ARCH-02** (`machine-clause`, rung: `Construction`):
+  No pure core executes a side-effect (`IO`, `EIO`, `BaseIO`, `EST`, `Init.Util.*`, `Init.System.*`, `unsafe`, local `@[extern]`/`@[implemented_by]`).
+- **INV-ARCH-03** (`machine-clause`, rung: `Construction`):
+  No domain `structure` or `inductive` field outside `*.Types.Values.*` carries a raw primitive (`String`, `Nat`, `Bool`, `Option`, fixed-width integers); every value wrapper in `*.Types.Values.*` uses `private mk ::` with a non-trivial `Prop` invariant.
+- **INV-ARCH-04** (`machine-clause`, rung: `Construction`):
+  Every external tool invocation (`IO.Process.*`, `Lean.findSysroot`) is confined strictly to `AspergillusV2Shell.ExternalTool` over the closed `ExternalTool` sum with an explicit `ExitPolicy`.
+- **INV-ARCH-05** (`machine-clause`, rung: `Construction`):
+  Zero `partial`, zero `sorry`, zero `unsafe`, zero `!`/`getD`/`panic*`/`pathExists` escape hatches in any production library or executable.
+- **INV-ARCH-06** (`machine-clause`, rung: `Construction + Proof`):
+  Zero arbitrary hardcoded fuel constants (e.g., `exprFuel := 256`) in pure checkers or traversals; every recursion terminates structurally on AST/`Expr`/`List` structure or by well-founded measure (`termination_by`).
+- **INV-ARCH-07** (`machine-clause`, rung: `Construction + Proof`):
+  `aspergillus --help` text and CLI parsing share one derived closed token table (`allSubcommands`, `allGlobalFlags` with kernel completeness proofs); unknown leading tokens are proved rejected.
+- **INV-ARCH-08** (`machine-clause`, rung: `Check`):
+  Build-graph verification rejects `lakefile.lean`, weak compiler options, missing `lean-toolchain`, stale `.olean` artifacts (via `lake --no-build --rehash build`), and `.setup.json` option mismatches fail-closed.
+
+## 4. Four Logical System Pillars (`process.md` §3.1)
+
+- **INV-LOGIC-01** (`machine-clause`, rung: `Proof`, Soundness):
+  Every kernel proof depends solely on `propext`, `Classical.choice`, and `Quot.sound` (zero `sorryAx`, zero `Lean.ofReduceBool`, zero custom axioms).
+- **INV-LOGIC-02** (`machine-clause`, rung: `Construction`, Completeness):
+  Every `Machine.step`, CLI parser, `ViolationTag.code`, and `counterexample : ViolationTag → NonEmpty MutationPatch` match is total and exhaustive under `warningAsError = true` (zero `_ =>` catch-alls over closed sums).
+- **INV-LOGIC-03** (`machine-clause`, rung: `Proof`, Conservation):
+  `Certificate.compare` returns `[]` iff `NoHarm` holds; `Mend.topoOrder` preserves all graph modules without duplication or loss and orders dependencies strictly before dependents.
+- **INV-LOGIC-04** (`machine-clause`, rung: `Construction + Check`, Substance):
+  Every `ViolationTag` has a real compiling counterexample verified against the real compiled `aspergillus` binary (exact-tag refusal), confirmed live by mechanical sabotage (stubbing violations flips every tag red).
+
+## 5. Four Temporal & Operational Properties (`process.md` §3.2)
+
+- **INV-TEMP-01** (`machine-clause`, rung: `Proof`, Safety):
+  `Machine.step` preserves admissibility on every transition and never emits `.checkClean` when any violation exists.
+- **INV-TEMP-02** (`machine-clause`, rung: `Proof`, Termination):
+  Every `Machine.step` strictly decreases a well-founded `State.rank : State → Nat` measure toward `.done`, guaranteeing finite termination with zero spin.
+- **INV-TEMP-03** (`machine-clause`, rung: `Proof`, Liveness):
+  Every `Machine.State` is reachable from the initial state via `runEvents`, and every non-terminal state transitions cleanly on every `Event`.
+- **INV-TEMP-04** (`machine-clause`, rung: `Proof`, Controllability):
+  Every shell refusal event drives any non-terminal state cleanly to `.done (.refused r)` without panicking or leaking partial state.
+- **INV-TEMP-05** (`machine-clause`, rung: `Proof`, Contraction Termination & Monotonicity):
+  `Syntax.contractFixpoint` terminates by `termination_by t.nodeCount` (zero fuel), never increases `nodeCount`, and preserves `accepts`.
+
+## 6. Formal Double Loop: Inner-Loop & Outer-Loop E2E Invariants (`process.md` §8.0, §8.4, §8.8)
+
+- **INV-TEST-01** (`machine-clause`, rung: `Construction + Check`, Inner Loop 1):
+  Zero example-based unit test scripts over pure core functions; pure-core guarantees live in Stratum-2 types and Stratum-3 kernel proofs.
+- **INV-TEST-02** (`machine-clause`, rung: `Construction + Check`, Inner Loop 2):
+  Zero mocks, stubs, fakes, or test doubles anywhere in production code or `Tests/`.
+- **INV-TEST-03** (`machine-clause`, rung: `Check`, Outer Loop E2E):
+  Every E2E test in `Tests/Main.lean` invokes the real compiled `.lake/build/bin/aspergillus` binary in isolated temporary repositories, walks the computed `Machine` transition tour, verifies every `ViolationTag` counterexample with exact deduplicated `"violationTags"`, and verifies every shell-edge refusal.
+- **INV-TEST-04** (`machine-clause`, rung: `Check`, Adversarial Duals):
+  Slice 0 closes with mechanical sabotage verification plus fresh independent adversarial red-teaming (Safety Red Team + Size Red Team) producing zero executable bypasses against the real compiled binary.
+
+## 7. Domain Assumptions (`D` — External Boundaries)
+
+- **DA-GIT-01** (`domain-assumption`, boundary: `Git`):
+  `git ls-files` accurately enumerates tracked and non-ignored `.lean` files in a repository when `GIT_*` redirection vars are scrubbed.
+- **DA-LAKE-01** (`domain-assumption`, boundary: `Lake`):
+  `Lake.Toml.loadToml` and `Lake.*Config.decodeToml` faithfully decode `lakefile.toml`, and `lake --no-build --rehash build` faithfully verifies `.olean` content-hash freshness.
+- **DA-LEAN-01** (`domain-assumption`, boundary: `Lean`):
+  `Lean.importModules` loads elaborated `Lean.Environment` constants matching compiled `.olean` artifacts, and Lean's kernel soundly verifies all Stratum-3 proofs.
