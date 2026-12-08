@@ -1,0 +1,10 @@
+import AspergillusV2Shell.ExternalTool
+import AspergillusV2Shell.Store
+import AspergillusV2Shell.Doctrine
+
+/-!
+  `AspergillusV2Shell`: Thin imperative shell driving `AspergillusV2` over real
+  Lake build graphs, `Lean.Environment`, and authorized external tools.
+-/
+namespace AspergillusV2Shell
+end AspergillusV2Shell

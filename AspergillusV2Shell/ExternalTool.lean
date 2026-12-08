@@ -1,0 +1,295 @@
+import Lean
+import Lean.Data.Json
+import AspergillusV2.Types.Values
+import AspergillusV2.Types.Domain
+
+/-!
+  Single authorized subprocess adapter confined strictly to `AspergillusV2Shell.ExternalTool`.
+  - Provides `probePath` via `symlinkMetadata.toBaseIO` returning closed `FileProbe` (zero `pathExists`).
+  - Parses `~/.exophial/host.json` eagerly via `Lean.FromJson` into closed `HostConfig`.
+  - Enforces an explicit closed `ExitPolicy` on every `runTool` call.
+  - Confines ALL subprocess spawns (`IO.Process.output`) exclusively inside this module.
+  - Scrubs `GIT_*` redirection environment variables unconditionally on every `.git` invocation.
+-/
+
+namespace AspergillusV2Shell.ExternalTool
+
+open Lean (Json FromJson)
+open AspergillusV2.Types.Values
+open AspergillusV2.Types.Domain
+
+/-- Classify a filesystem path via `lstat` (`symlinkMetadata.toBaseIO`):
+    returns `.ok .absent` strictly on `ENOENT` (`.noFileOrDirectory`), failing closed on
+    permission or I/O errors (`EACCES`, `ENOTDIR`, etc.). -/
+def probePath (p : System.FilePath) : IO (Except String FileProbe) := do
+  match ← p.symlinkMetadata.toBaseIO with
+  | .error (.noFileOrDirectory ..) => return .ok .absent
+  | .error e => return .error s!"cannot stat {p}: {e}"
+  | .ok md =>
+    match md.type with
+    | .file    => return .ok .regularFile
+    | .dir     => return .ok .directory
+    | .symlink => return .ok .symlink
+    | .other   => return .ok .other
+
+/-- Closed outcome for `ExitPolicy.probeExitStatus`, forcing callers to match BOTH arms. -/
+inductive ProbedToolOutput where
+  | exitedZero    (stdout : String) (stderr : String)
+  | exitedNonZero (exitCode : UInt32) (stdout : String) (stderr : String)
+  deriving Repr, BEq
+
+/-- Explicit closed exit-code and stderr policy required on every `runTool` call. -/
+inductive ExitPolicy where
+  | requireZero
+  | requireZeroAndEmptyStderr
+  | requireCodeAndEmptyStderr (expectedCode : UInt32)
+  | probeExitStatus
+  deriving Repr, BEq
+
+def ExitPolicy.Result : ExitPolicy → Type
+  | .requireZero                 => String × String
+  | .requireZeroAndEmptyStderr   => String
+  | .requireCodeAndEmptyStderr _ => String
+  | .probeExitStatus             => ProbedToolOutput
+
+/-- Closed host tool-override configuration parsed eagerly from `~/.exophial/host.json`. -/
+structure HostConfig where
+  ape        : Option NonEmptyText := none
+  konclude   : Option NonEmptyText := none
+  pantograph : Option NonEmptyText := none
+  git        : Option NonEmptyText := none
+  lake       : Option NonEmptyText := none
+  curl       : Option NonEmptyText := none
+  podman     : Option NonEmptyText := none
+  deriving Repr, BEq
+
+private def parseToolOverrideValue (key : String) (val : Json) : Except String NonEmptyText := do
+  let raw ← match val.getStr? with
+    | .ok s => pure s
+    | .error _ => throw s!"host.json key '{key}' must be a non-empty file path string"
+  let trimmed := raw.trimAscii.toString
+  match NonEmptyText.parse trimmed with
+  | .ok ne => pure ne
+  | .error _ => throw s!"host.json key '{key}' cannot be empty"
+
+instance : FromJson HostConfig where
+  fromJson?
+    | .obj obj =>
+      obj.toList.foldlM (init := ({} : HostConfig)) fun cfg (key, val) =>
+        match key with
+        | "ape"        => do pure { cfg with ape        := some (← parseToolOverrideValue key val) }
+        | "konclude"   => do pure { cfg with konclude   := some (← parseToolOverrideValue key val) }
+        | "pantograph" => do pure { cfg with pantograph := some (← parseToolOverrideValue key val) }
+        | "git"        => do pure { cfg with git        := some (← parseToolOverrideValue key val) }
+        | "lake"       => do pure { cfg with lake       := some (← parseToolOverrideValue key val) }
+        | "curl"       => do pure { cfg with curl       := some (← parseToolOverrideValue key val) }
+        | "podman"     => do pure { cfg with podman     := some (← parseToolOverrideValue key val) }
+        | _            => throw s!"unknown key '{key}' in host.json"
+    | _ => throw "host.json must contain a JSON object at top level"
+
+private inductive ExecFileStatus where
+  | executable
+  | notFoundOrNotFile
+  | notExecutable
+  deriving Repr, BEq
+
+private inductive FindExecResult where
+  | found (path : String)
+  | notFound (pathUnset : Bool)
+  deriving Repr, BEq
+
+private def checkExecutableFile (p : System.FilePath) : IO (Except String ExecFileStatus) := do
+  match ← p.metadata.toBaseIO with
+  | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) =>
+    return .ok .notFoundOrNotFile
+  | .error e =>
+    return .error s!"cannot stat {p}: {e}"
+  | .ok md =>
+    if md.type != .file then
+      return .ok .notFoundOrNotFile
+    try
+      let out ← IO.Process.output {
+        cmd  := "/bin/sh"
+        args := #["-c", "test -f \"$1\" && test -x \"$1\"", "aspergillus-exec-check", p.toString]
+      }
+      if out.exitCode == 0 then
+        return .ok .executable
+      else if out.exitCode == 1 then
+        return .ok .notExecutable
+      else
+        return .error s!"failed checking execute permission for {p} (exit {out.exitCode}): {out.stderr}"
+    catch e =>
+      return .error s!"failed spawning /bin/sh to check execute permission for {p}: {e}"
+
+private def readValidatedHome : IO (Except String String) := do
+  match ← IO.getEnv "HOME" with
+  | none => return .error "HOME environment variable is unset"
+  | some h =>
+    let trimmed := h.trimAscii.toString
+    if trimmed.isEmpty then
+      return .error "HOME environment variable is empty"
+    else if !trimmed.startsWith "/" then
+      return .error s!"HOME environment variable must be an absolute path: {trimmed}"
+    else
+      return .ok trimmed
+
+def readHostConfig (home : String) : IO (Except String HostConfig) := do
+  let hostCfg := System.FilePath.mk home / ".exophial" / "host.json"
+  match ← probePath hostCfg with
+  | .error e => return .error e
+  | .ok .absent => return .ok {}
+  | .ok .directory => return .error s!"{hostCfg} is a directory (expected JSON file)"
+  | .ok .other => return .error s!"{hostCfg} is not a regular file"
+  | .ok .regularFile | .ok .symlink =>
+    let txt ←
+      try
+        let s ← IO.FS.readFile hostCfg
+        pure (Except.ok s)
+      catch e =>
+        pure (Except.error s!"cannot read {hostCfg}: {e}")
+    match txt with
+    | .error e => return .error e
+    | .ok content =>
+      match Json.parse content with
+      | .error e => return .error s!"malformed JSON in {hostCfg}: {e}"
+      | .ok j =>
+        match (FromJson.fromJson? j : Except String HostConfig) with
+        | .error e => return .error s!"invalid {hostCfg}: {e}"
+        | .ok cfg => return .ok cfg
+
+private def canonicalizeExecPath (p : String) : IO (Except String String) := do
+  try
+    let rp ← IO.FS.realPath (System.FilePath.mk p)
+    return .ok rp.toString
+  catch e =>
+    return .error s!"cannot canonicalize executable path '{p}': {e}"
+
+private def findExecutable (candidates : List String) : IO (Except String FindExecResult) := do
+  let pathEnv? ← IO.getEnv "PATH"
+  let (pathUnset, pathDirs) : (Bool × List String) :=
+    match pathEnv? with
+    | none => (true, [])
+    | some pathEnv => (false, (pathEnv.splitOn ":").filter (fun d => !d.isEmpty))
+  for c in candidates do
+    if c.contains '/' then
+      match ← checkExecutableFile c with
+      | .error e => return .error e
+      | .ok .executable =>
+        match ← canonicalizeExecPath c with
+        | .ok canon => return .ok (.found canon)
+        | .error e  => return .error e
+      | .ok .notExecutable =>
+        return .error s!"standard install path '{c}' exists as a regular file but is not executable (fail-closed; no PATH fallback)"
+      | .ok .notFoundOrNotFile => pure ()
+    else
+      for dir in pathDirs do
+        let full := System.FilePath.mk dir / c
+        match ← checkExecutableFile full with
+        | .error e => return .error e
+        | .ok .executable =>
+          match ← canonicalizeExecPath full.toString with
+          | .ok canon => return .ok (.found canon)
+          | .error e  => return .error e
+        | .ok .notFoundOrNotFile | .ok .notExecutable => pure ()
+  return .ok (.notFound pathUnset)
+
+private def resolveConfiguredOrDefault (configured? : Option NonEmptyText) (toolLabel : String) (defaults : List String) :
+    IO (Except String String) := do
+  match configured? with
+  | some configuredPath =>
+    match ← checkExecutableFile configuredPath.raw with
+    | .error e => return .error e
+    | .ok .executable => canonicalizeExecPath configuredPath.raw
+    | .ok .notExecutable =>
+      return .error s!"configured {toolLabel} path in ~/.exophial/host.json is not executable: {configuredPath.raw} (fail-closed; no fallback)"
+    | .ok .notFoundOrNotFile =>
+      return .error s!"configured {toolLabel} path in ~/.exophial/host.json does not exist or is not a regular file: {configuredPath.raw} (fail-closed; no fallback)"
+  | none =>
+    match ← findExecutable defaults with
+    | .error e => return .error e
+    | .ok (.found p) => return .ok p
+    | .ok (.notFound true) =>
+      return .error s!"required {toolLabel} not found (PATH environment variable is unset and no standard install path matched; fail-closed)"
+    | .ok (.notFound false) =>
+      return .error s!"required {toolLabel} not found on PATH or standard install path (fail-closed)"
+
+def resolveToolPath (tool : ExternalTool) : IO (Except String String) := do
+  let home ← match ← readValidatedHome with
+    | .ok h => pure h
+    | .error e => return .error e
+  let cfg ← match ← readHostConfig home with
+    | .ok c => pure c
+    | .error e => return .error e
+  match tool with
+  | .git =>
+    resolveConfiguredOrDefault cfg.git "ExternalTool.git (`git`)" ["git"]
+  | .lake =>
+    resolveConfiguredOrDefault cfg.lake "ExternalTool.lake (`lake`)"
+      ["lake", s!"{home}/.elan/bin/lake"]
+  | .pantograph =>
+    resolveConfiguredOrDefault cfg.pantograph "ExternalTool.pantograph (`pantograph`)" ["pantograph"]
+
+private def applyExitPolicy (policy : ExitPolicy) (out : IO.Process.Output) : Except String policy.Result :=
+  match policy with
+  | .requireZero =>
+    if out.exitCode != 0 then
+      .error s!"process exited {out.exitCode}: {(out.stderr ++ "\n" ++ out.stdout).trimAscii.toString}"
+    else
+      .ok (out.stdout, out.stderr)
+  | .requireZeroAndEmptyStderr =>
+    if out.exitCode != 0 then
+      .error s!"process failed (exit {out.exitCode}): {out.stderr.trimAscii.toString}"
+    else if !out.stderr.trimAscii.isEmpty then
+      .error s!"emitted unexpected stderr on exit 0: {out.stderr.trimAscii.toString}"
+    else
+      .ok out.stdout
+  | .requireCodeAndEmptyStderr expected =>
+    if out.exitCode != expected || !out.stderr.trimAscii.isEmpty then
+      .error s!"unexpected exit {out.exitCode} (expected {expected} with empty stderr): {out.stderr.trimAscii.toString}"
+    else
+      .ok out.stdout
+  | .probeExitStatus =>
+    if out.exitCode == 0 then
+      .ok (.exitedZero out.stdout out.stderr)
+    else
+      .ok (.exitedNonZero out.exitCode out.stdout out.stderr)
+
+private def gitScrubEnv : Array (String × Option String) := #[
+  ("GIT_DIR", none),
+  ("GIT_WORK_TREE", none),
+  ("GIT_INDEX_FILE", none),
+  ("GIT_COMMON_DIR", none),
+  ("GIT_OBJECT_DIRECTORY", none),
+  ("GIT_ALTERNATE_OBJECT_DIRECTORIES", none)
+]
+
+def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
+    (cwd : Option System.FilePath := none) : IO (Except String policy.Result) := do
+  match ← resolveToolPath tool with
+  | .error e => return .error e
+  | .ok bin =>
+    let envOverrides : Array (String × Option String) :=
+      match tool with
+      | .git => gitScrubEnv
+      | _ => #[]
+    let rawOut ←
+      try
+        let out ← IO.Process.output { cmd := bin, args := args, cwd := cwd, env := envOverrides }
+        pure (Except.ok out)
+      catch e =>
+        pure (Except.error s!"failed executing {bin}: {e}")
+    match rawOut with
+    | .error e => return .error e
+    | .ok out => return applyExitPolicy policy out
+
+def findLeanSysroot (cwd : Option System.FilePath := none) : IO (Except String System.FilePath) := do
+  match ← runTool .lake #["env", "printenv", "LEAN_SYSROOT"] .requireZero cwd with
+  | .error e => return .error s!"failed resolving LEAN_SYSROOT via lake: {e}"
+  | .ok (stdout, _) =>
+    let trimmed := stdout.trimAscii.toString
+    if trimmed.isEmpty then
+      return .error "lake env printenv LEAN_SYSROOT returned empty path"
+    else
+      return .ok (System.FilePath.mk trimmed)
+
+end AspergillusV2Shell.ExternalTool

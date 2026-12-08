@@ -1,0 +1,27 @@
+name = "aspergillus"
+version = "0.2.0"
+defaultTargets = ["AspergillusV2", "AspergillusV2Shell", "aspergillus", "aspergillus_tests"]
+testDriver = "aspergillus_tests"
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[exophial]
+inspectionLib = "AspergillusV2"
+shellLib = "AspergillusV2Shell"
+
+[[lean_lib]]
+name = "AspergillusV2"
+
+[[lean_lib]]
+name = "AspergillusV2Shell"
+
+[[lean_exe]]
+name = "aspergillus"
+root = "Main"
+
+[[lean_exe]]
+name = "aspergillus_tests"
+root = "Tests.Main"
