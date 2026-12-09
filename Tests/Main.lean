@@ -1260,6 +1260,60 @@ private def runExternLibRefusal (bin template scratch : System.FilePath)
   finally
     IO.FS.removeDirAll dir
 
+/-- Offline `.lake/package-overrides.json` path override for a git `[[require]]` builds and checks
+    cleanly when pointing at a real directory, refuses `lakefile.lean` inside the overridden dir
+    before spawning `lake`, and refuses symlinked override directories. -/
+private def runPackageOverridesOffline (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "pkg-overrides-offline"
+  let ovPkg := scratch / "pkg-overrides-dep"
+  let symOv := scratch / "pkg-overrides-sym"
+  try
+    freshCopy template dir
+    IO.FS.createDirAll ovPkg
+    IO.FS.writeFile (ovPkg / "lakefile.toml") (
+      "name = \"offline_dep\"\nversion = \"0.1.0\"\n" ++
+      "[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\nwarningAsError = true\n" ++
+      "[[lean_lib]]\nname = \"OfflineDep\"\n")
+    IO.FS.writeFile (ovPkg / "OfflineDep.lean") "namespace OfflineDep\nend OfflineDep\n"
+    applyEdit dir (.append lakefile "\n[[require]]\nname = \"offline_dep\"\ngit = \"https://example.invalid/offline_dep.git\"\n")
+    IO.FS.createDirAll (dir / ".lake")
+    IO.FS.writeFile (dir / ".lake" / "package-overrides.json") (
+      "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[" ++
+      s!"\{\"type\":\"path\",\"scope\":\"\",\"name\":\"offline_dep\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\"{ovPkg}\",\"configFile\":\"lakefile.toml\"}]}\n")
+    let built ← runIn dir "lake" #["--offline", "build"] lakeEnv
+    if built.exitCode != 0 then
+      return .error (failureText "offline package-overrides.json build failed" built)
+    match ← runCheck bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error msg := expectClean v then
+        return .error s!"clean offline package-overrides.json failed: {msg}"
+    -- Adding lakefile.lean to the overridden dir must be refused before lake runs.
+    IO.FS.writeFile (ovPkg / "lakefile.lean") "import Lake\nopen Lake DSL\npackage offline_dep\n"
+    match ← runCheck bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error msg := expectShellRefusal "lakefile.lean is forbidden" v then
+        return .error s!"lakefile.lean in package-overrides dir: {msg}"
+    IO.FS.removeFile (ovPkg / "lakefile.lean")
+    -- Symlinked override dir must be refused fail-closed.
+    mustSucceed "ln -s ovPkg" (← runIn scratch "ln" #["-s", ovPkg.toString, symOv.toString])
+    IO.FS.writeFile (dir / ".lake" / "package-overrides.json") (
+      "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[" ++
+      s!"\{\"type\":\"path\",\"scope\":\"\",\"name\":\"offline_dep\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\"{symOv}\",\"configFile\":\"lakefile.toml\"}]}\n")
+    match ← runCheck bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error msg := expectShellRefusal "refusing symlinked path-override directory" v then
+        return .error s!"symlinked package-overrides dir: {msg}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+    let _ ← (IO.FS.removeDirAll ovPkg).toBaseIO
+    let _ ← (IO.FS.removeFile symOv).toBaseIO
+
 /-! ### Driver -/
 
 private def report (failures : IO.Ref (Array String)) (label : String) (r : Except String Unit) : IO Unit :=
@@ -1373,7 +1427,9 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
     { label := "weakBuildOption / moreLeanArgs --load-dynlib refused fail-closed"
       run := runLoadDynlibRefusal bin template scratch lakeEnv : Job },
     { label := "weakBuildOption / unscoped [[extern_lib]] refused fail-closed (W2)"
-      run := runExternLibRefusal bin template scratch lakeEnv : Job }]
+      run := runExternLibRefusal bin template scratch lakeEnv : Job },
+    { label := "offline / .lake/package-overrides.json path override passes clean, refuses lakefile.lean & symlinks"
+      run := runPackageOverridesOffline bin template scratch lakeEnv : Job }]
   let corpusJobs : List Job := [
     { label := "negative control / legitimate pure idiom corpus (incl. theorem-only & ground decide) builds and checks clean"
       run := runIdiomCorpus bin template scratch lakeEnv : Job }]
