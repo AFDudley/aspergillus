@@ -256,6 +256,20 @@ private def applyExitPolicy (policy : ExitPolicy) (out : IO.Process.Output) : Ex
     else
       .ok (.exitedNonZero out.exitCode out.stdout out.stderr)
 
+private def gitIsolatedConfigEnv : Array (String × Option String) := #[
+  ("GIT_CONFIG_GLOBAL", some "/dev/null"),
+  ("GIT_CONFIG_SYSTEM", some "/dev/null"),
+  ("GIT_CONFIG_NOSYSTEM", some "1"),
+  ("GIT_TERMINAL_PROMPT", some "0")
+]
+
+private def gitSafeArgs : Array String := #[
+  "-c", "core.fsmonitor=false",
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.excludesFile=/dev/null",
+  "-c", "core.attributesFile=/dev/null"
+]
+
 private def gitScrubEnv : Array (String × Option String) := #[
   ("GIT_DIR", none),
   ("GIT_WORK_TREE", none),
@@ -320,14 +334,18 @@ def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
     let dynVars ← match dynamicScrub with
       | .error e => return .error e
       | .ok ks => pure (ks.map fun k => (k, (none : Option String)))
+    let finalArgs : Array String :=
+      match tool with
+      | .git => gitSafeArgs ++ args
+      | .lake | .pantograph => args
     let envOverrides : Array (String × Option String) :=
       match tool with
-      | .git => gitScrubEnv ++ dynVars ++ extraEnv
+      | .git => gitScrubEnv ++ dynVars ++ (extraEnv.filter fun (k, _) => !k.startsWith "GIT_") ++ gitIsolatedConfigEnv
       | .lake => lakeStaticScrubEnv ++ dynVars ++ extraEnv
       | .pantograph => extraEnv
     let rawOut ←
       try
-        let out ← IO.Process.output { cmd := bin, args := args, cwd := cwd, env := envOverrides }
+        let out ← IO.Process.output { cmd := bin, args := finalArgs, cwd := cwd, env := envOverrides }
         pure (Except.ok out)
       catch e =>
         pure (Except.error s!"failed executing {bin}: {e}")
@@ -336,7 +354,7 @@ def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
     | .ok out => return applyExitPolicy policy out
 
 def findLeanSysroot (cwd : Option System.FilePath := none) : IO (Except String System.FilePath) := do
-  match ← runTool .lake #["env", "printenv", "LEAN_SYSROOT"] .requireZero cwd with
+  match ← runTool .lake #["--offline", "env", "printenv", "LEAN_SYSROOT"] .requireZero cwd with
   | .error e => return .error s!"failed resolving LEAN_SYSROOT via lake: {e}"
   | .ok (stdout, _) =>
     let trimmed := stdout.trimAscii.toString
@@ -346,17 +364,18 @@ def findLeanSysroot (cwd : Option System.FilePath := none) : IO (Except String S
       return .ok (System.FilePath.mk trimmed)
 
 /-- The Lean `.olean` search path of the Lake workspace at `cwd`, as Lake itself derives it from the
-    package configuration (`lake env printenv LEAN_PATH`) with all ambient `LEAN_*`/`LAKE_*`/`ELAN_*`
-    variables scrubbed. -/
+    package configuration (`lake --offline env printenv LEAN_PATH`) with all ambient
+    `LEAN_*`/`LAKE_*`/`ELAN_*` variables scrubbed. -/
 def findLeanSearchPath (cwd : Option System.FilePath := none) : IO (Except String System.SearchPath) := do
-  match ← runTool .lake #["env", "printenv", "LEAN_PATH"] .requireZero cwd with
+  match ← runTool .lake #["--offline", "env", "printenv", "LEAN_PATH"] .requireZero cwd with
   | .error e => return .error s!"failed resolving LEAN_PATH via lake: {e}"
   | .ok (stdout, _) => return .ok (System.SearchPath.parse stdout.trimAscii.toString)
 
 /-- The Lean `.lean` source search path of the Lake workspace at `cwd`, as Lake itself derives it
-    (`lake env printenv LEAN_SRC_PATH`) with all ambient `LEAN_*`/`LAKE_*`/`ELAN_*` variables scrubbed. -/
+    (`lake --offline env printenv LEAN_SRC_PATH`) with all ambient `LEAN_*`/`LAKE_*`/`ELAN_*`
+    variables scrubbed. -/
 def findLeanSrcPath (cwd : Option System.FilePath := none) : IO (Except String System.SearchPath) := do
-  match ← runTool .lake #["env", "printenv", "LEAN_SRC_PATH"] .requireZero cwd with
+  match ← runTool .lake #["--offline", "env", "printenv", "LEAN_SRC_PATH"] .requireZero cwd with
   | .error e => return .error s!"failed resolving LEAN_SRC_PATH via lake: {e}"
   | .ok (stdout, _) => return .ok (System.SearchPath.parse stdout.trimAscii.toString)
 
