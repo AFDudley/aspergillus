@@ -65,12 +65,52 @@ private def normalizeRelDir (p : System.FilePath) : String :=
   let parts := (s.splitOn "/").filter fun seg => !seg.isEmpty && seg != "."
   String.intercalate "/" parts
 
-private def joinRelDir (a b : System.FilePath) : String :=
-  let na := normalizeRelDir a
-  let nb := normalizeRelDir b
-  if na.isEmpty then nb
-  else if nb.isEmpty then na
-  else na ++ "/" ++ nb
+/-- Validate that a Lake `srcDir` or `buildDir` is strictly relative and contained inside the
+    repository root (zero absolute paths, zero backslashes, zero `..` segments). -/
+private def validateContainedRelDir (label : String) (p : System.FilePath)
+    (remedy : NonEmptyText) : ShellM String := do
+  let s := p.toString.trimAscii.toString
+  if p.isAbsolute || s.startsWith "/" then
+    throw (mkRefusal "build-graph: "
+      s!"{label} '{s}' must be a relative path inside the repository root (absolute paths are forbidden)"
+      remedy)
+  if s.contains '\\' then
+    throw (mkRefusal "build-graph: "
+      s!"{label} '{s}' contains forbidden backslash path separator"
+      remedy)
+  let rawSegs := s.splitOn "/"
+  if rawSegs.any (· == "..") then
+    throw (mkRefusal "build-graph: "
+      s!"{label} '{s}' contains forbidden parent-directory escape '..'"
+      remedy)
+  let parts := rawSegs.filter fun seg => !seg.isEmpty && seg != "."
+  return String.intercalate "/" parts
+
+/-- Verify that no prefix component of `relNorm` beneath `root` is a symlink or non-directory. -/
+private def ensureNoSymlinkPrefix (label : String) (root : System.FilePath) (relNorm : String)
+    (remedy : NonEmptyText) : ShellM Unit := do
+  if relNorm.isEmpty then
+    return ()
+  let segs := (relNorm.splitOn "/").filter (!·.isEmpty)
+  let mut cur := root
+  for seg in segs do
+    cur := cur / seg
+    match ← probePathShell "build-graph: " remedy cur with
+    | .directory => pure ()
+    | .absent => return ()
+    | .symlink =>
+      throw (mkRefusal "build-graph: "
+        s!"{label} '{relNorm}' traverses a symlink at '{cur}' (forbidden)"
+        remedy)
+    | .regularFile | .other =>
+      throw (mkRefusal "build-graph: "
+        s!"{label} '{relNorm}' traverses a non-directory entry at '{cur}'"
+        remedy)
+
+private def joinNormRelDir (a b : String) : String :=
+  if a.isEmpty then b
+  else if b.isEmpty then a
+  else a ++ "/" ++ b
 
 private def moduleRelPathIn (srcDirNorm : String) (modName : String) : String :=
   let base := String.intercalate "/" (modName.splitOn ".") ++ ".lean"
@@ -99,6 +139,19 @@ private def moduleToOleanPath (oleanDir : System.FilePath) (modName : String) : 
 private def moduleToTracePath (oleanDir : System.FilePath) (modName : String) : System.FilePath :=
   let rel := String.intercalate "/" (modName.splitOn ".") ++ ".trace"
   oleanDir / rel
+
+private def irDirForOleanDir (defaultIrDir defaultOleanDir modOleanDir : System.FilePath) : System.FilePath :=
+  if modOleanDir == defaultOleanDir then defaultIrDir
+  else
+    match modOleanDir.parent.bind (·.parent) with
+    | some pkgBuildDir => pkgBuildDir / "ir"
+    | none => defaultIrDir
+
+private def jsonOptValToString : Json → Option String
+  | .str s => some s
+  | .bool b => some (toString b)
+  | .num n => some (toString n)
+  | _ => none
 
 private def formatTomlDecodeErrors (scope : String) (errs : Array Lake.Toml.DecodeError) : String :=
   let msgs := errs.toList.map (·.msg)
@@ -199,6 +252,11 @@ private def verifySetupJsonOptions (irDir oleanDir : System.FilePath) (modName :
     match Json.parse txt with
     | .error e => return some s!"{modName}: malformed JSON in {setupPath}: {e}"
     | .ok (.obj obj) =>
+      match obj.get? "plugins" with
+      | some (.arr ps) =>
+        if !ps.isEmpty then
+          return some s!"{modName}: compiled with non-empty compiler plugins in {setupPath}"
+      | _ => pure ()
       match obj.get? "options" with
       | some (.obj opts) =>
         let checkBool (key : String) (expected : Bool) : Option String :=
@@ -207,11 +265,16 @@ private def verifySetupJsonOptions (irDir oleanDir : System.FilePath) (modName :
             if b == expected then none
             else some s!"{modName}: compiled with {key}={b} (expected {expected})"
           | _ => some s!"{modName}: compiled without explicit {key}={expected} in .setup.json"
-        let errs := [
+        let reqErrs := [
           checkBool "autoImplicit" false,
           checkBool "relaxedAutoImplicit" false,
           checkBool "warningAsError" true
         ].filterMap id
+        let allowErrs := opts.toList.filterMap fun (k, v) =>
+          match jsonOptValToString v with
+          | none => some s!"{modName}: non-scalar option '{k}' in .setup.json"
+          | some vs => (optionRejectionReason k vs).map fun why => s!"{modName}: {k}={vs} ({why})"
+        let errs := reqErrs ++ allowErrs
         if !errs.isEmpty then
           return some (String.intercalate "; " errs)
         else
@@ -219,17 +282,28 @@ private def verifySetupJsonOptions (irDir oleanDir : System.FilePath) (modName :
       | _ => return some s!"{modName}: missing 'options' object in {setupPath}"
     | .ok _ => return some s!"{modName}: non-object JSON in {setupPath}"
 
-private def verifyModulesFreshWithIsolatedCache (root buildDir : System.FilePath)
-    (mods : List NonEmptyText) (lakeTargets : Array String) (oleanRemedy : NonEmptyText) : ShellM Unit := do
-  let oleanDir := buildDir / "lib" / "lean"
+private def findModuleOleanDir (oleanDirs : List System.FilePath) (modName : String)
+    (remedy : NonEmptyText) : ShellM (Option System.FilePath) := do
+  for dir in oleanDirs do
+    let op := moduleToOleanPath dir modName
+    match ← probePathShell "olean: " remedy op with
+    | .regularFile => return some dir
+    | _ => pure ()
+  return none
+
+private def verifyModulesFreshWithIsolatedCache (root : System.FilePath)
+    (oleanDirs : List System.FilePath) (mods : List NonEmptyText) (lakeTargets : Array String)
+    (oleanRemedy : NonEmptyText) : ShellM (List (NonEmptyText × System.FilePath)) := do
   -- Fail closed immediately if any expected `.olean` is absent on disk (never let
   -- `lake --no-build --rehash` silently restore a missing `.olean` from a warm `LAKE_CACHE_DIR`).
   let mut missingOleand : List String := []
+  let mut resolved : List (NonEmptyText × System.FilePath) := []
   for m in mods do
-    let op := moduleToOleanPath oleanDir m.raw
-    match ← probePathShell "olean: " oleanRemedy op with
-    | .regularFile => pure ()
-    | probe => missingOleand := s!"{m.raw} ({probe.describe} at {op})" :: missingOleand
+    match ← findModuleOleanDir oleanDirs m.raw oleanRemedy with
+    | some dir => resolved := (m, dir) :: resolved
+    | none =>
+      let checkedPaths := oleanDirs.map fun d => (moduleToOleanPath d m.raw).toString
+      missingOleand := s!"{m.raw} (absent at {String.intercalate ", " checkedPaths})" :: missingOleand
   if !missingOleand.isEmpty then
     throw (mkRefusal "olean: "
       s!"stale or missing .olean artifact(s) on disk: {String.intercalate "; " missingOleand.reverse}"
@@ -257,7 +331,7 @@ private def verifyModulesFreshWithIsolatedCache (root buildDir : System.FilePath
       oleanRemedy)
   | .ok (.exitedZero _ _), .error ce =>
     throw (mkRefusal "olean: " s!"failed removing isolated empty LAKE_CACHE_DIR {emptyCacheDir}: {ce}" oleanRemedy)
-  | .ok (.exitedZero _ _), .ok () => pure ()
+  | .ok (.exitedZero _ _), .ok () => return resolved.reverse
 
 private structure DiscoveredBuildGraph where
   snapshot       : BuildGraphSnapshot
@@ -355,10 +429,15 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
     let pkgLeanOptions ← liftPure "build-graph: " lakeRemedy (decodeLeanOpts pkgCfg.leanOptions)
     let pkgMoreLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.moreLeanArgs)
     let pkgWeakLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.weakLeanArgs)
-    let pkgSrcDirNorm := normalizeRelDir pkgCfg.srcDir
+    let pkgSrcDirNorm ← validateContainedRelDir "package srcDir" pkgCfg.srcDir lakeRemedy
+    ensureNoSymlinkPrefix "package srcDir" root pkgSrcDirNorm lakeRemedy
+    let buildDirNorm ← validateContainedRelDir "package buildDir" pkgCfg.buildDir lakeRemedy
+    ensureNoSymlinkPrefix "package buildDir" root buildDirNorm lakeRemedy
+    let resolvedBuildDir := if buildDirNorm.isEmpty then root else root / buildDirNorm
 
     let mut allSrcDirs : List String := [pkgSrcDirNorm]
     let mut modToRel : Std.HashMap String String := {}
+    let mut claimedRel : Std.HashSet String := {}
     let mut libs : List LibTargetSnapshot := []
     let mut checkedMods : List NonEmptyText := []
     let mut buildTargets : List String := []
@@ -382,7 +461,9 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
             | .error e _ => nomatch e
           if !libErrs.isEmpty then
             throw (mkRefusal "build-graph: " (formatTomlDecodeErrors s!"[[lean_lib]] {lNameStr}" libErrs) lakeRemedy)
-          let effSrcNorm := joinRelDir pkgCfg.srcDir libCfg.srcDir
+          let libSrcNorm ← validateContainedRelDir s!"[[lean_lib]] {lNameStr} srcDir" libCfg.srcDir lakeRemedy
+          let effSrcNorm := joinNormRelDir pkgSrcDirNorm libSrcNorm
+          ensureNoSymlinkPrefix s!"[[lean_lib]] {lNameStr} srcDir" root effSrcNorm lakeRemedy
           allSrcDirs := effSrcNorm :: allSrcDirs
           let effSrcDir := if effSrcNorm.isEmpty then root else root / effSrcNorm
           let globModsRef ← IO.mkRef (#[] : Array String)
@@ -396,16 +477,19 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
           let mut libModNames : List String := []
           let mut seenLib : Std.HashSet String := {}
           for rel in matchedRelPaths do
+            claimedRel := claimedRel.insert rel
             let mn := relPathToModuleName effSrcNorm rel
             if !mn.isEmpty && !seenLib.contains mn then
               seenLib := seenLib.insert mn
               libModNames := mn :: libModNames
               modToRel := modToRel.insert mn rel
           for gm in globMods do
+            let rel := moduleRelPathIn effSrcNorm gm
+            claimedRel := claimedRel.insert rel
             if !gm.isEmpty && !seenLib.contains gm then
               seenLib := seenLib.insert gm
               libModNames := gm :: libModNames
-              modToRel := modToRel.insert gm (moduleRelPathIn effSrcNorm gm)
+              modToRel := modToRel.insert gm rel
           if libModNames.isEmpty then
             throw (mkRefusal "build-graph: "
               s!"declared [[lean_lib]] target '{lNameStr}' (roots={rootStrs}, srcDir='{effSrcNorm}') has zero .lean source files"
@@ -451,15 +535,22 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
             | .error e _ => nomatch e
           if !exeErrs.isEmpty then
             throw (mkRefusal "build-graph: " (formatTomlDecodeErrors s!"[[lean_exe]] {eNameStr}" exeErrs) lakeRemedy)
-          let effSrcNorm := joinRelDir pkgCfg.srcDir exeCfg.srcDir
+          let exeSrcNorm ← validateContainedRelDir s!"[[lean_exe]] {eNameStr} srcDir" exeCfg.srcDir lakeRemedy
+          let effSrcNorm := joinNormRelDir pkgSrcDirNorm exeSrcNorm
+          ensureNoSymlinkPrefix s!"[[lean_exe]] {eNameStr} srcDir" root effSrcNorm lakeRemedy
           allSrcDirs := effSrcNorm :: allSrcDirs
           let rootModStr := exeCfg.root.toString
           let isTestDriver := match testDriver with | .named td => td.raw == eNameStr | .unnamed => false
           let matchedRelPaths := allLeanRel.filter fun rel =>
             rel == moduleRelPathIn effSrcNorm rootModStr || rel.startsWith (moduleDirPrefixIn effSrcNorm rootModStr)
+          if isTestDriver && (rootModStr == "Tests" || rootModStr.startsWith "Tests.") then
+            for rel in allLeanRel do
+              if rel == moduleRelPathIn effSrcNorm "Tests" || rel.startsWith (moduleDirPrefixIn effSrcNorm "Tests") then
+                claimedRel := claimedRel.insert rel
           let mut exeModNames : List String := []
           let mut seenExe : Std.HashSet String := {}
           for rel in matchedRelPaths do
+            claimedRel := claimedRel.insert rel
             let mn := relPathToModuleName effSrcNorm rel
             if !mn.isEmpty && !seenExe.contains mn then
               seenExe := seenExe.insert mn
@@ -495,6 +586,9 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
       (xs.foldl (init := (({} : Std.HashSet String), ([] : List String))) fun (seen, acc) x =>
         if seen.contains x then (seen, acc) else (seen.insert x, x :: acc)).2.reverse
 
+    let orphanRel := allLeanRel.filter fun rel => !claimedRel.contains rel
+    let orphanNE ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList orphanRel.toArray)
+
     let snap : BuildGraphSnapshot := {
       packageName     := packageName
       defaultTargets  := defaultTargets
@@ -506,6 +600,7 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
       pkgWeakLeanArgs := pkgWeakLeanArgs
       libs            := libs.reverse
       exes            := exes.reverse
+      orphanLeanFiles := orphanNE
     }
     return some {
       snapshot       := snap
@@ -514,11 +609,93 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
       modToRelPath   := modToRel
       checkedModules := dedupNonEmpty checkedMods
       buildTargets   := dedupStr buildTargets.reverse
-      buildDir       := if pkgCfg.buildDir.isAbsolute then pkgCfg.buildDir else root / pkgCfg.buildDir
+      buildDir       := resolvedBuildDir
     }
 
+/-- Check whether `p` resolves to a regular file (following symlinks inside the Lean sysroot, e.g.,
+    Nix store links), failing closed on non-ENOENT stat errors. -/
+private def isSysrootOleanPresent (p : System.FilePath) (remedy : NonEmptyText) : ShellM Bool := do
+  match ← p.metadata.toBaseIO with
+  | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) => return false
+  | .error e => throw (mkRefusal "lean-env: " s!"cannot stat sysroot .olean {p}: {e}" remedy)
+  | .ok md => return md.type == .file
+
+/-- Compute the exact set of trusted stdlib modules from resolved `.olean` provenance:
+    a module in `env.header.moduleNames` is trusted sysroot **iff** its `.olean` exists inside
+    canonical `sysroot / "lib" / "lean"` AND has NO shadowing entry in any workspace or dependency
+    `oleanDir`. Eliminates all `Std.Data.*` / `Batteries.*` prefix-guessing heuristics. -/
+private def computeSysrootModules (env : Lean.Environment) (canonSysrootLib : System.FilePath)
+    (nonSysrootOleanDirs : List System.FilePath) (remedy : NonEmptyText) :
+    ShellM (Std.HashSet Lean.Name) := do
+  let mut sysMods : Std.HashSet Lean.Name := {}
+  for mn in env.header.moduleNames do
+    let sysPath := moduleToOleanPath canonSysrootLib mn.toString
+    if ← isSysrootOleanPresent sysPath remedy then
+      let mut shadowed := false
+      for dir in nonSysrootOleanDirs do
+        let cand := moduleToOleanPath dir mn.toString
+        match ← probePathShell "lean-env: " remedy cand with
+        | .absent => pure ()
+        | .regularFile | .directory | .symlink | .other =>
+          shadowed := true
+          break
+      if !shadowed then
+        sysMods := sysMods.insert mn
+  return sysMods
+
+/-- Verify `lean-toolchain` exists as a regular file, is non-empty, and matches the running Lean
+    toolchain version (`Lean.versionString`). -/
+private def verifyLeanToolchain (root : System.FilePath) (repoPathStr : String)
+    (remedy : NonEmptyText) : ShellM Unit := do
+  let toolchainPath := root / "lean-toolchain"
+  match ← probePathShell "build-graph: " remedy toolchainPath with
+  | .regularFile =>
+    let raw ← tryShellIO "build-graph: " remedy (IO.FS.readFile toolchainPath)
+    let trimmed := raw.trimAscii.toString
+    if trimmed.isEmpty then
+      throw (mkRefusal "build-graph: "
+        s!"lean-toolchain is empty in {repoPathStr} (expected Lean {Lean.versionString})"
+        remedy)
+    let tag := match trimmed.splitOn ":" with
+      | [_, t] => t.trimAscii.toString
+      | [single] => single.trimAscii.toString
+      | _ => ""
+    let ver := if tag.startsWith "v" then (tag.drop 1).toString else tag
+    if ver != Lean.versionString then
+      throw (mkRefusal "build-graph: "
+        s!"lean-toolchain '{trimmed}' does not match running Lean toolchain version '{Lean.versionString}'"
+        remedy)
+  | .absent =>
+    throw (mkRefusal "build-graph: " s!"missing required lean-toolchain file in {repoPathStr} (fail-closed)" remedy)
+  | .directory | .symlink | .other =>
+    throw (mkRefusal "build-graph: " s!"lean-toolchain is not a regular file in {repoPathStr}" remedy)
+
+/-- Locate the `.lean` source file for a production module across the target repo's discovered
+    map, declared `srcDir`s, and Lake's scrubbed `LEAN_SRC_PATH` (for `[[require]]` deps). -/
+private def resolveModuleSourcePath (root : System.FilePath) (disc : DiscoveredBuildGraph)
+    (lakeSrcPath : System.SearchPath) (modName : String) (remedy : NonEmptyText) :
+    ShellM (System.FilePath × String) := do
+  match disc.modToRelPath.get? modName with
+  | some r => return (root / System.FilePath.mk r, r)
+  | none =>
+    for sd in disc.allSrcDirsNorm do
+      let cand := moduleRelPathIn sd modName
+      match ← probePathShell "lean-parse: " remedy (root / System.FilePath.mk cand) with
+      | .regularFile => return (root / System.FilePath.mk cand, cand)
+      | _ => pure ()
+    let relMod := moduleRelPathIn "" modName
+    for srcRoot in lakeSrcPath do
+      let full := srcRoot / System.FilePath.mk relMod
+      match ← probePathShell "lean-parse: " remedy full with
+      | .regularFile => return (full, full.toString)
+      | _ => pure ()
+    throw (mkRefusal "lean-parse: "
+      s!"cannot locate .lean source file for non-sysroot module '{modName}' under repository or LEAN_SRC_PATH"
+      remedy)
+
 /-- Run full build-graph verification, content-hash `.olean` freshness, `.setup.json` option checks,
-    and pure `AspergillusV2.TypeDoctrine` inspection against the target repository. -/
+    sysroot `.olean` provenance resolution, kernel replay of every non-sysroot module, and pure
+    `AspergillusV2.TypeDoctrine` + `AspergillusV2.ProofQuality` inspection against the target repository. -/
 def runDoctrineCheck : ShellM CheckOutcome := do
   let repo ← read
   let root := System.FilePath.mk repo.path.raw
@@ -545,19 +722,13 @@ def runDoctrineCheck : ShellM CheckOutcome := do
         checkedTheorems := 0
       }
 
-    let toolchainPath := root / "lean-toolchain"
-    match ← probePathShell "build-graph: " lakeRemedy toolchainPath with
-    | .regularFile => pure ()
-    | .absent =>
-      throw (mkRefusal "build-graph: " s!"missing required lean-toolchain file in {repo.path.raw} (fail-closed)" lakeRemedy)
-    | .directory | .symlink | .other =>
-      throw (mkRefusal "build-graph: " s!"lean-toolchain is not a regular file in {repo.path.raw}" lakeRemedy)
-
-    verifyModulesFreshWithIsolatedCache root disc.buildDir disc.checkedModules
-      disc.buildTargets.toArray oleanRemedy
+    verifyLeanToolchain root repo.path.raw lakeRemedy
 
     let irDir := disc.buildDir / "ir"
     let oleanDir := disc.buildDir / "lib" / "lean"
+    let _ ← verifyModulesFreshWithIsolatedCache root [oleanDir] disc.checkedModules
+      disc.buildTargets.toArray oleanRemedy
+
     let optMismatches := (← disc.checkedModules.mapM fun m =>
       verifySetupJsonOptions irDir oleanDir m.raw).filterMap id
     if !optMismatches.isEmpty then
@@ -567,9 +738,22 @@ def runDoctrineCheck : ShellM CheckOutcome := do
 
     let sysroot ← liftIOExcept "lean-env: " envRemedy (findLeanSysroot (some root))
     let lakeSearchPath ← liftIOExcept "lean-env: " envRemedy (findLeanSearchPath (some root))
+    let lakeSrcPath ← liftIOExcept "lean-env: " envRemedy (findLeanSrcPath (some root))
+    let sysrootLib := sysroot / "lib" / "lean"
+    let canonSysrootLib ← tryShellIO "lean-env: " envRemedy (IO.FS.realPath sysrootLib)
+    -- Collect every non-sysroot .olean directory (target buildDir + workspace/dependency packages).
+    let mut nonSysrootOleanDirs : List System.FilePath := [oleanDir]
+    for d in lakeSearchPath do
+      if d != oleanDir && d != sysrootLib then
+        let keep ← match ← (IO.FS.realPath d).toBaseIO with
+          | .ok cd => pure (cd != canonSysrootLib)
+          | .error _ => pure true
+        if keep && !nonSysrootOleanDirs.contains d then
+          nonSysrootOleanDirs := nonSysrootOleanDirs ++ [d]
+
     -- The ambient `LEAN_PATH` is never consulted: `initSearchPath` would read it, so the search
     -- path is set directly from the build directory, Lake's scrubbed view, and the sysroot.
-    let searchPath := (oleanDir :: lakeSearchPath) ++ [sysroot / "lib" / "lean"]
+    let searchPath := (oleanDir :: lakeSearchPath) ++ [sysrootLib]
     let env ← liftIOExcept "lean-env: " envRemedy (do
       try
         Lean.searchPathRef.set searchPath
@@ -579,26 +763,29 @@ def runDoctrineCheck : ShellM CheckOutcome := do
       catch e =>
         return .error s!"Lean.importModules failed during TypeDoctrine inspection: {e}")
 
+    -- Derive trusted stdlib membership strictly from canonical sysroot `.olean` provenance.
+    let sysrootModules ← computeSysrootModules env canonSysrootLib nonSysrootOleanDirs envRemedy
+
     -- Compute the full build-graph transitive closure FIRST so undeclared transitively imported
-    -- local modules are verified for freshness/.setup.json/.trace and replayed through the kernel.
-    let bg := analyzeBuildGraphFromEnv disc.snapshot env
+    -- local/dependency modules are verified for freshness/.setup.json/.trace and kernel-replayed.
+    let bg := analyzeBuildGraphFromEnv disc.snapshot env sysrootModules
     let allLocalMods := dedupNonEmpty (disc.checkedModules ++ bg.pureModules ++ bg.shellAndExeModules)
     let alreadyChecked : Std.HashSet String := disc.checkedModules.foldl (fun s m => s.insert m.raw) {}
     let extraTransitive := allLocalMods.filter fun m => !alreadyChecked.contains m.raw
     if !extraTransitive.isEmpty then
-      verifyModulesFreshWithIsolatedCache root disc.buildDir extraTransitive
+      let resolvedExtra ← verifyModulesFreshWithIsolatedCache root nonSysrootOleanDirs extraTransitive
         (extraTransitive.map (·.raw)).toArray oleanRemedy
-      let extraMismatches := (← extraTransitive.mapM fun m =>
-        verifySetupJsonOptions irDir oleanDir m.raw).filterMap id
+      let extraMismatches := (← resolvedExtra.mapM fun (m, modOleanDir) =>
+        verifySetupJsonOptions (irDirForOleanDir irDir oleanDir modOleanDir) modOleanDir m.raw).filterMap id
       if !extraMismatches.isEmpty then
         throw (mkRefusal "olean: "
           s!".olean build-option mismatch detected on transitive module(s): {String.intercalate "; " extraMismatches}"
           oleanRemedy)
 
-    -- Every local declaration (declared AND transitively imported) is re-checked by the kernel
-    -- against a base environment holding only external imports, so no `.olean` built with
-    -- `debug.skipKernelTC` can carry forged proofs.
-    let (localConsts, externalModules) := localReplayInputs env allLocalMods
+    -- Every non-sysroot declaration (declared, transitive local, `Batteries.*`, and all `[[require]]`
+    -- deps) is re-checked by the kernel against a clean base environment holding strictly verified
+    -- sysroot imports, so no `.olean` built with `debug.skipKernelTC` can carry forged proofs.
+    let (localConsts, externalModules) := localReplayInputs env sysrootModules allLocalMods
     let externalImports : Array Lean.Import :=
       if externalModules.isEmpty then #[{ module := `Init }]
       else externalModules.toArray.map fun m => { module := m }
@@ -610,28 +797,20 @@ def runDoctrineCheck : ShellM CheckOutcome := do
       catch e =>
         return .error s!"kernel-replay: the Lean kernel rejected a local declaration of a built .olean: {e}")
 
-    let rep := checkEnvironment env bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
-    let shellProcViols := checkShellSubprocessConfinement env bg.shellAndExeModules bg.authorizedToolModules
-    let prodSafetyViols := checkProdSafety env bg.shellAndExeModules
+    let rep := checkEnvironment env sysrootModules bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
+    let shellProcViols := checkShellSubprocessConfinement env sysrootModules bg.shellAndExeModules bg.authorizedToolModules
+    let prodSafetyViols := checkProdSafety env sysrootModules bg.shellAndExeModules bg.authorizedToolModules
     let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
-    let pureSourceFacts ← bg.pureModules.mapM fun (modNE : NonEmptyText) => do
-      let rel : String ← match disc.modToRelPath.get? modNE.raw with
-        | some r => pure r
-        | none =>
-          let mut chosen := moduleRelPathIn disc.pkgSrcDirNorm modNE.raw
-          for sd in disc.allSrcDirsNorm do
-            let cand := moduleRelPathIn sd modNE.raw
-            match ← probePathShell "lean-parse: " envRemedy (root / System.FilePath.mk cand) with
-            | .regularFile => chosen := cand; break
-            | _ => pure ()
-          pure chosen
-      let fullPath := root / rel
+    -- Inspect EVERY production module's `.lean` source file (pure, shell, and exe) uniformly.
+    let allProdSourceMods := dedupNonEmpty (bg.pureModules ++ bg.shellAndExeModules)
+    let prodSourceFacts ← allProdSourceMods.mapM fun (modNE : NonEmptyText) => do
+      let (fullPath, labelPath) ← resolveModuleSourcePath root disc lakeSrcPath modNE.raw envRemedy
       let src ← tryShellIO "lean-parse: " envRemedy (IO.FS.readFile fullPath)
-      let inputCtx := Lean.Parser.mkInputContext src rel
+      let inputCtx := Lean.Parser.mkInputContext src labelPath
       let (_, initSt, _) ← tryShellIO "lean-parse: " envRemedy (Lean.Parser.parseHeader inputCtx)
-      pure (checkPureSourceCommands env modNE inputCtx initSt)
-    let evalViols := pureSourceFacts.flatten
+      pure (checkProdSourceCommands env modNE inputCtx initSt)
+    let evalViols := prodSourceFacts.flatten
     let proofQualityViols := AspergillusV2.ProofQuality.checkProofQuality env bg.pureModules
 
     let allViolations :=

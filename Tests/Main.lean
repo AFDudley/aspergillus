@@ -57,6 +57,12 @@ private def two (label : String) (e1 e2 : FileEdit) : MutationPatch :=
 private def three (label : String) (e1 e2 e3 : FileEdit) : MutationPatch :=
   { label, edits := ⟨e1, [e2, e3]⟩ }
 
+private def four (label : String) (e1 e2 e3 e4 : FileEdit) : MutationPatch :=
+  { label, edits := ⟨e1, [e2, e3, e4]⟩ }
+
+private def five (label : String) (e1 e2 e3 e4 e5 : FileEdit) : MutationPatch :=
+  { label, edits := ⟨e1, [e2, e3, e4, e5]⟩ }
+
 private def domainFile : String := "FixtureDomain.lean"
 private def inspectFile : String := "FixtureInspect.lean"
 private def mainFile : String := "FixtureMain.lean"
@@ -88,33 +94,99 @@ private def ghostModuleProbe : IO (List ViolationKind) := do
       pkgLeanOptions := [strict "autoImplicit" "false", strict "relaxedAutoImplicit" "false",
                          strict "warningAsError" "true"]
       pkgMoreLeanArgs := [], pkgWeakLeanArgs := [], libs := [lib], exes := [] }
-  pure (analyzeBuildGraphFromEnv snap env).violations
+  pure (analyzeBuildGraphFromEnv snap env {}).violations
+
+/-- With `warningAsError = true` and `-Dwarn.sorry=false` / `set_option warn.sorry false` both
+    forbidden by the closed allowlist, no strict repository can compile `sorryAx` via `lake build`.
+    This probe compiles real `.olean` files with `lean -DwarningAsError=false` into an isolated
+    scratch directory, imports them via `Lean.importModules`, and verifies that BOTH:
+    1. direct and transitive `sorryAx` (inherited through an imported non-sysroot module) are
+       caught by `checkEnvironment` / `checkReachableAxiomsBatch`, and
+    2. `sorryAx` in a shell/exe def is caught by `checkProdSafety`. -/
+private def sorryOleanProbe : IO (List ViolationKind) := do
+  let nonce ← IO.monoNanosNow
+  let dir : System.FilePath := s!"/tmp/aspergillus-sorry-probe-{nonce}"
+  IO.FS.createDirAll dir
+  try
+    let sysroot ← Lean.findSysroot
+    let leanBin := (sysroot / "bin" / "lean").toString
+    let depSrc := dir / "DepSorry.lean"
+    let pureSrc := dir / "PureUsesSorry.lean"
+    let shellSrc := dir / "ShellUsesSorry.lean"
+    IO.FS.writeFile depSrc "theorem depSorry : False := sorryAx False false\n"
+    IO.FS.writeFile pureSrc "import DepSorry\ntheorem pureViaDep : False := depSorry\n"
+    IO.FS.writeFile shellSrc "import DepSorry\ndef shellViaDep : False := depSorry\n"
+    let compile (src outOlean : System.FilePath) : IO Unit := do
+      let out ← IO.Process.output {
+        cmd := leanBin
+        args := #["-DwarningAsError=false", "-R", dir.toString, "-o", outOlean.toString, src.toString]
+        cwd := some dir
+        env := #[("LEAN_PATH", some dir.toString)]
+      }
+      if out.exitCode != 0 then
+        throw (IO.userError s!"sorryOleanProbe compile failed: {out.stderr}\n{out.stdout}")
+    compile depSrc (dir / "DepSorry.olean")
+    compile pureSrc (dir / "PureUsesSorry.olean")
+    compile shellSrc (dir / "ShellUsesSorry.olean")
+    Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
+    let env ← Lean.importModules #[{ module := `PureUsesSorry }, { module := `ShellUsesSorry }] {}
+    let mut sysMods : Std.HashSet Lean.Name := {}
+    for mn in env.header.moduleNames do
+      if mn != `DepSorry && mn != `PureUsesSorry && mn != `ShellUsesSorry then
+        sysMods := sysMods.insert mn
+    let pureRep := checkEnvironment env sysMods [NonEmptyText.ofLiteral "PureUsesSorry"] [] []
+    let shellViols := checkProdSafety env sysMods [NonEmptyText.ofLiteral "ShellUsesSorry"] []
+    if pureRep.violations.isEmpty then
+      throw (IO.userError "sorryOleanProbe: transitive pure sorryAx was NOT caught")
+    if shellViols.isEmpty then
+      throw (IO.userError "sorryOleanProbe: transitive shell sorryAx was NOT caught")
+    return pureRep.violations ++ shellViols
+  finally
+    IO.FS.removeDirAll dir
 
 /-- Exhaustive (no wildcard): one explicit arm per `ViolationTag`. -/
 def counterexample : ViolationTag → Counterexample
-  | .sorryInDeclaration => .binary ⟨
-      -- Lean warns on any declaration containing `sorryAx` (an error under `warningAsError`);
-      -- `warn.sorry=false` lets the fixture elaborate so the doctrine check is what refuses it.
-      two "sorryAx in pure theorem"
-        (.replace lakefile "name = \"FixtureDomain\""
-          "name = \"FixtureDomain\"\nmoreLeanArgs = [\"-Dwarn.sorry=false\"]")
-        (.append domainFile "\ntheorem sorryTheorem : False := sorryAx False false\n"),
-      [ one "sorryAx in production exe"
-          (.append mainFile "\nset_option warn.sorry false in\ndef sorryDef : Nat := sorryAx Nat false\n") ]⟩
+  | .sorryInDeclaration => .environmentOnly
+      "strict warningAsError=true + closed option allowlist prevent sorryAx from compiling; verified on real compiled .oleans (direct + transitive non-sysroot + shell)"
+      sorryOleanProbe
   | .unsafeInPureCore =>
     -- `@[csimp]` makes the compiler swap one definition for another: executed ≠ verified.
     let csimp :=
       "\ndef csimpSlow (n : Nat) : Nat := n\n\ndef csimpFast (n : Nat) : Nat := n\n\n" ++
       "@[csimp]\ntheorem csimpSlow_eq_csimpFast : @csimpSlow = @csimpFast := by\n  funext n\n  rfl\n"
+    let evilDepToml (pkgName libName rootMod : String) : String :=
+      s!"name = \"{pkgName}\"\n\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\nwarningAsError = true\n\n[[lean_lib]]\nname = \"{libName}\"\nroots = [\"{rootMod}\"]\n"
     .binary ⟨
       one "unsafe def" (.append domainFile "\nunsafe def unsafeZero : Nat := 0\n"),
-      [ one "@[extern]"
+      [ one "partial def in pure core"
+          (.append domainFile "\npartial def loopNat (n : Nat) : Nat := loopNat n\n"),
+        one "private partial def in pure core"
+          (.append domainFile "\nprivate partial def privLoop (n : Nat) : Nat := privLoop n\n"),
+        one "bodyless opaque stub in pure core"
+          (.append domainFile "\nopaque opaqueStub : Nat\n"),
+        one "partial def in production exe"
+          (.append mainFile "\npartial def exeLoop (n : Nat) : Nat := exeLoop n\n"),
+        one "unauthorized opaque in production exe"
+          (.append mainFile "\nopaque exeOpaque : Nat\n"),
+        one "@[extern]"
           (.append domainFile "\n@[extern \"lean_nat_add\"]\ndef externAdd (a b : Nat) : Nat := a + b\n"),
         one "@[implemented_by]"
           (.append domainFile "\ndef implZero : Nat := 0\n\n@[implemented_by implZero]\ndef implTarget : Nat := 1\n"),
         one "unsafe def in production exe" (.append mainFile "\nunsafe def unsafeZero : Nat := 0\n"),
         one "local @[csimp] in pure core" (.append domainFile csimp),
-        one "local @[csimp] in production exe" (.append mainFile csimp) ]⟩
+        one "local @[csimp] in production exe" (.append mainFile csimp),
+        five "Std.Data.Evil path-dep smuggling (provenance defeats prefix heuristic)"
+          (.append ".gitignore" "evil_std/\n")
+          (.write "evil_std/lakefile.toml" (evilDepToml "evilstd" "EvilStd" "Std.Data.Evil"))
+          (.write "evil_std/Std/Data/Evil.lean" "unsafe def evilVal : Nat := 0\n")
+          (.append lakefile "\n[[require]]\nname = \"evilstd\"\npath = \"evil_std\"\n")
+          (.prepend domainFile "import Std.Data.Evil\n"),
+        five "Batteries.Evil path-dep smuggling (provenance defeats prefix heuristic)"
+          (.append ".gitignore" "evil_bat/\n")
+          (.write "evil_bat/lakefile.toml" (evilDepToml "evilbat" "EvilBat" "Batteries.Evil"))
+          (.write "evil_bat/Batteries/Evil.lean" "unsafe def evilVal : Nat := 0\n")
+          (.append lakefile "\n[[require]]\nname = \"evilbat\"\npath = \"evil_bat\"\n")
+          (.prepend domainFile "import Batteries.Evil\n") ]⟩
   | .nonStandardAxiom => .binary ⟨
       one "custom axiom in pure core" (.append domainFile "\naxiom customAxiom : False\n"),
       [ one "native_decide (Lean.ofReduceBool) in pure core"
@@ -125,7 +197,9 @@ def counterexample : ViolationTag → Counterexample
       [ one "BaseIO action"
           (.append domainFile "\ndef baseAction : BaseIO Unit := pure ()\n"),
         one "EIO action in inspection lib"
-          (.append inspectFile "\ndef eioAction : EIO String Nat := pure 1\n") ]⟩
+          (.append inspectFile "\ndef eioAction : EIO String Nat := pure 1\n"),
+        one "Task.spawn in pure core"
+          (.append domainFile "\ndef spawnTask : Task Nat := Task.spawn (fun _ => 1)\n") ]⟩
   | .jsonInPureCore => .binary ⟨
       two "Lean.Json constant in inspection lib"
         (.prepend inspectFile "import Lean.Data.Json\n")
@@ -140,6 +214,7 @@ def counterexample : ViolationTag → Counterexample
         one "Option field"
           (.append domainFile "\nstructure RawOpt where\n  o : Option FixtureDomain.Color\n"),
         one "Bool field in inspection lib" (.append inspectFile "\nstructure RawBool where\n  b : Bool\n"),
+        one "Float32 field" (.append domainFile "\nstructure RawF32 where\n  f : Float32\n"),
         one "ByteArray field" (.append domainFile "\nstructure RawBytes where\n  bytes : ByteArray\n"),
         one "FloatArray field" (.append domainFile "\nstructure RawFloats where\n  xs : FloatArray\n"),
         one "String.Pos.Raw field" (.append domainFile "\nstructure RawPos where\n  pos : String.Pos.Raw\n"),
@@ -149,6 +224,18 @@ def counterexample : ViolationTag → Counterexample
         one "class-projection raw Nat smuggling (@HasCarrier.C instHasCarrierNat)"
           (.append domainFile
             "\nclass HasCarrier where\n  C : Type\n\ninstance instHasCarrierNat : HasCarrier where\n  C := Nat\n\nstructure SmuggleProj where\n  x : @HasCarrier.C instHasCarrierNat\n"),
+        one "applied structure-projection raw Nat smuggling (holder.F Unit)"
+          (.append domainFile
+            "\nstructure Holder where\n  F : Unit → Type\n\ndef holder : Holder := ⟨fun _ => Nat⟩\n\nstructure SmuggleAppProj where\n  x : holder.F ()\n"),
+        one "applied class-projection raw String smuggling (Carrier.F ())"
+          (.append domainFile
+            "\nclass AppCarrier where\n  F : Unit → Type\n\ninstance instAppCarrier : AppCarrier where\n  F _ := String\n\nstructure SmuggleAppClass where\n  x : @AppCarrier.F instAppCarrier ()\n"),
+        one "let-bound box projection smuggling (let b : Box := ⟨String⟩; b.T)"
+          (.append domainFile
+            "\nstructure TypeBox where\n  T : Type\n\nstructure SmuggleLetProj where\n  x : let b : TypeBox := ⟨String⟩; b.T\n"),
+        two "raw-primitive parameter-only structure in Types.Values (ParamOnly)"
+          (.write valuesFile "structure ParamOnly (raw : String) where\n")
+          (.prepend domainFile "import FixtureDomain.Types.Values\n"),
         one "ite-returned raw Nat type smuggling"
           (.append domainFile
             "\ndef pickType (b : Bool) : Type := if b then Nat else Unit\n\nstructure SmuggleIte where\n  x : pickType true\n"),
@@ -173,6 +260,8 @@ def counterexample : ViolationTag → Counterexample
           "structure NoInvariant where\n  private mk ::\n  raw : Nat\n",
         valuesPatch "invariant `raw = raw`"
           "structure Refl where\n  private mk ::\n  raw : Nat\n  ok : raw = raw\n",
+        valuesPatch "invariant `¬ (raw ≠ raw)`"
+          "structure NotNeRefl where\n  private mk ::\n  raw : Nat\n  ok : ¬ (raw ≠ raw)\n",
         valuesPatch "invariant `raw ≤ raw`"
           "structure Le where\n  private mk ::\n  raw : Nat\n  ok : raw ≤ raw\n",
         valuesPatch "invariant `raw.length < raw.length + 1`"
@@ -212,7 +301,7 @@ def counterexample : ViolationTag → Counterexample
           (.prepend mainFile "import Lake\n")
           (.append mainFile "\ndef rogue : IO Unit := do\n  let _ ← (Lake.captureProc { cmd := \"true\" } : Lake.LogIO String).run?\n  pure ()\n"),
         rogueModule "local @[extern] binding of the spawn primitive in shell module"
-          "@[extern \"lean_io_process_spawn\"]\nopaque spawnRaw (args : IO.Process.SpawnArgs) : IO (IO.Process.Child args.toStdioConfig)\n\ndef rogue : IO Unit := do\n  let _ ← spawnRaw { cmd := \"true\" }\n  pure ()\n" ]⟩
+          "@[extern \"lean_io_process_spawn\"]\ndef spawnRaw (args : IO.Process.SpawnArgs) : IO (IO.Process.Child args.toStdioConfig) := IO.Process.spawn args\n\ndef rogue : IO Unit := do\n  let _ ← spawnRaw { cmd := \"true\" }\n  pure ()\n" ]⟩
   | .forbiddenEscapeHatch => .binary ⟨
       one "head!" (.append domainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n"),
       [ one "getD" (.append domainFile "\ndef withDefault (o : Option Nat) : Nat := o.getD 0\n"),
@@ -227,6 +316,12 @@ def counterexample : ViolationTag → Counterexample
           (.append mainFile "\ndef getInternal (xs : Array Nat) : Nat := Array.get!Internal xs 0\n"),
         one "pathExists in production exe"
           (.append mainFile "\ndef pathProbe : IO Bool := System.FilePath.pathExists \"x\"\n"),
+        one "isDir in production exe"
+          (.append mainFile "\ndef dirProbe : IO Bool := System.FilePath.isDir \".\"\n"),
+        one "dbgTrace (Init.Util) in production exe"
+          (.append mainFile "\ndef dbgEscape : Nat := dbgTrace \"hi\" (fun _ => 1)\n"),
+        one "dbgSleep (Init.Util) in production exe"
+          (.append mainFile "\ndef dbgSleepEscape : Nat := dbgSleep 1 (fun _ => 1)\n"),
         one "head! in production exe"
           (.append mainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n") ]⟩
   | .unresolvedConstant => .environmentOnly
@@ -244,6 +339,28 @@ def counterexample : ViolationTag → Counterexample
           (.append domainFile "\n#reduce 1 + 1\n\ndef afterReduce : Nat := 1\n"),
         one "#guard swallowed by error recovery after an unregistered term syntax"
           (.append domainFile "\ndef interpolated (n : Nat) : String := s!\"n={n}\"\n\n#guard true\n"),
+        one "s!\"{'\"'}\" quote-in-interpolation followed by #guard"
+          (.append domainFile "\ndef quoteInterp : String := s!\"{'\"'}\"\n\n#guard true\n"),
+        one "Unit.unit#guard without whitespace"
+          (.append domainFile "\ndef unitVal : Unit := Unit.unit#guard true\n"),
+        two "by run_tac in inspection lib"
+          (.prepend inspectFile "import Lean\n")
+          (.append inspectFile "\ndef runTacPure : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n"),
+        two "by run_tac in production exe"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\ndef runTacExe : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n"),
+        one "set_option warningAsError false in production exe"
+          (.append mainFile "\nset_option warningAsError false in\ndef okExe : Nat := 1\n"),
+        one "set_option linter.unusedVariables false in production exe"
+          (.append mainFile "\nset_option linter.unusedVariables false in\ndef unusedExe (x : Nat) : Nat := 1\n"),
+        one "#eval in production exe"
+          (.append mainFile "\n#eval 1 + 1\n"),
+        two "@[macro ...] compiler extension in inspection lib"
+          (.prepend inspectFile "import Lean\n")
+          (.append inspectFile "\n@[macro Lean.Parser.Term.hole]\ndef evilMacro : Lean.Macro := fun _ => pure (Lean.mkIdent `x)\n"),
+        two "@[term_elab ...] compiler extension in production exe"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\n@[term_elab Lean.Parser.Term.hole]\ndef evilTermElab : Lean.Elab.Term.TermElab := fun _ _ => pure (Lean.mkNatLit 0)\n"),
         two "run_cmd with build-time IO in inspection lib"
           (.prepend inspectFile "import Lean\n")
           (.append inspectFile "\nrun_cmd Lean.logInfo \"x\"\n\ndef afterRunCmd : Nat := 1\n"),
@@ -267,6 +384,10 @@ def counterexample : ViolationTag → Counterexample
         lakefileEdit "relaxedAutoImplicit = false\n" "",
         lakefileEdit "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nleanOptions = {warningAsError = false}",
         lakefileEdit "name = \"FixtureInspect\"" "name = \"FixtureInspect\"\nmoreLeanArgs = [\"-DwarningAsError=false\"]",
+        lakefileEdit "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nmoreLeanArgs = [\"-Dlinter.all=false\"]",
+        lakefileEdit "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nmoreLeanArgs = [\"-Ddebug.skipKernelTC=true\"]",
+        lakefileEdit "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nmoreLeanArgs = [\"-Dwarn.sorry=false\"]",
+        lakefileEdit "warningAsError = true" "warningAsError = true\nlinter.unusedVariables = false",
         weakArg "FixtureDomain" domainFile,
         weakArg "FixtureShell" "FixtureShell/ExternalTool.lean",
         weakArg "fixture_app" mainFile ]⟩
@@ -274,6 +395,12 @@ def counterexample : ViolationTag → Counterexample
       lakefileEdit "testDriver = \"fixture_tests\"" "testDriver = \"missing_exe\"",
       [ lakefileEdit "inspectionLib = \"FixtureInspect\"" "inspectionLib = \"NoSuchLib\"",
         lakefileEdit "shellLib = \"FixtureShell\"" "shellLib = \"FixtureInspect\"",
+        one "orphan .lean file outside any target or testDriver tree"
+          (.write "Orphan.lean" "def orphanVal : Nat := 1\n"),
+        two "testDriver with non-Tests.* root (AppHidden)"
+          (.write "AppHidden.lean" "def main : IO UInt32 := pure 0\n")
+          (.replace lakefile "name = \"fixture_tests\"\nroot = \"Tests.Main\""
+            "name = \"fixture_tests\"\nroot = \"AppHidden\""),
         three "testDriver swap onto package primary executable with decoy exe"
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\""
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture\", \"fixture_decoy\"]\ntestDriver = \"fixture\"")
@@ -283,7 +410,7 @@ def counterexample : ViolationTag → Counterexample
           (.write "Main.lean" "import FixtureShell\n\ndef main : IO UInt32 := pure 0\n")
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\""
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"main_as_tests\"]\ntestDriver = \"main_as_tests\"")
-          (.replace lakefile "name = \"fixture_tests\"\nroot = \"FixtureTests\"" "name = \"main_as_tests\"\nroot = \"Main\"") ]⟩
+          (.replace lakefile "name = \"fixture_tests\"\nroot = \"Tests.Main\"" "name = \"main_as_tests\"\nroot = \"Main\"") ]⟩
   | .invalidConceptDocstring => .binary ⟨
       one "subject does not match declaration"
         (.append domainFile "\n/-- Concept: Mismatch is a thing. -/\ndef conceptWrongSubject : Nat := 1\n"),
@@ -430,7 +557,7 @@ root = "FixtureMain"
 
 [[lean_exe]]
 name = "fixture_tests"
-root = "FixtureTests"
+root = "Tests.Main"
 "##),
   (domainFile, r##"/-! Fixture domain pure core. -/
 
@@ -473,7 +600,7 @@ def runTrue : IO UInt32 := do
 end FixtureShell.ExternalTool
 "##),
   (mainFile, "import FixtureShell\n\ndef main : IO UInt32 := pure 0\n"),
-  ("FixtureTests.lean", "def main : IO UInt32 := pure 0\n")]
+  ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")]
 
 private def mustSucceed (what : String) (o : IO.Process.Output) : IO Unit :=
   if o.exitCode != 0 then throw (IO.userError (failureText what o)) else pure ()
@@ -524,6 +651,11 @@ private def runPatch (bin template scratch : System.FilePath) (lakeEnv : Array (
   try
     freshCopy template dir
     for e in p.edits.toList do applyEdit dir e
+    let tomlNow ← IO.FS.readFile (dir / lakefile)
+    if hasSub tomlNow "[[require]]" then
+      let upd ← runIn dir "lake" #["update"] lakeEnv
+      if upd.exitCode != 0 then
+        return .error (failureText "lake update for mutated fixture failed" upd)
     let built ← runIn dir "lake" #["build"] lakeEnv
     if built.exitCode != 0 then
       return .error (failureText "mutated fixture does not compile cleanly" built)
@@ -559,6 +691,7 @@ private def idiomEdits : List FileEdit := [
     "structure PolyWrap [h : PolyCarrier] where\n  val : h.C\n\n" ++
     "inductive Tree (α : Type) where\n  | leaf\n  | node (l : Tree α) (v : α) (r : Tree α)\n\n" ++
     "def greeting (n : Nat) : String := s!\"hello {n}\"\n\n" ++
+    "def quoteInterpClean : String := s!\"{'\"'}\"\n\n" ++
     "/-- Documentation may mention `#eval greeting 1` and `run_cmd` without being a command. -/\n" ++
     "def documented : String := \"#guard #reduce run_cmd\"\n\n" ++
     "-- #reduce 1 + 1 inside a line comment\n" ++
@@ -601,6 +734,9 @@ private def idiomEdits : List FileEdit := [
     "import FixtureShell.ExternalTool\n\n" ++
     "def readIt (p : System.FilePath) : IO String := do\n  IO.println \"reading\"\n  IO.FS.readFile p\n\n" ++
     "def viaTool : IO UInt32 := FixtureShell.ExternalTool.runTrue\n"),
+  .append "FixtureShell/ExternalTool.lean" (
+    "\n@[extern \"lean_nat_add\"]\nopaque FixtureShell.ExternalTool.extAdd (a b : Nat) : Nat\n"),
+  .write "Tests/Helper.lean" "def testHelper : Nat := 1\n",
   .prepend "FixtureShell.lean" "import FixtureShell.Reader\n"]
 
 private def runIdiomCorpus (bin template scratch : System.FilePath)
@@ -660,6 +796,29 @@ private def shellEdges : List ShellEdge := [
   { label := "missing lean-toolchain"
     prepare := fun dir => IO.FS.removeFile (dir / "lean-toolchain")
     expected := "missing required lean-toolchain" },
+  { label := "empty lean-toolchain"
+    prepare := fun dir => IO.FS.writeFile (dir / "lean-toolchain") "   \n"
+    expected := "lean-toolchain is empty" },
+  { label := "mismatched lean-toolchain version"
+    prepare := fun dir => IO.FS.writeFile (dir / "lean-toolchain") "leanprover/lean4:v4.0.0\n"
+    expected := "does not match running Lean toolchain version" },
+  { label := "srcDir parent-directory escape (..)"
+    prepare := fun dir => applyEdit dir (.replace lakefile "name = \"fixture\"" "name = \"fixture\"\nsrcDir = \"../escape\"")
+    expected := "parent-directory escape '..'" },
+  { label := "srcDir absolute path"
+    prepare := fun dir => applyEdit dir (.replace lakefile "name = \"fixture\"" "name = \"fixture\"\nsrcDir = \"/tmp\"")
+    expected := "must be a relative path" },
+  { label := "buildDir parent-directory escape (..)"
+    prepare := fun dir => applyEdit dir (.replace lakefile "name = \"fixture\"" "name = \"fixture\"\nbuildDir = \"../escape-build\"")
+    expected := "parent-directory escape '..'" },
+  { label := "buildDir absolute path"
+    prepare := fun dir => applyEdit dir (.replace lakefile "name = \"fixture\"" "name = \"fixture\"\nbuildDir = \"/tmp/escape-build\"")
+    expected := "must be a relative path" },
+  { label := "buildDir symlink prefix"
+    prepare := fun dir => do
+      applyEdit dir (.replace lakefile "name = \"fixture\"" "name = \"fixture\"\nbuildDir = \"symbuild/out\"")
+      mustSucceed "ln -s" (← runIn dir "ln" #["-s", "/tmp", "symbuild"])
+    expected := "traverses a symlink" },
   { label := "stale .olean (source edited after lake build)"
     prepare := fun dir => applyEdit dir (.append domainFile "\ndef afterBuild : Nat := 1\n")
     expected := "stale or missing .olean" },
@@ -861,11 +1020,32 @@ private def runLeanPathShadow (bin template scratch : System.FilePath)
   finally
     IO.FS.removeDirAll dir
 
-/-- A `LEAN_PATH` naming nothing must not break a clean repository either. -/
+/-- A `LEAN_PATH` / `ELAN_TOOLCHAIN` / `LAKE_OVERRIDE_LEAN` naming junk must be scrubbed cleanly. -/
 private def runLeanPathNonexistent (bin template : System.FilePath) : IO (Except String Unit) := do
-  match ← runCheck bin template (env := #[("LEAN_PATH", some "/nonexistent-shadow-path")]) with
+  match ← runCheck bin template (env := #[
+    ("LEAN_PATH", some "/nonexistent-shadow-path"),
+    ("LEAN_SRC_PATH", some "/nonexistent-src-path"),
+    ("LAKE_OVERRIDE_LEAN", some "1"),
+    ("ELAN_TOOLCHAIN", some "leanprover/lean4:v4.0.0")
+  ]) with
   | .error e => return .error e
   | .ok v => return expectClean v
+
+/-- `--load-dynlib` in `moreLeanArgs` is refused immediately by `checkBuildGraphSnapshot` as
+    `weakBuildOption` (without needing a real `.so` to exist). -/
+private def runLoadDynlibRefusal (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "load-dynlib"
+  try
+    freshCopy template dir
+    applyEdit dir (.replace lakefile "name = \"FixtureDomain\""
+      "name = \"FixtureDomain\"\nmoreLeanArgs = [\"--load-dynlib=/tmp/nonexistent.so\"]")
+    match ← runCheck bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v => return expectRefusal .weakBuildOption v
+  catch e => return .error s!"IO error: {e}"
+  finally
+    IO.FS.removeDirAll dir
 
 /-! ### Driver -/
 
@@ -975,8 +1155,10 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
       run := runCustomBuildDir bin template scratch lakeEnv : Job },
     { label := "isolation / hostile LEAN_PATH cannot shadow a broken .olean with the clean template's"
       run := runLeanPathShadow bin template scratch lakeEnv : Job },
-    { label := "isolation / nonexistent LEAN_PATH still checks the clean template"
-      run := runLeanPathNonexistent bin template : Job }]
+    { label := "isolation / nonexistent LEAN_PATH and hostile ELAN_TOOLCHAIN/LAKE_OVERRIDE_LEAN still check clean"
+      run := runLeanPathNonexistent bin template : Job },
+    { label := "weakBuildOption / moreLeanArgs --load-dynlib refused fail-closed"
+      run := runLoadDynlibRefusal bin template scratch lakeEnv : Job }]
   let corpusJobs : List Job := [
     { label := "negative control / legitimate pure idiom corpus (incl. theorem-only & ground decide) builds and checks clean"
       run := runIdiomCorpus bin template scratch lakeEnv : Job }]

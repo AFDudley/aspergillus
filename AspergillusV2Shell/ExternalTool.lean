@@ -265,7 +265,46 @@ private def gitScrubEnv : Array (String × Option String) := #[
   ("GIT_ALTERNATE_OBJECT_DIRECTORIES", none)
 ]
 
-private def leanPathScrubEnv : Array (String × Option String) := #[("LEAN_PATH", none)]
+private def lakeStaticScrubEnv : Array (String × Option String) := #[
+  ("LEAN_PATH", none),
+  ("LEAN_SYSROOT", none),
+  ("LEAN_SRC_PATH", none),
+  ("LEAN_AR", none),
+  ("LEAN_CC", none),
+  ("LAKE", none),
+  ("LAKE_HOME", none),
+  ("LAKE_CACHE_DIR", none),
+  ("LAKE_OVERRIDE_LEAN", none),
+  ("LAKE_PKG_URL_MAP", none),
+  ("ELAN_HOME", none),
+  ("ELAN_TOOLCHAIN", none)
+]
+
+/-- Enumerate environment variable names currently set in `/proc/self/environ` matching any
+    prefix in `prefixes` or exact name in `exact` (fail-closed on read error). -/
+private def listMatchingEnvNames (prefixes exact : List String) : IO (Except String (Array String)) := do
+  let raw ←
+    try
+      let bs ← IO.FS.readBinFile "/proc/self/environ"
+      pure (Except.ok bs)
+    catch e =>
+      pure (Except.error s!"cannot read /proc/self/environ to scrub ambient environment: {e}")
+  match raw with
+  | .error e => return .error e
+  | .ok bs =>
+    let mut names : Array String := #[]
+    let mut start : Nat := 0
+    for i in [:bs.size] do
+      if bs[i]? == some 0 then
+        if start < i then
+          if let some entry := String.fromUTF8? (bs.extract start i) then
+            match entry.splitOn "=" with
+            | key :: _ =>
+              if !key.isEmpty && (exact.contains key || prefixes.any (key.startsWith ·)) then
+                names := names.push key
+            | [] => pure ()
+        start := i + 1
+    return .ok names
 
 def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
     (cwd : Option System.FilePath := none)
@@ -273,10 +312,18 @@ def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
   match ← resolveToolPath tool with
   | .error e => return .error e
   | .ok bin =>
+    let dynamicScrub ←
+      match tool with
+      | .git => listMatchingEnvNames ["GIT_"] []
+      | .lake => listMatchingEnvNames ["LEAN_", "LAKE_", "ELAN_"] ["LEAN", "LAKE", "ELAN"]
+      | .pantograph => pure (.ok #[])
+    let dynVars ← match dynamicScrub with
+      | .error e => return .error e
+      | .ok ks => pure (ks.map fun k => (k, (none : Option String)))
     let envOverrides : Array (String × Option String) :=
       match tool with
-      | .git => extraEnv ++ gitScrubEnv
-      | .lake => extraEnv ++ leanPathScrubEnv
+      | .git => gitScrubEnv ++ dynVars ++ extraEnv
+      | .lake => lakeStaticScrubEnv ++ dynVars ++ extraEnv
       | .pantograph => extraEnv
     let rawOut ←
       try
@@ -299,10 +346,18 @@ def findLeanSysroot (cwd : Option System.FilePath := none) : IO (Except String S
       return .ok (System.FilePath.mk trimmed)
 
 /-- The Lean `.olean` search path of the Lake workspace at `cwd`, as Lake itself derives it from the
-    package configuration (`lake env printenv LEAN_PATH`) with the ambient `LEAN_PATH` scrubbed. -/
+    package configuration (`lake env printenv LEAN_PATH`) with all ambient `LEAN_*`/`LAKE_*`/`ELAN_*`
+    variables scrubbed. -/
 def findLeanSearchPath (cwd : Option System.FilePath := none) : IO (Except String System.SearchPath) := do
   match ← runTool .lake #["env", "printenv", "LEAN_PATH"] .requireZero cwd with
   | .error e => return .error s!"failed resolving LEAN_PATH via lake: {e}"
+  | .ok (stdout, _) => return .ok (System.SearchPath.parse stdout.trimAscii.toString)
+
+/-- The Lean `.lean` source search path of the Lake workspace at `cwd`, as Lake itself derives it
+    (`lake env printenv LEAN_SRC_PATH`) with all ambient `LEAN_*`/`LAKE_*`/`ELAN_*` variables scrubbed. -/
+def findLeanSrcPath (cwd : Option System.FilePath := none) : IO (Except String System.SearchPath) := do
+  match ← runTool .lake #["env", "printenv", "LEAN_SRC_PATH"] .requireZero cwd with
+  | .error e => return .error s!"failed resolving LEAN_SRC_PATH via lake: {e}"
   | .ok (stdout, _) => return .ok (System.SearchPath.parse stdout.trimAscii.toString)
 
 end AspergillusV2Shell.ExternalTool

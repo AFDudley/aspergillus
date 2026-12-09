@@ -15,7 +15,33 @@ open AspergillusV2.Types.Values
 /-- A positioned syntax node: kind, source byte span, ordered children. -/
 inductive CstNode where
   | node (kind : NonEmptyText) (span : ByteSpan) (children : List CstNode)
-  deriving Repr, BEq
+
+mutual
+  def CstNode.beq : CstNode → CstNode → Bool
+    | .node k1 s1 cs1, .node k2 s2 cs2 => k1 == k2 && s1 == s2 && CstNode.forestBeq cs1 cs2
+  def CstNode.forestBeq : List CstNode → List CstNode → Bool
+    | [], [] => true
+    | c1 :: cs1, c2 :: cs2 => CstNode.beq c1 c2 && CstNode.forestBeq cs1 cs2
+    | _, _ => false
+end
+
+instance : BEq CstNode := ⟨CstNode.beq⟩
+
+mutual
+  def CstNode.reprPrec : CstNode → Nat → Std.Format
+    | .node k s cs, prec =>
+      Repr.addAppParen
+        (Std.Format.group
+          ("CstNode.node " ++ reprArg k ++ Std.Format.line ++ reprArg s ++
+            Std.Format.line ++ "[" ++ CstNode.forestRepr cs ++ "]"))
+        prec
+  def CstNode.forestRepr : List CstNode → Std.Format
+    | [] => Std.Format.nil
+    | [c] => CstNode.reprPrec c 0
+    | c :: cs => CstNode.reprPrec c 0 ++ ", " ++ CstNode.forestRepr cs
+end
+
+instance : Repr CstNode := ⟨CstNode.reprPrec⟩
 
 mutual
   def CstNode.nodeCount : CstNode → Nat
