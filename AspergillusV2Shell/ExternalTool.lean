@@ -268,15 +268,16 @@ private def gitScrubEnv : Array (String × Option String) := #[
 private def leanPathScrubEnv : Array (String × Option String) := #[("LEAN_PATH", none)]
 
 def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
-    (cwd : Option System.FilePath := none) : IO (Except String policy.Result) := do
+    (cwd : Option System.FilePath := none)
+    (extraEnv : Array (String × Option String) := #[]) : IO (Except String policy.Result) := do
   match ← resolveToolPath tool with
   | .error e => return .error e
   | .ok bin =>
     let envOverrides : Array (String × Option String) :=
       match tool with
-      | .git => gitScrubEnv
-      | .lake => leanPathScrubEnv
-      | .pantograph => #[]
+      | .git => extraEnv ++ gitScrubEnv
+      | .lake => extraEnv ++ leanPathScrubEnv
+      | .pantograph => extraEnv
     let rawOut ←
       try
         let out ← IO.Process.output { cmd := bin, args := args, cwd := cwd, env := envOverrides }

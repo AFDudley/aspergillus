@@ -2,6 +2,7 @@ import Lean
 import Lean.Data.Json
 import Lake.Load.Toml
 import Lake.Config.Glob
+import Lake.Config.Artifact
 import Lake.Toml.Decode
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.ProofQuality
@@ -91,16 +92,106 @@ private def moduleToSetupJsonPath (irDir : System.FilePath) (modName : String) :
   let rel := String.intercalate "/" (modName.splitOn ".") ++ ".setup.json"
   irDir / rel
 
+private def moduleToOleanPath (oleanDir : System.FilePath) (modName : String) : System.FilePath :=
+  let rel := String.intercalate "/" (modName.splitOn ".") ++ ".olean"
+  oleanDir / rel
+
+private def moduleToTracePath (oleanDir : System.FilePath) (modName : String) : System.FilePath :=
+  let rel := String.intercalate "/" (modName.splitOn ".") ++ ".trace"
+  oleanDir / rel
+
 private def formatTomlDecodeErrors (scope : String) (errs : Array Lake.Toml.DecodeError) : String :=
   let msgs := errs.toList.map (·.msg)
   s!"Lake TOML decode error(s) in {scope}: {String.intercalate "; " msgs}"
 
-private def verifySetupJsonOptions (setupPath : System.FilePath) (modName : String) :
+private def resolveEmptyLakeCacheParent : ShellM System.FilePath := do
+  let remedy := NonEmptyText.ofLiteral "set XDG_STATE_HOME or HOME to an absolute writable directory"
+  match ← IO.getEnv "XDG_STATE_HOME" with
+  | some s =>
+    let t := s.trimAscii.toString
+    if !t.isEmpty then
+      if !t.startsWith "/" then
+        throw (mkRefusal "olean: " s!"XDG_STATE_HOME must be an absolute path: {t}" remedy)
+      return System.FilePath.mk t / "aspergillus" / "tmp"
+  | none => pure ()
+  match ← IO.getEnv "HOME" with
+  | some h =>
+    let t := h.trimAscii.toString
+    if t.isEmpty then throw (mkRefusal "olean: " "HOME environment variable is empty" remedy)
+    if !t.startsWith "/" then throw (mkRefusal "olean: " s!"HOME must be an absolute path: {t}" remedy)
+    return System.FilePath.mk t / ".local" / "state" / "aspergillus" / "tmp"
+  | none => throw (mkRefusal "olean: " "HOME environment variable is unset" remedy)
+
+private def verifyTraceAndOutputs (oleanDir : System.FilePath) (modName : String)
+    (requireSynthetic : Bool) : ShellM (Option String) := do
+  let tracePath := moduleToTracePath oleanDir modName
+  let remedy := NonEmptyText.ofLiteral "run `lake build` so .olean and Lake trace metadata match compiled outputs"
+  match ← probePathShell "olean: " remedy tracePath with
+  | .absent =>
+    return some s!"{modName}: missing Lake trace metadata {tracePath}"
+  | .directory | .symlink | .other =>
+    return some s!"{modName}: Lake trace metadata {tracePath} is not a regular file"
+  | .regularFile =>
+    let txt ← tryShellIO "olean: " remedy (IO.FS.readFile tracePath)
+    match Json.parse txt with
+    | .error e => return some s!"{modName}: malformed JSON in {tracePath}: {e}"
+    | .ok (.obj obj) =>
+      let hasDepHash := match obj.get? "depHash" with
+        | some (.str s) => !s.trimAscii.isEmpty
+        | _ => false
+      if !hasDepHash then
+        return some s!"{modName}: missing or empty 'depHash' in {tracePath}"
+      if requireSynthetic then
+        let isSynthetic := match obj.get? "synthetic" with
+          | some (.bool true) => true
+          | _ => false
+        if !isSynthetic then
+          return some s!"{modName}: missing .setup.json and {tracePath} is not a valid synthetic Lake cache-restore trace"
+      let outputsArr ← match obj.get? "outputs" with
+        | some (.obj outs) =>
+          match outs.get? "o" with
+          | some (.arr xs) =>
+            if xs.isEmpty then
+              return some s!"{modName}: empty 'outputs.o' array in {tracePath}"
+            else pure xs
+          | _ => return some s!"{modName}: missing 'outputs.o' array in {tracePath}"
+        | _ => return some s!"{modName}: missing 'outputs' object in {tracePath}"
+      let modBase := String.intercalate "/" (modName.splitOn ".")
+      let mut sawOlean := false
+      for entryJson in outputsArr do
+        let entryStr ← match entryJson with
+          | .str s => pure s
+          | _ => return some s!"{modName}: non-string entry in 'outputs.o' of {tracePath}"
+        let descr ← match Lake.ArtifactDescr.ofFilePath? (System.FilePath.mk entryStr) with
+          | .ok d => pure d
+          | .error e => return some s!"{modName}: malformed artifact descriptor '{entryStr}' in {tracePath}: {e}"
+        if descr.ext.isEmpty || descr.ext.contains '/' || descr.ext.contains '\\' ||
+            (descr.ext.splitOn "..").length > 1 then
+          return some s!"{modName}: unsafe artifact extension '{descr.ext}' in {tracePath}"
+        if descr.ext == "olean" then
+          sawOlean := true
+        let artPath := oleanDir / s!"{modBase}.{descr.ext}"
+        match ← probePathShell "olean: " remedy artPath with
+        | .regularFile => pure ()
+        | probe =>
+          return some s!"{modName}: declared Lake output {artPath} is {probe.describe} (expected regular file)"
+        let actualHash ← tryShellIO "olean: " remedy (Lake.computeBinFileHash artPath)
+        if actualHash != descr.hash then
+          return some s!"{modName}: .olean content-hash mismatch on {artPath} (actual={actualHash}, trace={descr.hash})"
+      if !sawOlean then
+        return some s!"{modName}: missing .olean entry in 'outputs.o' of {tracePath}"
+      return none
+    | .ok _ => return some s!"{modName}: non-object JSON in {tracePath}"
+
+private def verifySetupJsonOptions (irDir oleanDir : System.FilePath) (modName : String) :
     ShellM (Option String) := do
+  let setupPath := moduleToSetupJsonPath irDir modName
   let remedy := NonEmptyText.ofLiteral "run `lake build` so .olean and .setup.json reflect lakefile.toml options"
   match ← probePathShell "olean: " remedy setupPath with
   | .absent =>
-    return some s!"{modName}: missing Lake setup metadata {setupPath}"
+    -- When Lake restores a module from its content-addressed artifact cache (`LAKE_CACHE_DIR`),
+    -- `.setup.json` is omitted and Lake writes a synthetic `.trace` binding `depHash` and `outputs.o`.
+    verifyTraceAndOutputs oleanDir modName true
   | .directory | .symlink | .other =>
     return some s!"{modName}: Lake setup metadata {setupPath} is not a regular file"
   | .regularFile =>
@@ -121,14 +212,57 @@ private def verifySetupJsonOptions (setupPath : System.FilePath) (modName : Stri
           checkBool "relaxedAutoImplicit" false,
           checkBool "warningAsError" true
         ].filterMap id
-        if errs.isEmpty then return none
-        else return some (String.intercalate "; " errs)
+        if !errs.isEmpty then
+          return some (String.intercalate "; " errs)
+        else
+          verifyTraceAndOutputs oleanDir modName false
       | _ => return some s!"{modName}: missing 'options' object in {setupPath}"
     | .ok _ => return some s!"{modName}: non-object JSON in {setupPath}"
+
+private def verifyModulesFreshWithIsolatedCache (root buildDir : System.FilePath)
+    (mods : List NonEmptyText) (lakeTargets : Array String) (oleanRemedy : NonEmptyText) : ShellM Unit := do
+  let oleanDir := buildDir / "lib" / "lean"
+  -- Fail closed immediately if any expected `.olean` is absent on disk (never let
+  -- `lake --no-build --rehash` silently restore a missing `.olean` from a warm `LAKE_CACHE_DIR`).
+  let mut missingOleand : List String := []
+  for m in mods do
+    let op := moduleToOleanPath oleanDir m.raw
+    match ← probePathShell "olean: " oleanRemedy op with
+    | .regularFile => pure ()
+    | probe => missingOleand := s!"{m.raw} ({probe.describe} at {op})" :: missingOleand
+  if !missingOleand.isEmpty then
+    throw (mkRefusal "olean: "
+      s!"stale or missing .olean artifact(s) on disk: {String.intercalate "; " missingOleand.reverse}"
+      oleanRemedy)
+
+  -- Run `lake --no-build --rehash build` with an isolated empty writable `LAKE_CACHE_DIR` so
+  -- stale `.olean`s cannot be silently replaced from a host cache during read-only `check`.
+  let cacheParent ← resolveEmptyLakeCacheParent
+  tryShellIO "olean: " oleanRemedy (IO.FS.createDirAll cacheParent)
+  let pid ← IO.Process.getPID
+  let ns ← IO.monoNanosNow
+  let emptyCacheDir := cacheParent / s!"rehash-empty-cache-{pid}-{ns}"
+  tryShellIO "olean: " oleanRemedy (IO.FS.createDirAll emptyCacheDir)
+  let rehashArgs := #["--no-build", "--rehash", "build"] ++ lakeTargets
+  let rehashRes ← runTool .lake rehashArgs .probeExitStatus (some root)
+    #[("LAKE_CACHE_DIR", some emptyCacheDir.toString)]
+  let cleanRes ← (IO.FS.removeDirAll emptyCacheDir).toBaseIO
+  match rehashRes, cleanRes with
+  | .error e, _ =>
+    throw (mkRefusal "olean: " e oleanRemedy)
+  | .ok (.exitedNonZero code stdout stderr), _ =>
+    let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
+    throw (mkRefusal "olean: "
+      s!"stale or missing .olean artifact(s) detected by `lake --no-build --rehash build` (exit {code}): {detail}"
+      oleanRemedy)
+  | .ok (.exitedZero _ _), .error ce =>
+    throw (mkRefusal "olean: " s!"failed removing isolated empty LAKE_CACHE_DIR {emptyCacheDir}: {ce}" oleanRemedy)
+  | .ok (.exitedZero _ _), .ok () => pure ()
 
 private structure DiscoveredBuildGraph where
   snapshot       : BuildGraphSnapshot
   pkgSrcDirNorm  : String
+  allSrcDirsNorm : List String
   modToRelPath   : Std.HashMap String String
   checkedModules : List NonEmptyText
   buildTargets   : List String
@@ -223,6 +357,7 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
     let pkgWeakLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.weakLeanArgs)
     let pkgSrcDirNorm := normalizeRelDir pkgCfg.srcDir
 
+    let mut allSrcDirs : List String := [pkgSrcDirNorm]
     let mut modToRel : Std.HashMap String String := {}
     let mut libs : List LibTargetSnapshot := []
     let mut checkedMods : List NonEmptyText := []
@@ -248,6 +383,7 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
           if !libErrs.isEmpty then
             throw (mkRefusal "build-graph: " (formatTomlDecodeErrors s!"[[lean_lib]] {lNameStr}" libErrs) lakeRemedy)
           let effSrcNorm := joinRelDir pkgCfg.srcDir libCfg.srcDir
+          allSrcDirs := effSrcNorm :: allSrcDirs
           let effSrcDir := if effSrcNorm.isEmpty then root else root / effSrcNorm
           let globModsRef ← IO.mkRef (#[] : Array String)
           for g in libCfg.globs do
@@ -316,6 +452,7 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
           if !exeErrs.isEmpty then
             throw (mkRefusal "build-graph: " (formatTomlDecodeErrors s!"[[lean_exe]] {eNameStr}" exeErrs) lakeRemedy)
           let effSrcNorm := joinRelDir pkgCfg.srcDir exeCfg.srcDir
+          allSrcDirs := effSrcNorm :: allSrcDirs
           let rootModStr := exeCfg.root.toString
           let isTestDriver := match testDriver with | .named td => td.raw == eNameStr | .unnamed => false
           let matchedRelPaths := allLeanRel.filter fun rel =>
@@ -373,6 +510,7 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
     return some {
       snapshot       := snap
       pkgSrcDirNorm  := pkgSrcDirNorm
+      allSrcDirsNorm := dedupStr allSrcDirs.reverse
       modToRelPath   := modToRel
       checkedModules := dedupNonEmpty checkedMods
       buildTargets   := dedupStr buildTargets.reverse
@@ -415,26 +553,18 @@ def runDoctrineCheck : ShellM CheckOutcome := do
     | .directory | .symlink | .other =>
       throw (mkRefusal "build-graph: " s!"lean-toolchain is not a regular file in {repo.path.raw}" lakeRemedy)
 
-    let rehashArgs := #["--no-build", "--rehash", "build"] ++ disc.buildTargets.toArray
-    let probed ← liftIOExcept "olean: " oleanRemedy
-      (runTool .lake rehashArgs .probeExitStatus (some root))
-    match probed with
-    | .exitedZero _ _ => pure ()
-    | .exitedNonZero code stdout stderr =>
-      let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
-      throw (mkRefusal "olean: "
-        s!"stale or missing .olean artifact(s) detected by `lake --no-build --rehash build` (exit {code}): {detail}"
-        oleanRemedy)
+    verifyModulesFreshWithIsolatedCache root disc.buildDir disc.checkedModules
+      disc.buildTargets.toArray oleanRemedy
 
     let irDir := disc.buildDir / "ir"
+    let oleanDir := disc.buildDir / "lib" / "lean"
     let optMismatches := (← disc.checkedModules.mapM fun m =>
-      verifySetupJsonOptions (moduleToSetupJsonPath irDir m.raw) m.raw).filterMap id
+      verifySetupJsonOptions irDir oleanDir m.raw).filterMap id
     if !optMismatches.isEmpty then
       throw (mkRefusal "olean: "
         s!".olean build-option mismatch detected: {String.intercalate "; " optMismatches}"
         oleanRemedy)
 
-    let oleanDir := disc.buildDir / "lib" / "lean"
     let sysroot ← liftIOExcept "lean-env: " envRemedy (findLeanSysroot (some root))
     let lakeSearchPath ← liftIOExcept "lean-env: " envRemedy (findLeanSearchPath (some root))
     -- The ambient `LEAN_PATH` is never consulted: `initSearchPath` would read it, so the search
@@ -449,9 +579,26 @@ def runDoctrineCheck : ShellM CheckOutcome := do
       catch e =>
         return .error s!"Lean.importModules failed during TypeDoctrine inspection: {e}")
 
-    -- Every local declaration is re-checked by the kernel against a base environment holding only
-    -- the external imports, so a `.olean` built with `debug.skipKernelTC` cannot carry forged proofs.
-    let (localConsts, externalModules) := localReplayInputs env disc.checkedModules
+    -- Compute the full build-graph transitive closure FIRST so undeclared transitively imported
+    -- local modules are verified for freshness/.setup.json/.trace and replayed through the kernel.
+    let bg := analyzeBuildGraphFromEnv disc.snapshot env
+    let allLocalMods := dedupNonEmpty (disc.checkedModules ++ bg.pureModules ++ bg.shellAndExeModules)
+    let alreadyChecked : Std.HashSet String := disc.checkedModules.foldl (fun s m => s.insert m.raw) {}
+    let extraTransitive := allLocalMods.filter fun m => !alreadyChecked.contains m.raw
+    if !extraTransitive.isEmpty then
+      verifyModulesFreshWithIsolatedCache root disc.buildDir extraTransitive
+        (extraTransitive.map (·.raw)).toArray oleanRemedy
+      let extraMismatches := (← extraTransitive.mapM fun m =>
+        verifySetupJsonOptions irDir oleanDir m.raw).filterMap id
+      if !extraMismatches.isEmpty then
+        throw (mkRefusal "olean: "
+          s!".olean build-option mismatch detected on transitive module(s): {String.intercalate "; " extraMismatches}"
+          oleanRemedy)
+
+    -- Every local declaration (declared AND transitively imported) is re-checked by the kernel
+    -- against a base environment holding only external imports, so no `.olean` built with
+    -- `debug.skipKernelTC` can carry forged proofs.
+    let (localConsts, externalModules) := localReplayInputs env allLocalMods
     let externalImports : Array Lean.Import :=
       if externalModules.isEmpty then #[{ module := `Init }]
       else externalModules.toArray.map fun m => { module := m }
@@ -463,16 +610,22 @@ def runDoctrineCheck : ShellM CheckOutcome := do
       catch e =>
         return .error s!"kernel-replay: the Lean kernel rejected a local declaration of a built .olean: {e}")
 
-    let bg := analyzeBuildGraphFromEnv disc.snapshot env
-    let rep := checkEnvironment env bg.domainPureModules bg.inspectionPureModules
+    let rep := checkEnvironment env bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
     let shellProcViols := checkShellSubprocessConfinement env bg.shellAndExeModules bg.authorizedToolModules
     let prodSafetyViols := checkProdSafety env bg.shellAndExeModules
     let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
     let pureSourceFacts ← bg.pureModules.mapM fun (modNE : NonEmptyText) => do
-      let rel : String := match disc.modToRelPath.get? modNE.raw with
-        | some r => r
-        | none   => moduleRelPathIn disc.pkgSrcDirNorm modNE.raw
+      let rel : String ← match disc.modToRelPath.get? modNE.raw with
+        | some r => pure r
+        | none =>
+          let mut chosen := moduleRelPathIn disc.pkgSrcDirNorm modNE.raw
+          for sd in disc.allSrcDirsNorm do
+            let cand := moduleRelPathIn sd modNE.raw
+            match ← probePathShell "lean-parse: " envRemedy (root / System.FilePath.mk cand) with
+            | .regularFile => chosen := cand; break
+            | _ => pure ()
+          pure chosen
       let fullPath := root / rel
       let src ← tryShellIO "lean-parse: " envRemedy (IO.FS.readFile fullPath)
       let inputCtx := Lean.Parser.mkInputContext src rel

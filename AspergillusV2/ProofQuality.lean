@@ -477,20 +477,68 @@ private def isTheoremCandidate (d : Candidate) : Bool :=
   | .thmInfo _ => true
   | _ => false
 
-/-- A module with five or more theorems and no `@[simp]`/`@[grind]` lemma. An entry builds the
-    module's API only when the module's own `.olean` registers a theorem that the module itself
-    declares: `@[simp] def` and `attribute [simp] Foreign.thm` do not count. -/
+private def isMatcherOrElimConst (env : Environment) (c : Name) : Bool :=
+  isRecursorConst c ||
+  (matcherInfoOf env c).isSome ||
+  isCasesOnRecursor env c ||
+  lastComponent c == "casesOn" ||
+  lastComponent c == "casesAuxOn"
+
+private def hasForallBinder : Expr → Bool
+  | .forallE .. => true
+  | .mdata _ b => hasForallBinder b
+  | _ => false
+
+/-- `d` is a public, non-instance, computational (`¬ Prop`) `def` taking at least one argument
+    whose elaborated body uses recursion or inductive pattern-matching. -/
+private def isRecOrMatchCompDef (env : Environment) (d : Candidate) : Bool :=
+  if isPrivateName d.name || isInstanceName d.name then false
+  else
+    match d.info with
+    | .defnInfo dv =>
+      let isProp := match resultType dv.type with
+        | .sort .zero => true
+        | _ => false
+      if isProp || !hasForallBinder dv.type then false
+      else
+        (definitionBodies env d.name dv).any fun b =>
+          b.getUsedConstants.any (isMatcherOrElimConst env)
+    | _ => false
+
+/-- The proof is a pure `by decide` check or a ground (0-binder) `rfl` validation. -/
+private def isGroundOrDecideProof (tv : TheoremVal) : Bool :=
+  let head := (stripLams tv.value).getAppFn
+  let isDecideHead :=
+    head.isConstOf ``of_decide_eq_true || head.isConstOf ``of_decide_eq_false
+  isDecideHead || (!hasForallBinder tv.type && isTrivialReflProof tv.value)
+
+/-- A module that defines recursive/inductive-pattern-matching computational `def`s and proves
+    five or more public non-trivial theorems reasoning over those `def`s without registering any
+    `@[simp]`/`@[grind]` lemma for its own theorems. Theorem-only modules, private dependent-type
+    proof obligations, and ground `by decide` validation modules are structurally excluded. -/
 private def missingApiViolations (env : Environment) (ds : List Candidate) : List ViolationKind :=
   let thms := ds.filter isTheoremCandidate
   (thms.map (·.module)).eraseDups.filterMap fun m =>
-    let ts := thms.filter (·.module == m)
-    let hasApi := (env.getModuleIdx? m).any fun idx =>
-      let api := moduleApiNames env idx
-      ts.any (api.contains ·.name)
-    if ts.length ≥ 5 && !hasApi then
-      some (mkViol .manualBitBlastOrMissingSimpApi m.toString
-        s!"{ts.length} theorems but zero `@[simp]`/`@[grind]` lemmas (build a small equational API)")
-    else none
+    let modDefs := ds.filter fun d => d.module == m && isRecOrMatchCompDef env d
+    if modDefs.isEmpty then none
+    else
+      let defNames : Std.HashSet Name := modDefs.foldl (fun s d => s.insert d.name) {}
+      let modThms := thms.filter (·.module == m)
+      let relevantThms := modThms.filter fun d =>
+        if isPrivateName d.name then false
+        else
+          match d.info with
+          | .thmInfo tv =>
+            !isGroundOrDecideProof tv &&
+            tv.type.getUsedConstants.any (defNames.contains ·)
+          | _ => false
+      let hasApi := (env.getModuleIdx? m).any fun idx =>
+        let api := moduleApiNames env idx
+        modThms.any (api.contains ·.name)
+      if relevantThms.length ≥ 5 && !hasApi then
+        some (mkViol .manualBitBlastOrMissingSimpApi m.toString
+          s!"{relevantThms.length} theorems over recursive/matching definitions but zero `@[simp]`/`@[grind]` lemmas (build a small equational API)")
+      else none
 
 /-! ### Class 4: `duplicatedPrivateHelperLemma` (`docs/writing-proofs.md` §3.4) -/
 

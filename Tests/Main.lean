@@ -145,7 +145,25 @@ def counterexample : ViolationTag → Counterexample
         one "String.Pos.Raw field" (.append domainFile "\nstructure RawPos where\n  pos : String.Pos.Raw\n"),
         one "value parameter of a structure" (.append domainFile "\nstructure Indexed (n : Nat) where\n  u : Unit\n"),
         one "value index of an inductive family"
-          (.append domainFile "\ninductive IndexedFam : Nat → Type where\n  | mk : IndexedFam 0\n") ]⟩
+          (.append domainFile "\ninductive IndexedFam : Nat → Type where\n  | mk : IndexedFam 0\n"),
+        one "class-projection raw Nat smuggling (@HasCarrier.C instHasCarrierNat)"
+          (.append domainFile
+            "\nclass HasCarrier where\n  C : Type\n\ninstance instHasCarrierNat : HasCarrier where\n  C := Nat\n\nstructure SmuggleProj where\n  x : @HasCarrier.C instHasCarrierNat\n"),
+        one "ite-returned raw Nat type smuggling"
+          (.append domainFile
+            "\ndef pickType (b : Bool) : Type := if b then Nat else Unit\n\nstructure SmuggleIte where\n  x : pickType true\n"),
+        one "match-returned raw Nat type smuggling"
+          (.append domainFile
+            "\ndef pickMatch : Bool → Type\n  | true => Nat\n  | false => Unit\n\nstructure SmuggleMatch where\n  x : pickMatch true\n"),
+        two "sneaky nested FixtureDomain.Sneaky.Types.Values raw-primitive exemption refusal"
+          (.write "FixtureDomain/Sneaky/Types/Values.lean"
+            "structure SmuggledCounter where\n  private mk ::\n  raw : Nat\n  ok : raw ≠ 0\n")
+          (.prepend domainFile "import FixtureDomain.Sneaky.Types.Values\n"),
+        three "sneaky foreign Sneaky.Types.Values raw-primitive exemption refusal"
+          (.replace lakefile "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nroots = [\"FixtureDomain\", \"Sneaky.Types.Values\"]")
+          (.write "Sneaky/Types/Values.lean"
+            "structure ForeignCounter where\n  private mk ::\n  raw : Nat\n  ok : raw ≠ 0\n")
+          (.prepend domainFile "import Sneaky.Types.Values\n") ]⟩
   | .unvalidatedValueWrapper =>
     let valuesPatch (label body : String) : MutationPatch :=
       two label (.write valuesFile body) (.prepend domainFile "import FixtureDomain.Types.Values\n")
@@ -255,7 +273,17 @@ def counterexample : ViolationTag → Counterexample
   | .invalidBuildGraph => .binary ⟨
       lakefileEdit "testDriver = \"fixture_tests\"" "testDriver = \"missing_exe\"",
       [ lakefileEdit "inspectionLib = \"FixtureInspect\"" "inspectionLib = \"NoSuchLib\"",
-        lakefileEdit "shellLib = \"FixtureShell\"" "shellLib = \"FixtureInspect\"" ]⟩
+        lakefileEdit "shellLib = \"FixtureShell\"" "shellLib = \"FixtureInspect\"",
+        three "testDriver swap onto package primary executable with decoy exe"
+          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\""
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture\", \"fixture_decoy\"]\ntestDriver = \"fixture\"")
+          (.replace lakefile "name = \"fixture_app\"" "name = \"fixture\"")
+          (.replace lakefile "name = \"fixture_tests\"" "name = \"fixture_decoy\""),
+        three "testDriver swap onto root Main executable with decoy exe"
+          (.write "Main.lean" "import FixtureShell\n\ndef main : IO UInt32 := pure 0\n")
+          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\""
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"main_as_tests\"]\ntestDriver = \"main_as_tests\"")
+          (.replace lakefile "name = \"fixture_tests\"\nroot = \"FixtureTests\"" "name = \"main_as_tests\"\nroot = \"Main\"") ]⟩
   | .invalidConceptDocstring => .binary ⟨
       one "subject does not match declaration"
         (.append domainFile "\n/-- Concept: Mismatch is a thing. -/\ndef conceptWrongSubject : Nat := 1\n"),
@@ -318,7 +346,12 @@ def counterexample : ViolationTag → Counterexample
       [] ⟩
   | .manualBitBlastOrMissingSimpApi =>
     let facts :=
-      "theorem fact1 (n : Nat) : n + 0 = n := by omega\n\ntheorem fact2 (n : Nat) : 0 + n = n := by omega\n\ntheorem fact3 (n : Nat) : n * 1 = n := by omega\n\ntheorem fact4 (n : Nat) : 1 * n = n := by omega\n\ntheorem fact5 (n : Nat) : n - 0 = n := by omega\n"
+      "def myDouble : Nat → Nat\n  | 0 => 0\n  | n + 1 => myDouble n + 2\n\n" ++
+      "theorem myDouble_succ (n : Nat) : myDouble (n + 1) = myDouble n + 2 := rfl\n\n" ++
+      "theorem myDouble_eq_two_mul (n : Nat) : myDouble n = 2 * n := by\n  induction n with\n  | zero => rfl\n  | succ k ih => rw [myDouble_succ, ih]; omega\n\n" ++
+      "theorem myDouble_ge (n : Nat) : n ≤ myDouble n := by\n  rw [myDouble_eq_two_mul]; omega\n\n" ++
+      "theorem myDouble_even (n : Nat) : myDouble n % 2 = 0 := by\n  rw [myDouble_eq_two_mul]; omega\n\n" ++
+      "theorem myDouble_add (a b : Nat) : myDouble (a + b) = myDouble a + myDouble b := by\n  rw [myDouble_eq_two_mul, myDouble_eq_two_mul, myDouble_eq_two_mul]; omega\n"
     let factsModule (suffix : String) (label : String) : MutationPatch :=
       two label (.write "FixtureDomain/Facts.lean" (facts ++ suffix)) (.prepend domainFile "import FixtureDomain.Facts\n")
     .binary ⟨
@@ -328,9 +361,9 @@ def counterexample : ViolationTag → Counterexample
       [ one "BitVec.eq_of_getElem_eq with three case splits"
           (.append domainFile
             "\ntheorem bitBlastBv (a b : BitVec 8) (h : ∀ i (hi : i < 8), a[i] = b[i]) : a = b := by\n  apply BitVec.eq_of_getElem_eq\n  intro i hi\n  by_cases _h1 : i = 0 <;> by_cases _h2 : i = 1 <;> by_cases _h3 : i = 2 <;> exact h i hi\n"),
-        factsModule "" "module with five theorems and no simp/grind lemma",
-        factsModule "\n@[simp] def simpDef : Nat := 1\n" "five theorems whose only @[simp] is on a def",
-        factsModule "\nattribute [simp] Nat.add_comm\n" "five theorems whose only simp is `attribute [simp]` of a foreign theorem" ]⟩
+        factsModule "" "recursive module with five theorems and no simp/grind lemma",
+        factsModule "\n@[simp] def simpDef : Nat := 1\n" "recursive module with five theorems whose only @[simp] is on a def",
+        factsModule "\nattribute [simp] Nat.add_comm\n" "recursive module with five theorems whose only simp is `attribute [simp]` of a foreign theorem" ]⟩
 
 /-! ### Scratch repository plumbing -/
 
@@ -338,8 +371,9 @@ private def scrubbedEnv : Array (String × Option String) :=
   #[("LEAN_PATH", none), ("LEAN_SYSROOT", none), ("LEAN_SRC_PATH", none), ("LAKE", none),
     ("LAKE_HOME", none), ("LAKE_OVERRIDE_LEAN", none), ("LAKE_PKG_URL_MAP", none)]
 
-private def runIn (dir : System.FilePath) (cmd : String) (args : Array String) : IO IO.Process.Output :=
-  IO.Process.output { cmd, args, cwd := some dir, env := scrubbedEnv }
+private def runIn (dir : System.FilePath) (cmd : String) (args : Array String)
+    (extraEnv : Array (String × Option String) := #[]) : IO IO.Process.Output :=
+  IO.Process.output { cmd, args, cwd := some dir, env := scrubbedEnv ++ extraEnv }
 
 private def hasSub (s sub : String) : Bool := (s.splitOn sub).length > 1
 
@@ -369,6 +403,8 @@ private def templateFiles : List (String × String) := [
   (lakefile, r##"name = "fixture"
 defaultTargets = ["FixtureDomain", "FixtureInspect", "FixtureShell", "fixture_app", "fixture_tests"]
 testDriver = "fixture_tests"
+enableArtifactCache = true
+restoreAllArtifacts = true
 
 [leanOptions]
 autoImplicit = false
@@ -443,14 +479,14 @@ private def mustSucceed (what : String) (o : IO.Process.Output) : IO Unit :=
   if o.exitCode != 0 then throw (IO.userError (failureText what o)) else pure ()
 
 /-- Write, `git init`, and `lake build` the pristine fixture exactly once. -/
-private def buildTemplate (dir : System.FilePath) : IO Unit := do
+private def buildTemplate (dir : System.FilePath) (lakeEnv : Array (String × Option String)) : IO Unit := do
   for (path, content) in templateFiles do
     applyEdit dir (.write path content)
   mustSucceed "git init" (← runIn dir "git" #["init", "-q", "."])
   mustSucceed "git add" (← runIn dir "git" #["add", "-A"])
   mustSucceed "git commit"
     (← runIn dir "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "fixture"])
-  mustSucceed "baseline lake build" (← runIn dir "lake" #["build"])
+  mustSucceed "baseline lake build" (← runIn dir "lake" #["build"] lakeEnv)
 
 private def freshCopy (template dest : System.FilePath) : IO Unit := do
   mustSucceed "cp -a template" (← runIn "/" "cp" #["-a", template.toString, dest.toString])
@@ -482,16 +518,16 @@ private def expectRefusal (tag : ViolationTag) (v : Verdict) : Except String Uni
   else .ok ()
 
 /-- Run one patch on a fresh copy of the template. -/
-private def runPatch (bin template scratch : System.FilePath) (tag : ViolationTag) (idx : Nat)
-    (p : MutationPatch) : IO (Except String Unit) := do
+private def runPatch (bin template scratch : System.FilePath) (lakeEnv : Array (String × Option String))
+    (tag : ViolationTag) (idx : Nat) (p : MutationPatch) : IO (Except String Unit) := do
   let dir := scratch / s!"{tag.code}-{idx}"
   try
     freshCopy template dir
     for e in p.edits.toList do applyEdit dir e
-    let built ← runIn dir "lake" #["build"]
+    let built ← runIn dir "lake" #["build"] lakeEnv
     if built.exitCode != 0 then
       return .error (failureText "mutated fixture does not compile cleanly" built)
-    match ← runCheck bin dir with
+    match ← runCheck bin dir lakeEnv with
     | .error e => return .error e
     | .ok v => return expectRefusal tag v
   catch e => return .error s!"IO error: {e}"
@@ -519,6 +555,8 @@ private def idiomEdits : List FileEdit := [
     "\nnamespace FixtureIdioms\n\n" ++
     "structure Pick where\n  idx : Fin 5\n\n" ++
     "structure Box (α : Type) where\n  val : α\n\n" ++
+    "class PolyCarrier where\n  C : Type\n\n" ++
+    "structure PolyWrap [h : PolyCarrier] where\n  val : h.C\n\n" ++
     "inductive Tree (α : Type) where\n  | leaf\n  | node (l : Tree α) (v : α) (r : Tree α)\n\n" ++
     "def greeting (n : Nat) : String := s!\"hello {n}\"\n\n" ++
     "/-- Documentation may mention `#eval greeting 1` and `run_cmd` without being a command. -/\n" ++
@@ -537,22 +575,44 @@ private def idiomEdits : List FileEdit := [
     "structure Pos where\n  private mk ::\n  raw : Nat\n  valid : raw ≠ 0\n\n" ++
     "structure ViaHelper where\n  private mk ::\n  raw : Nat\n  valid : NonZero raw\n\n" ++
     "structure Ordered where\n  private mk ::\n  lo : Nat\n  hi : Nat\n  valid : lo ≤ hi\n"),
-  .prepend domainFile "import FixtureDomain.Types.Values\n",
+  .write "FixtureDomain/TheoremOnly.lean" (
+    "/-! Theorem-only module (like cross-cutting Proofs.Slice0): zero defs, 5 theorems, zero @[simp]. -/\n\n" ++
+    "theorem thmOnly1 (n : Nat) : n + 0 = n := by omega\n\n" ++
+    "theorem thmOnly2 (n : Nat) : 0 + n = n := by omega\n\n" ++
+    "theorem thmOnly3 (n : Nat) : n * 1 = n := by omega\n\n" ++
+    "theorem thmOnly4 (n : Nat) : 1 * n = n := by omega\n\n" ++
+    "theorem thmOnly5 (n : Nat) : n - 0 = n := by omega\n"),
+  .write "FixtureDomain/GroundDecide.lean" (
+    "/-! Ground `by decide` + private proof-obligation module: zero @[simp] lemmas, must pass clean. -/\n\n" ++
+    "def stepCount : Nat → Nat\n  | 0 => 1\n  | n + 1 => stepCount n + 1\n\n" ++
+    "theorem ground1 : stepCount 0 = 1 := by decide\n" ++
+    "theorem ground2 : stepCount 1 = 2 := by decide\n" ++
+    "theorem ground3 : stepCount 2 = 3 := by decide\n" ++
+    "theorem ground4 : stepCount 3 = 4 := by decide\n" ++
+    "theorem ground5 : stepCount 4 = 5 := by decide\n\n" ++
+    "private def privAdd : Nat → Nat → Nat\n  | 0, b => b\n  | a + 1, b => privAdd a b + 1\n\n" ++
+    "private theorem privAdd_ge_1 (a b : Nat) : b ≤ privAdd a b := by\n  induction a with\n  | zero => exact Nat.le_refl _\n  | succ k ih => simp [privAdd]; omega\n" ++
+    "private theorem privAdd_ge_2 (a b : Nat) : a ≤ privAdd a b := by\n  induction a with\n  | zero => exact Nat.zero_le _\n  | succ k ih => simp [privAdd]; omega\n" ++
+    "private theorem privAdd_eq (a b : Nat) : privAdd a b = a + b := by\n  induction a with\n  | zero => simp [privAdd]\n  | succ k ih => simp [privAdd, ih]; omega\n" ++
+    "private theorem privAdd_zero (a : Nat) : privAdd a 0 = a := by\n  rw [privAdd_eq]; omega\n" ++
+    "private theorem privAdd_comm (a b : Nat) : privAdd a b = privAdd b a := by\n  rw [privAdd_eq, privAdd_eq]; omega\n"),
+  .prepend domainFile "import FixtureDomain.Types.Values\nimport FixtureDomain.TheoremOnly\nimport FixtureDomain.GroundDecide\n",
   .write "FixtureShell/Reader.lean" (
     "import FixtureShell.ExternalTool\n\n" ++
     "def readIt (p : System.FilePath) : IO String := do\n  IO.println \"reading\"\n  IO.FS.readFile p\n\n" ++
     "def viaTool : IO UInt32 := FixtureShell.ExternalTool.runTrue\n"),
   .prepend "FixtureShell.lean" "import FixtureShell.Reader\n"]
 
-private def runIdiomCorpus (bin template scratch : System.FilePath) : IO (Except String Unit) := do
+private def runIdiomCorpus (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
   let dir := scratch / "idiom-corpus"
   try
     freshCopy template dir
     for e in idiomEdits do applyEdit dir e
-    let built ← runIn dir "lake" #["build"]
+    let built ← runIn dir "lake" #["build"] lakeEnv
     if built.exitCode != 0 then
       return .error (failureText "idiom corpus does not compile cleanly" built)
-    match ← runCheck bin dir with
+    match ← runCheck bin dir lakeEnv with
     | .error e => return .error e
     | .ok v =>
       if v.exitCode == 0 && v.ok && v.tags.isEmpty then return .ok ()
@@ -573,6 +633,16 @@ private structure ShellEdge where
 
 private def tamperSetupJson (dir : System.FilePath) : IO Unit := do
   let path := dir / ".lake" / "build" / "ir" / "FixtureDomain.setup.json"
+  -- If `template` was restored from a warm `LAKE_CACHE_DIR`, `.setup.json` was omitted;
+  -- force a fresh local build with an empty cache so `.setup.json` exists to tamper.
+  if !(← path.pathExists) then
+    let emptyCache := dir / ".empty-lake-cache"
+    IO.FS.createDirAll emptyCache
+    IO.FS.removeDirAll (dir / ".lake" / "build")
+    let rebuilt ← runIn dir "lake" #["build"] #[("LAKE_CACHE_DIR", some emptyCache.toString)]
+    IO.FS.removeDirAll emptyCache
+    if rebuilt.exitCode != 0 then
+      throw (IO.userError (failureText "fresh build for tamperSetupJson failed" rebuilt))
   match Json.parse (← IO.FS.readFile path) with
   | .error e => throw (IO.userError s!"setup.json unparsable: {e}")
   | .ok (.obj o) =>
@@ -606,20 +676,44 @@ private def shellEdges : List ShellEdge := [
         "run_cmd liftCoreM <| addDecl (.thmDecl { name := `forged, levelParams := [], " ++
         "type := mkConst ``False, value := mkConst ``True.intro })\n")]
     prepare := fun _ => pure ()
+    expected := "kernel-replay:" },
+  -- Undeclared (gitignored) transitive local module in pure inspection closure carrying a
+  -- `debug.skipKernelTC` forged theorem: absent from `disc.checkedModules`, must still be replayed!
+  { label := "transitive undeclared pure local module forged under debug.skipKernelTC (kernel replay)"
+    sourceEdits := [
+      .append ".gitignore" "FixtureInspect/Forged.lean\n",
+      .write "FixtureInspect/Forged.lean" (
+        "import Lean\n\nopen Lean Elab Command in\nset_option debug.skipKernelTC true in\n" ++
+        "run_cmd liftCoreM <| addDecl (.thmDecl { name := `forgedTransitivePure, levelParams := [], " ++
+        "type := mkConst ``False, value := mkConst ``True.intro })\n"),
+      .prepend inspectFile "import FixtureInspect.Forged\n"]
+    prepare := fun _ => pure ()
+    expected := "kernel-replay:" },
+  -- Undeclared (gitignored) transitive local module in shell closure carrying a
+  -- `debug.skipKernelTC` forged theorem: absent from `disc.checkedModules`, must still be replayed!
+  { label := "transitive undeclared shell local module forged under debug.skipKernelTC (kernel replay)"
+    sourceEdits := [
+      .append ".gitignore" "FixtureShell/Forged.lean\n",
+      .write "FixtureShell/Forged.lean" (
+        "import Lean\n\nopen Lean Elab Command in\nset_option debug.skipKernelTC true in\n" ++
+        "run_cmd liftCoreM <| addDecl (.thmDecl { name := `forgedTransitiveShell, levelParams := [], " ++
+        "type := mkConst ``False, value := mkConst ``True.intro })\n"),
+      .prepend "FixtureShell.lean" "import FixtureShell.Forged\n"]
+    prepare := fun _ => pure ()
     expected := "kernel-replay:" }]
 
-private def runShellEdge (bin template scratch : System.FilePath) (idx : Nat) (edge : ShellEdge) :
-    IO (Except String Unit) := do
+private def runShellEdge (bin template scratch : System.FilePath) (lakeEnv : Array (String × Option String))
+    (idx : Nat) (edge : ShellEdge) : IO (Except String Unit) := do
   let dir := scratch / s!"shell-edge-{idx}"
   try
     freshCopy template dir
     unless edge.sourceEdits.isEmpty do
       for e in edge.sourceEdits do applyEdit dir e
-      let built ← runIn dir "lake" #["build"]
+      let built ← runIn dir "lake" #["build"] lakeEnv
       if built.exitCode != 0 then
         return .error (failureText "shell-edge fixture does not compile cleanly" built)
     edge.prepare dir
-    match ← runCheck bin dir with
+    match ← runCheck bin dir lakeEnv with
     | .error e => return .error e
     | .ok v =>
       if v.exitCode == 0 || v.ok then return .error s!"binary accepted the repository\n{v.raw}"
@@ -631,22 +725,117 @@ private def runShellEdge (bin template scratch : System.FilePath) (idx : Nat) (e
   finally
     IO.FS.removeDirAll dir
 
-/-! ### Ambient-environment isolation and custom `buildDir` -/
+/-! ### Ambient-environment isolation, custom `buildDir`, and `LAKE_CACHE_DIR` / leaf-`.olean` hash verification -/
 
 private def expectClean (v : Verdict) : Except String Unit :=
   if v.exitCode == 0 && v.ok && v.tags.isEmpty then .ok () else .error v.raw
 
+private def expectShellRefusal (needle : String) (v : Verdict) : Except String Unit :=
+  if v.exitCode == 0 || v.ok then .error s!"binary accepted the repository\n{v.raw}"
+  else if !v.tags.isEmpty then .error s!"shell refusal must carry no violation tags\n{v.raw}"
+  else if !hasSub v.error needle then .error s!"refusal does not mention '{needle}'\n{v.raw}"
+  else .ok ()
+
+/-- `LAKE_CACHE_DIR` cache-restored repo (no `.setup.json`, synthetic `.trace`) passes cleanly,
+    deleted `.olean` fails closed even with warm `LAKE_CACHE_DIR`, and tampered leaf-`.olean` with
+    untouched `.trace` fails closed with `.olean content-hash mismatch` on BOTH cache-restored
+    and fresh builds. -/
+private def runArtifactCacheAndTamper (bin template scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "artifact-cache-tamper"
+  let cacheDir := scratch / "artifact-cache-store"
+  let emptyCacheDir := scratch / "artifact-cache-empty"
+  try
+    freshCopy template dir
+    IO.FS.createDirAll cacheDir
+    IO.FS.createDirAll emptyCacheDir
+    let cacheEnv : Array (String × Option String) := #[("LAKE_CACHE_DIR", some cacheDir.toString)]
+    let emptyEnv : Array (String × Option String) := #[("LAKE_CACHE_DIR", some emptyCacheDir.toString)]
+
+    -- 1. Populate cacheDir from a clean build.
+    IO.FS.removeDirAll (dir / ".lake" / "build")
+    let pop ← runIn dir "lake" #["build"] cacheEnv
+    if pop.exitCode != 0 then
+      return .error (failureText "populate LAKE_CACHE_DIR build failed" pop)
+
+    -- 2. Wipe .lake/build and restore from cacheDir (omits .setup.json, writes synthetic .trace).
+    IO.FS.removeDirAll (dir / ".lake" / "build")
+    let restored ← runIn dir "lake" #["build", "-v"] cacheEnv
+    if restored.exitCode != 0 then
+      return .error (failureText "warm LAKE_CACHE_DIR restore failed" restored)
+    let setupPath := dir / ".lake" / "build" / "ir" / "FixtureDomain.setup.json"
+    if (← setupPath.pathExists) then
+      return .error s!"expected cache-restored build to omit {setupPath}"
+    match ← runCheck bin dir cacheEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error msg := expectClean v then
+        return .error s!"cache-restored repo (synthetic .trace, no .setup.json) failed check: {msg}"
+
+    -- 3. Deleting an .olean while LAKE_CACHE_DIR is warm must STILL fail closed.
+    IO.FS.removeFile (dir / ".lake" / "build" / "lib" / "lean" / "FixtureDomain.olean")
+    match ← runCheck bin dir cacheEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error msg := expectShellRefusal "stale or missing .olean" v then
+        return .error s!"deleted .olean with warm LAKE_CACHE_DIR: {msg}"
+    let reb ← runIn dir "lake" #["build"] cacheEnv
+    if reb.exitCode != 0 then
+      return .error (failureText "restore after deleted .olean failed" reb)
+
+    -- 4. Tampered leaf .olean on synthetic cache-restored .trace must fail with content-hash mismatch.
+    let mainOlean := dir / ".lake" / "build" / "lib" / "lean" / "FixtureMain.olean"
+    let cleanMainBytes ← IO.FS.readBinFile mainOlean
+    applyEdit dir (.append mainFile "\ndef tamperedMarker : Nat := 7\n")
+    let b2 ← runIn dir "lake" #["build"] cacheEnv
+    if b2.exitCode != 0 then
+      return .error (failureText "build after FixtureMain edit failed" b2)
+    IO.FS.removeDirAll (dir / ".lake" / "build")
+    let r2 ← runIn dir "lake" #["build"] cacheEnv
+    if r2.exitCode != 0 then
+      return .error (failureText "cache restore after FixtureMain edit failed" r2)
+    IO.FS.removeFile mainOlean
+    IO.FS.writeBinFile mainOlean cleanMainBytes
+    match ← runCheck bin dir cacheEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error msg := expectShellRefusal ".olean content-hash mismatch" v then
+        return .error s!"tampered leaf .olean (cache-restored): {msg}"
+
+    -- 5. Tampered leaf .olean on fresh build (with .setup.json) must ALSO fail with content-hash mismatch.
+    IO.FS.removeDirAll (dir / ".lake" / "build")
+    let fresh ← runIn dir "lake" #["build"] emptyEnv
+    if fresh.exitCode != 0 then
+      return .error (failureText "fresh build with empty cache failed" fresh)
+    let mainSetup := dir / ".lake" / "build" / "ir" / "FixtureMain.setup.json"
+    if !(← mainSetup.pathExists) then
+      return .error s!"expected fresh build to write {mainSetup}"
+    IO.FS.removeFile mainOlean
+    IO.FS.writeBinFile mainOlean cleanMainBytes
+    match ← runCheck bin dir emptyEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error msg := expectShellRefusal ".olean content-hash mismatch" v then
+        return .error s!"tampered leaf .olean (fresh): {msg}"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    IO.FS.removeDirAll dir
+    IO.FS.removeDirAll cacheDir
+    IO.FS.removeDirAll emptyCacheDir
+
 /-- `buildDir` comes from Lake's decoded configuration, not from a hardcoded `.lake/build`. -/
-private def runCustomBuildDir (bin template scratch : System.FilePath) : IO (Except String Unit) := do
+private def runCustomBuildDir (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
   let dir := scratch / "custom-build-dir"
   try
     freshCopy template dir
     applyEdit dir (.replace lakefile "name = \"fixture\"" "name = \"fixture\"\nbuildDir = \".lake/custom-build\"")
     IO.FS.removeDirAll (dir / ".lake" / "build")
-    let built ← runIn dir "lake" #["build"]
+    let built ← runIn dir "lake" #["build"] lakeEnv
     if built.exitCode != 0 then
       return .error (failureText "custom buildDir fixture does not compile" built)
-    match ← runCheck bin dir with
+    match ← runCheck bin dir lakeEnv with
     | .error e => return .error e
     | .ok v => return expectClean v
   catch e => return .error s!"IO error: {e}"
@@ -655,16 +844,17 @@ private def runCustomBuildDir (bin template scratch : System.FilePath) : IO (Exc
 
 /-- A hostile ambient `LEAN_PATH` pointing at the clean template's `.olean` files must not shadow the
     broken fixture's own `.olean` files. -/
-private def runLeanPathShadow (bin template scratch : System.FilePath) : IO (Except String Unit) := do
+private def runLeanPathShadow (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
   let dir := scratch / "lean-path-shadow"
   try
     freshCopy template dir
     applyEdit dir (.append domainFile "\nstructure RawNat where\n  n : Nat\n")
-    let built ← runIn dir "lake" #["build"]
+    let built ← runIn dir "lake" #["build"] lakeEnv
     if built.exitCode != 0 then
       return .error (failureText "shadowed fixture does not compile cleanly" built)
     let shadow := (template / ".lake" / "build" / "lib" / "lean").toString
-    match ← runCheck bin dir (env := #[("LEAN_PATH", some shadow)]) with
+    match ← runCheck bin dir (env := lakeEnv ++ #[("LEAN_PATH", some shadow)]) with
     | .error e => return .error e
     | .ok v => return expectRefusal .rawPrimitiveInDomainType v
   catch e => return .error s!"IO error: {e}"
@@ -733,11 +923,12 @@ private structure Job where
   label : String
   run   : IO (Except String Unit)
 
-private def patchJobs (bin template scratch : System.FilePath) (tag : ViolationTag) : List Job :=
+private def patchJobs (bin template scratch : System.FilePath) (lakeEnv : Array (String × Option String))
+    (tag : ViolationTag) : List Job :=
   match counterexample tag with
   | .binary patches =>
     patches.toList.zipIdx.map fun (p, idx) =>
-      { label := s!"{tag.code} / {p.label}", run := runPatch bin template scratch tag idx p }
+      { label := s!"{tag.code} / {p.label}", run := runPatch bin template scratch lakeEnv tag idx p }
   | .environmentOnly why probe =>
     [{ label := s!"{tag.code} / environment-only ({why})", run := runEnvironmentProbe tag probe }]
 
@@ -757,27 +948,38 @@ private def runJobs (failures : IO.Ref (Array String)) (jobs : List Job) : IO Un
       | .error e => report failures label (.error s!"IO error: {e}")
 
 private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.FilePath) : IO Unit := do
+  let lakeCacheDir : System.FilePath ← do
+    match ← IO.getEnv "LAKE_CACHE_DIR" with
+    | some s =>
+      let t := s.trimAscii.toString
+      if !t.isEmpty then pure (System.FilePath.mk t)
+      else pure (scratch / "lake-cache")
+    | none => pure (scratch / "lake-cache")
+  IO.FS.createDirAll lakeCacheDir
+  let lakeEnv : Array (String × Option String) := #[("LAKE_CACHE_DIR", some lakeCacheDir.toString)]
   let template := scratch / "template"
   IO.FS.createDirAll template
-  buildTemplate template
-  match ← runCheck bin template with
+  buildTemplate template lakeEnv
+  match ← runCheck bin template lakeEnv with
   | .error e => report failures "clean fixture baseline" (.error e)
   | .ok v =>
     report failures "clean fixture baseline: exit 0, ok=true, violationTags=[]"
       (if v.exitCode == 0 && v.ok && v.tags.isEmpty then .ok () else .error v.raw)
-  let tagJobs := (ViolationTag.all.map (patchJobs bin template scratch)).flatten
+  let tagJobs := (ViolationTag.all.map (patchJobs bin template scratch lakeEnv)).flatten
   let edgeJobs := shellEdges.zipIdx.map fun (edge, idx) =>
-    { label := s!"shell edge / {edge.label}", run := runShellEdge bin template scratch idx edge : Job }
+    { label := s!"shell edge / {edge.label}", run := runShellEdge bin template scratch lakeEnv idx edge : Job }
   let isolationJobs : List Job := [
+    { label := "cache / LAKE_CACHE_DIR restore (synthetic .trace), deleted .olean, and tampered leaf .olean (warm + fresh)"
+      run := runArtifactCacheAndTamper bin template scratch : Job },
     { label := "isolation / custom buildDir builds under .lake/custom-build and checks clean"
-      run := runCustomBuildDir bin template scratch : Job },
+      run := runCustomBuildDir bin template scratch lakeEnv : Job },
     { label := "isolation / hostile LEAN_PATH cannot shadow a broken .olean with the clean template's"
-      run := runLeanPathShadow bin template scratch : Job },
+      run := runLeanPathShadow bin template scratch lakeEnv : Job },
     { label := "isolation / nonexistent LEAN_PATH still checks the clean template"
       run := runLeanPathNonexistent bin template : Job }]
   let corpusJobs : List Job := [
-    { label := "negative control / legitimate pure idiom corpus builds and checks clean"
-      run := runIdiomCorpus bin template scratch : Job }]
+    { label := "negative control / legitimate pure idiom corpus (incl. theorem-only & ground decide) builds and checks clean"
+      run := runIdiomCorpus bin template scratch lakeEnv : Job }]
   runJobs failures (tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs)
 
 def main : IO UInt32 := do
