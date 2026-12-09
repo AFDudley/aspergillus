@@ -40,19 +40,21 @@ type and proof invariants now and wire into CLI verbs in Slices 1–2.
 - **INV-ARCH-01** (`machine-clause`, rung: `Construction`):
   No pure core (`AspergillusV2`) imports a shell (`AspergillusV2Shell`) or `Lean.Json`.
 - **INV-ARCH-02** (`machine-clause`, rung: `Construction`):
-  No pure core executes a side-effect (`IO`, `EIO`, `BaseIO`, `EST`, `Init.Util.*`, `Init.System.*`, `unsafe`, local `@[extern]`/`@[implemented_by]`).
+  No pure core executes a side-effect (`IO`, `EIO`, `BaseIO`, `EST`, `Init.Util.*`, `Init.System.*`, `unsafe`, local `@[extern]`/`@[implemented_by]`/`@[csimp]`); a `@[csimp]` theorem swaps the executed definition for another, so it is refused in every pure module and on any definition a pure declaration reaches.
 - **INV-ARCH-03** (`machine-clause`, rung: `Construction`):
   No domain `structure` or `inductive` field, value parameter or index outside `*.Types.Values.*` carries a raw primitive (`String`, `Nat`, `Bool`, `Option`, `ByteArray`, `FloatArray`, `String.Pos.Raw`, fixed-width integers); every value wrapper in `*.Types.Values.*` uses `private mk ::` and gives every carrier field a non-trivial `Prop` invariant that mentions it (`True`, `a = a`, `a ≤ a`, `a < a + 1`, `P ∧ True`, `P ∨ ¬P`, and helper defs unfolding to them, are trivial).
 - **INV-ARCH-04** (`machine-clause`, rung: `Construction`):
   Every external tool invocation (`IO.Process.*`, `Lean.findSysroot`) is confined strictly to `AspergillusV2Shell.ExternalTool` over the closed `ExternalTool` sum with an explicit `ExitPolicy`; the confinement is transitive (a shell/exe declaration reaching a spawn primitive through `Lake.*`/`Lean.*` is refused) and shell/exe modules declare no local `@[extern]`/`@[implemented_by]`.
 - **INV-ARCH-05** (`machine-clause`, rung: `Construction`):
-  Zero `partial`, zero `sorry`, zero `unsafe`, zero escape hatches in any production library or executable: any constant whose last name component contains `!`, `getD`/`headD`/`getLastD`/`getDM`, `panic*`/`outOfBounds`, `pathExists`.
+  Zero `partial`, zero `sorry`, zero `unsafe`, zero escape hatches in any production library or executable: any constant whose last name component contains `!`, `getD`/`headD`/`getLastD`/`getDM`, `panic*`/`outOfBounds`, `pathExists`; production shell/exe modules declare no local `@[csimp]` (like `@[extern]`/`@[implemented_by]`, it lets executed code diverge from verified code).
 - **INV-ARCH-06** (`machine-clause`, rung: `Construction + Proof`):
   Zero arbitrary hardcoded fuel constants (e.g., `exprFuel := 256`) in pure checkers or traversals; every recursion terminates structurally on AST/`Expr`/`List` structure or by well-founded measure (`termination_by`).
 - **INV-ARCH-07** (`machine-clause`, rung: `Construction + Proof`):
   `aspergillus --help` text and CLI parsing share one derived closed token table (`allSubcommands`, `allGlobalFlags` with kernel completeness proofs); unknown leading tokens are proved rejected.
 - **INV-ARCH-08** (`machine-clause`, rung: `Check`):
   Build-graph verification rejects `lakefile.lean`, weak compiler options (including `-Dweak.…` overrides of `autoImplicit`, `relaxedAutoImplicit`, `warningAsError`), missing `lean-toolchain`, stale `.olean` artifacts (via `lake --no-build --rehash build`), and `.setup.json` option mismatches fail-closed.
+- **INV-ARCH-09** (`machine-clause`, rung: `Proof + Check`):
+  Every declaration stored in the `.olean` of a checked module is replayed through `Lean.Kernel.Environment.replay` against a clean base environment holding only that module set's external imports, so an artifact built with `debug.skipKernelTC` (an ill-typed declaration admitted by `addDecl` without kernel checking) is refused fail-closed (`kernel-replay:`); the build directory is derived from Lake's decoded `buildDir` (never a hardcoded `.lake/build`), and the ambient `LEAN_PATH` is scrubbed from every `lake` invocation and never consulted when the `.olean` search path is set.
 
 ## 4. Four Logical System Pillars (`process.md` §3.1)
 

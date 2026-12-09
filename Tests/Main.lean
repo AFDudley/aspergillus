@@ -101,13 +101,20 @@ def counterexample : ViolationTag → Counterexample
         (.append domainFile "\ntheorem sorryTheorem : False := sorryAx False false\n"),
       [ one "sorryAx in production exe"
           (.append mainFile "\nset_option warn.sorry false in\ndef sorryDef : Nat := sorryAx Nat false\n") ]⟩
-  | .unsafeInPureCore => .binary ⟨
+  | .unsafeInPureCore =>
+    -- `@[csimp]` makes the compiler swap one definition for another: executed ≠ verified.
+    let csimp :=
+      "\ndef csimpSlow (n : Nat) : Nat := n\n\ndef csimpFast (n : Nat) : Nat := n\n\n" ++
+      "@[csimp]\ntheorem csimpSlow_eq_csimpFast : @csimpSlow = @csimpFast := by\n  funext n\n  rfl\n"
+    .binary ⟨
       one "unsafe def" (.append domainFile "\nunsafe def unsafeZero : Nat := 0\n"),
       [ one "@[extern]"
           (.append domainFile "\n@[extern \"lean_nat_add\"]\ndef externAdd (a b : Nat) : Nat := a + b\n"),
         one "@[implemented_by]"
           (.append domainFile "\ndef implZero : Nat := 0\n\n@[implemented_by implZero]\ndef implTarget : Nat := 1\n"),
-        one "unsafe def in production exe" (.append mainFile "\nunsafe def unsafeZero : Nat := 0\n") ]⟩
+        one "unsafe def in production exe" (.append mainFile "\nunsafe def unsafeZero : Nat := 0\n"),
+        one "local @[csimp] in pure core" (.append domainFile csimp),
+        one "local @[csimp] in production exe" (.append mainFile csimp) ]⟩
   | .nonStandardAxiom => .binary ⟨
       one "custom axiom in pure core" (.append domainFile "\naxiom customAxiom : False\n"),
       [ one "native_decide (Lean.ofReduceBool) in pure core"
@@ -456,8 +463,9 @@ private structure Verdict where
   error    : String
   raw      : String
 
-private def runCheck (bin dir : System.FilePath) : IO (Except String Verdict) := do
-  let out ← IO.Process.output { cmd := bin.toString, args := #["--json", "check", dir.toString] }
+private def runCheck (bin dir : System.FilePath) (env : Array (String × Option String) := #[]) :
+    IO (Except String Verdict) := do
+  let out ← IO.Process.output { cmd := bin.toString, args := #["--json", "check", dir.toString], env }
   match Json.parse out.stdout.trimAscii.toString with
   | .error e => pure (.error s!"invalid JSON ({e})\n{failureText "check" out}")
   | .ok j =>
@@ -560,6 +568,8 @@ private structure ShellEdge where
   /-- Applied to a fresh built copy before checking. -/
   prepare  : System.FilePath → IO Unit
   expected : String
+  /-- Applied to the fresh copy and then built (`lake build` must exit 0) before `prepare`. -/
+  sourceEdits : List FileEdit := []
 
 private def tamperSetupJson (dir : System.FilePath) : IO Unit := do
   let path := dir / ".lake" / "build" / "ir" / "FixtureDomain.setup.json"
@@ -585,13 +595,29 @@ private def shellEdges : List ShellEdge := [
     expected := "stale or missing .olean" },
   { label := "tampered .setup.json (warningAsError=false)"
     prepare := tamperSetupJson
-    expected := "warningAsError=false" }]
+    expected := "warningAsError=false" },
+  -- `debug.skipKernelTC` lets `addDecl` put an ill-typed theorem into a `.olean` that `lake build`
+  -- accepts; only the kernel replay of the built declarations can refuse it.
+  { label := "unchecked declaration forged under debug.skipKernelTC (kernel replay)"
+    sourceEdits := [
+      .prepend mainFile "import Lean\n",
+      .append mainFile (
+        "\nopen Lean Elab Command in\nset_option debug.skipKernelTC true in\n" ++
+        "run_cmd liftCoreM <| addDecl (.thmDecl { name := `forged, levelParams := [], " ++
+        "type := mkConst ``False, value := mkConst ``True.intro })\n")]
+    prepare := fun _ => pure ()
+    expected := "kernel-replay:" }]
 
 private def runShellEdge (bin template scratch : System.FilePath) (idx : Nat) (edge : ShellEdge) :
     IO (Except String Unit) := do
   let dir := scratch / s!"shell-edge-{idx}"
   try
     freshCopy template dir
+    unless edge.sourceEdits.isEmpty do
+      for e in edge.sourceEdits do applyEdit dir e
+      let built ← runIn dir "lake" #["build"]
+      if built.exitCode != 0 then
+        return .error (failureText "shell-edge fixture does not compile cleanly" built)
     edge.prepare dir
     match ← runCheck bin dir with
     | .error e => return .error e
@@ -604,6 +630,52 @@ private def runShellEdge (bin template scratch : System.FilePath) (idx : Nat) (e
   catch e => return .error s!"IO error: {e}"
   finally
     IO.FS.removeDirAll dir
+
+/-! ### Ambient-environment isolation and custom `buildDir` -/
+
+private def expectClean (v : Verdict) : Except String Unit :=
+  if v.exitCode == 0 && v.ok && v.tags.isEmpty then .ok () else .error v.raw
+
+/-- `buildDir` comes from Lake's decoded configuration, not from a hardcoded `.lake/build`. -/
+private def runCustomBuildDir (bin template scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "custom-build-dir"
+  try
+    freshCopy template dir
+    applyEdit dir (.replace lakefile "name = \"fixture\"" "name = \"fixture\"\nbuildDir = \".lake/custom-build\"")
+    IO.FS.removeDirAll (dir / ".lake" / "build")
+    let built ← runIn dir "lake" #["build"]
+    if built.exitCode != 0 then
+      return .error (failureText "custom buildDir fixture does not compile" built)
+    match ← runCheck bin dir with
+    | .error e => return .error e
+    | .ok v => return expectClean v
+  catch e => return .error s!"IO error: {e}"
+  finally
+    IO.FS.removeDirAll dir
+
+/-- A hostile ambient `LEAN_PATH` pointing at the clean template's `.olean` files must not shadow the
+    broken fixture's own `.olean` files. -/
+private def runLeanPathShadow (bin template scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "lean-path-shadow"
+  try
+    freshCopy template dir
+    applyEdit dir (.append domainFile "\nstructure RawNat where\n  n : Nat\n")
+    let built ← runIn dir "lake" #["build"]
+    if built.exitCode != 0 then
+      return .error (failureText "shadowed fixture does not compile cleanly" built)
+    let shadow := (template / ".lake" / "build" / "lib" / "lean").toString
+    match ← runCheck bin dir (env := #[("LEAN_PATH", some shadow)]) with
+    | .error e => return .error e
+    | .ok v => return expectRefusal .rawPrimitiveInDomainType v
+  catch e => return .error s!"IO error: {e}"
+  finally
+    IO.FS.removeDirAll dir
+
+/-- A `LEAN_PATH` naming nothing must not break a clean repository either. -/
+private def runLeanPathNonexistent (bin template : System.FilePath) : IO (Except String Unit) := do
+  match ← runCheck bin template (env := #[("LEAN_PATH", some "/nonexistent-shadow-path")]) with
+  | .error e => return .error e
+  | .ok v => return expectClean v
 
 /-! ### Driver -/
 
@@ -696,10 +768,17 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
   let tagJobs := (ViolationTag.all.map (patchJobs bin template scratch)).flatten
   let edgeJobs := shellEdges.zipIdx.map fun (edge, idx) =>
     { label := s!"shell edge / {edge.label}", run := runShellEdge bin template scratch idx edge : Job }
+  let isolationJobs : List Job := [
+    { label := "isolation / custom buildDir builds under .lake/custom-build and checks clean"
+      run := runCustomBuildDir bin template scratch : Job },
+    { label := "isolation / hostile LEAN_PATH cannot shadow a broken .olean with the clean template's"
+      run := runLeanPathShadow bin template scratch : Job },
+    { label := "isolation / nonexistent LEAN_PATH still checks the clean template"
+      run := runLeanPathNonexistent bin template : Job }]
   let corpusJobs : List Job := [
     { label := "negative control / legitimate pure idiom corpus builds and checks clean"
       run := runIdiomCorpus bin template scratch : Job }]
-  runJobs failures (tagJobs ++ edgeJobs ++ corpusJobs)
+  runJobs failures (tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs)
 
 def main : IO UInt32 := do
   let cwd ← IO.currentDir

@@ -32,6 +32,8 @@ Lineage: Harel (1987); Harel & Naamad (1996); UML 2.5.1 Clause 14; Samek (2008);
 | **raw primitive** (n) | `Every raw-primitive is a primitive that carries no invariant.` | an unvalidated primitive type (`String`, `Nat`, `Bool`, `Option`, fixed-width integers) forbidden in pure-core domain records outside `*.Types.Values`. | King 2019; `docs/writing-lean.md` |
 | **value wrapper** (n) | `Every value-wrapper is a structure that carries a proof and that restricts a constructor.` | a single-constructor `structure` in `*.Types.Values.*` with `private mk ::` and a non-trivial `Prop` invariant referencing its carrier. | King 2019; `docs/writing-lean.md` |
 | **build graph** (n) | `Every build-graph is an acyclic artifact that defines a library and that defines an executable.` | the Lake `lakefile.toml` target and module dependency DAG decoded through Lake's own config decoders. | Lean 4.35.0; `docs/writing-lean.md` |
+| **kernel replay** (n) | `Every kernel-replay is a check that submits a declaration to a kernel and that reads a olean.` | re-checking every declaration stored in the `.olean` of a checked module with `Lean.Kernel.Environment.replay` against a base environment of its external imports, independent of whether the build checked them. | Lean 4.35.0 `Lean.Replay`; `docs/invariants.md` INV-ARCH-09 |
+| **build directory** (n) | `Every build-directory is a directory that holds a olean and that Lake decodes.` | the package `buildDir` decoded by `Lake.PackageConfig.decodeToml` (default `.lake/build`), resolved against the repository root; `ir/` holds `.setup.json` and `lib/lean/` holds `.olean` files. | Lean 4.35.0 Lake; `docs/invariants.md` INV-ARCH-09 |
 
 ---
 

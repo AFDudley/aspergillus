@@ -9,11 +9,11 @@ import AspergillusV2.TypeDoctrine
   tagged with the proof-quality constructors of the single authoritative `TypeDoctrine.ViolationTag`.
 
   The `Environment` handed to `checkProofQuality` may be imported with `loadExts := false`
-  (that is how `aspergillus check` imports it), so no detector depends on an extension state:
-  - matchers are recognised from their `match_N` constant and its type, `casesOn` from its name;
-  - `@[simp]`/`@[grind]` presence comes from the modules whose parsed `Lean.Syntax` declared one
-    (`simpGrindMods`, see `TypeDoctrine.extractPureSourceFacts`), plus the simp/grind extension states
-    when they happen to be populated.
+  (that is how `aspergillus check` imports it): `getState` of every extension is then empty, so
+  no detector reads one. Extension data comes from the `.olean` module entries instead
+  (`PersistentEnvExtension.getModuleEntries`), which `loadExts := false` keeps:
+  - matchers: `Match.Extension.extension` entries of the declaring module; `casesOn` by name;
+  - `@[simp]`/`@[grind]` API: `simpExtension`/`grindExt` entries of the module that declares the theorem.
   Only declarations of *imported* modules are inspected (module membership comes from
   `Environment.getModuleIdxFor?`).
 
@@ -225,56 +225,23 @@ private def isTrivialReflProof : Expr → Bool
     | _ => false
   | _ => false
 
-/-- The type ends in a `Sort` after at least one binder (the shape of a matcher's `motive`). -/
-private def isMotiveType : Expr → Bool
-  | .forallE _ _ b _ => endsInSort b
-  | .mdata _ b => isMotiveType b
-  | _ => false
-where
-  endsInSort : Expr → Bool
-    | .forallE _ _ b _ => endsInSort b
-    | .mdata _ b => endsInSort b
-    | .sort _ => true
-    | _ => false
+/-- `MatcherInfo` of the matcher `nm`, read from the `Match.Extension` entries of the `.olean` of
+    the module that declares it (`Match.Extension.getMatcherInfo?` reads the empty extension state
+    under `loadExts := false`). -/
+private def matcherInfoOf (env : Environment) (nm : Name) : Option Lean.Meta.MatcherInfo :=
+  (env.getModuleIdxFor? nm).bind fun modIdx =>
+    ((Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).find? (·.name == nm)).map (·.info)
 
-/-- The type's result is an application headed by the loose bound variable `idx`. -/
-private def endsInBVar (idx : Nat) : Expr → Bool
-  | .forallE _ _ b _ => endsInBVar (idx + 1) b
-  | .mdata _ b => endsInBVar idx b
-  | e => match e.getAppFn with
-    | .bvar i => i == idx
-    | _ => false
-
-/-- Argument positions of the alternatives of a matcher, read from its type
-    `params → motive → discrs → alts → motive discrs`: the alternatives are exactly the binders after
-    the motive whose result is headed by the motive. -/
-private def matcherAltPositions (pos : Nat) (motive : Option Nat) : Expr → List Nat
-  | .forallE _ d b _ =>
-    match motive with
-    | none => matcherAltPositions (pos + 1) (if isMotiveType d then some pos else none) b
-    | some m =>
-      (if endsInBVar (pos - 1 - m) d then [pos] else []) ++ matcherAltPositions (pos + 1) motive b
-  | .mdata _ b => matcherAltPositions pos motive b
-  | _ => []
-
-private def isMatcherName (nm : Name) : Bool :=
-  isNumberedAux "match_" (lastComponent nm)
-
-/-- Alternatives of a `casesOn` or matcher application (empty when `e` is neither). Works without
-    extension state: matchers are found by name and type, `casesOn` by name and its inductive. -/
+/-- Alternatives of a `casesOn` or matcher application (empty when `e` is neither). -/
 private def eliminationAlternatives (env : Environment) (e : Expr) : List Expr :=
   let args := e.getAppArgs.toList
   match e.getAppFn with
   | .const nm _ =>
-    match Lean.Meta.Match.Extension.getMatcherInfo? env nm with
+    match matcherInfoOf env nm with
     | some info =>
       (args.drop (info.numParams + 1 + info.numDiscrs)).take info.numAlts
     | none =>
-      if isMatcherName nm then
-        match env.find? nm with
-        | some (.defnInfo dv) => (matcherAltPositions 0 none dv.type).filterMap (args[·]?)
-        | _ => []
-      else if isCasesOnRecursor env nm || lastComponent nm == "casesOn" || lastComponent nm == "casesAuxOn" then
+      if isCasesOnRecursor env nm || lastComponent nm == "casesOn" || lastComponent nm == "casesAuxOn" then
         match env.find? nm.getPrefix with
         | some (.inductInfo iv) =>
           (args.drop (iv.numParams + 1 + iv.numIndices + 1)).take iv.ctors.length
@@ -477,26 +444,49 @@ private def bitBlastViolations (d : Candidate) : List ViolationKind :=
     else []
   | _ => []
 
-private def isSimpOrGrindLemma (env : Environment) (nm : Name) : Bool :=
-  let simpState := Lean.Meta.simpExtension.getState env
-  let grindState := Lean.Meta.Grind.grindExt.getState env
-  simpState.isLemma (Lean.Meta.Origin.decl nm true false) ||
-  simpState.isLemma (Lean.Meta.Origin.decl nm true true) ||
-  grindState.ematch.contains (Lean.Meta.Grind.Origin.decl nm)
+/-- The theorem a simp entry registers; `@[simp] def` unfolding entries register none. -/
+private def simpEntryTheorem? : Lean.Meta.SimpEntry → Option Name
+  | .thm t =>
+    match t.origin with
+    | .decl nm _ _ => some nm
+    | .fvar .. | .stx .. | .other .. => none
+  | .toUnfold _ | .toUnfoldThms .. => none
+
+private def grindOriginTheorem? : Lean.Meta.Grind.Origin → Option Name
+  | .decl nm => some nm
+  | .fvar .. | .stx .. | .local .. => none
+
+/-- The theorem a grind entry registers; `ext`/`funCC`/`cases` entries name types or functions. -/
+private def grindEntryTheorem? : Lean.Meta.Grind.Entry → Option Name
+  | .ematch t => grindOriginTheorem? t.origin
+  | .inj t => grindOriginTheorem? t.origin
+  | .ext _ | .funCC _ | .cases .. => none
+
+/-- Names of the theorems that module `modIdx` itself registered with `@[simp]`/`@[grind]`, read
+    from the module entries of its `.olean` (populated under `loadExts := false`, unlike
+    `getState`). Whether a name is a theorem of module `modIdx` is the caller's concern. -/
+private def moduleApiNames (env : Environment) (modIdx : Nat) : Std.HashSet Name :=
+  let simp := (Lean.Meta.simpExtension.ext.getModuleEntries env modIdx).toList.filterMap fun
+    | .global e | .scoped _ e => simpEntryTheorem? e
+  let grind := (Lean.Meta.Grind.grindExt.ext.getModuleEntries env modIdx).toList.filterMap fun
+    | .global e | .scoped _ e => grindEntryTheorem? e
+  Std.HashSet.ofList (simp ++ grind)
 
 private def isTheoremCandidate (d : Candidate) : Bool :=
   match d.info with
   | .thmInfo _ => true
   | _ => false
 
-/-- A module with five or more theorems and no `@[simp]`/`@[grind]` lemma, as seen by its parsed
-    source (`simpGrindMods`) or by the simp/grind extension states when populated. -/
-private def missingApiViolations (env : Environment) (simpGrindMods : List NonEmptyText)
-    (ds : List Candidate) : List ViolationKind :=
+/-- A module with five or more theorems and no `@[simp]`/`@[grind]` lemma. An entry builds the
+    module's API only when the module's own `.olean` registers a theorem that the module itself
+    declares: `@[simp] def` and `attribute [simp] Foreign.thm` do not count. -/
+private def missingApiViolations (env : Environment) (ds : List Candidate) : List ViolationKind :=
   let thms := ds.filter isTheoremCandidate
   (thms.map (·.module)).eraseDups.filterMap fun m =>
     let ts := thms.filter (·.module == m)
-    let hasApi := simpGrindMods.any (·.raw == m.toString) || ts.any (isSimpOrGrindLemma env ·.name)
+    let hasApi := (env.getModuleIdx? m).any fun idx =>
+      let api := moduleApiNames env idx
+      ts.any (api.contains ·.name)
     if ts.length ≥ 5 && !hasApi then
       some (mkViol .manualBitBlastOrMissingSimpApi m.toString
         s!"{ts.length} theorems but zero `@[simp]`/`@[grind]` lemmas (build a small equational API)")
@@ -547,15 +537,13 @@ private def violationLess (a b : ViolationKind) : Bool :=
   a.target.raw < b.target.raw || (a.target.raw == b.target.raw && a.tag.code < b.tag.code)
 
 /-- Run all seven proof-quality detectors over the declarations of `pureMods` in `env`.
-    `simpGrindMods` are the pure modules whose parsed source declared a `@[simp]`/`@[grind]` lemma.
     Output is sorted by target then tag, so results are deterministic. -/
-def checkProofQuality (env : Environment) (pureMods : List NonEmptyText)
-    (simpGrindMods : List NonEmptyText := []) : List ViolationKind :=
+def checkProofQuality (env : Environment) (pureMods : List NonEmptyText) : List ViolationKind :=
   let ds := inspectedCandidates env pureMods
   let perDecl := ds.flatMap fun d =>
     reexportViolations env d ++ trivialCasesViolations env d ++ negationViolations env d ++
     scalarChainViolations env d ++ conjViolations env d ++ bitBlastViolations d
-  let all := perDecl ++ duplicateViolations ds ++ missingApiViolations env simpGrindMods ds
+  let all := perDecl ++ duplicateViolations ds ++ missingApiViolations env ds
   (all.toArray.qsort violationLess).toList
 
 end AspergillusV2.ProofQuality

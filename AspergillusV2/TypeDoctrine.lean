@@ -17,7 +17,8 @@ import AspergillusV2.Types.Domain
     2. Transitive kernel purity check via `cinfo.isUnsafe`, `Lean.isExtern`,
        `Lean.Compiler.getImplementedBy?`, `IO`/`EIO`/`BaseIO`/`EST`, `Init.Util.*`, `Init.System.*`
        (catching `dbgTrace`, `dbgTraceIfShared`, `dbgSleep`, `dbgStackTrace`, `unsafeIO`,
-       `unsafeBaseIO`, and local `@[implemented_by]`/`@[extern]` as a single structural class).
+       `unsafeBaseIO`, and local `@[implemented_by]`/`@[extern]`/`@[csimp]` as a single structural class;
+       `@[csimp]` entries are read from the `.olean` module entries, which `loadExts := false` keeps).
     3. Structural escape-hatch ban across all production libraries & executables: any constant
        whose last name component contains `!` (`head!`, `get!Internal`, `getElem!`, `panic!`, ...)
        or equals `getD`, plus `panic`/`panicCore`/`panicWithPos`/`panicWithPosWithDecl`/
@@ -890,6 +891,39 @@ private def checkReachableAxiomsBatch (env : Environment) (roots : List Name) : 
   walkConstants env [] (roots.map fun r => (r, r)) visit fun root cur =>
     mkViol .unresolvedConstant root.toString s!"axiom traversal exceeded environment size at '{cur}'"
 
+/-! ### `@[csimp]`: verified-versus-executed divergence -/
+
+/-- The `@[csimp]` entries module `modIdx` stored in its `.olean`. Read from the module entries,
+    which are populated under `loadExts := false` (where `CSimp.ext.getState` is empty). -/
+private def moduleCsimpEntries (env : Environment) (modIdx : Nat) : List Lean.Compiler.CSimp.Entry :=
+  (Lean.Compiler.CSimp.ext.ext.getModuleEntries env modIdx).toList.map fun
+    | .global e => e
+    | .scoped _ e => e
+
+/-- Every `@[csimp]` entry of `env` paired with the module that declared it. -/
+private def allCsimpEntries (env : Environment) : List (Name × Lean.Compiler.CSimp.Entry) :=
+  env.header.moduleNames.toList.zipIdx.flatMap fun (mn, idx) =>
+    (moduleCsimpEntries env idx).map (mn, ·)
+
+private def isTrustedStdlibModule (mn : Name) : Bool :=
+  let r := mn.getRoot
+  r == `Init || r == `Std || r == `Lean || r == `Lake
+
+/-- A `@[csimp]` theorem in a checked module makes the compiler swap one definition for another, so
+    the executed code is no longer the verified code. Refused in every module of `mods`. -/
+private def csimpInModulesViolations (env : Environment) (mods : Std.HashSet String) (kind : String) :
+    List ViolationKind :=
+  (allCsimpEntries env).filterMap fun (mn, e) =>
+    if mods.contains mn.toString then
+      some (mkViol .unsafeInPureCore e.thmName.toString
+        s!"{kind} module '{mn}' declares `@[csimp]` rewriting '{e.fromDeclName}' to '{e.toDeclName}'")
+    else none
+
+/-- Definitions rewritten by a `@[csimp]` theorem of a non-stdlib module. -/
+private def untrustedCsimpSources (env : Environment) : Std.HashSet Name :=
+  (allCsimpEntries env).foldl (init := {}) fun s (mn, e) =>
+    if isTrustedStdlibModule mn then s else s.insert e.fromDeclName
+
 /-- Direct purity checks of one pure declaration: `unsafe`, `@[extern]`, `@[implemented_by]` and
     every directly used escape-hatch / JSON / IO constant. -/
 private def directPurityViolations (env : Environment) (root : Name) (info : ConstantInfo) :
@@ -920,6 +954,7 @@ private def directPurityViolations (env : Environment) (root : Name) (info : Con
 private def checkTransitivePureSafetyBatch (env : Environment)
     (pureDecls : List (Name × ConstantInfo × Bool)) : List ViolationKind :=
   let directViols := pureDecls.flatMap fun (root, info, _) => directPurityViolations env root info
+  let csimpSources := untrustedCsimpSources env
   let marked := pureDecls.map fun (root, _, allowLean) => (root, (root, allowLean))
   let seeds := pureDecls.flatMap fun (root, info, allowLean) =>
     (usedConstants info).map fun c => (c, (root, allowLean))
@@ -943,6 +978,9 @@ private def checkTransitivePureSafetyBatch (env : Environment)
          else []) ++
         (if isForbiddenIOMonadName cur || inImpureStd then
           [mkViol .ioInPureCore root.toString s!"transitively reaches impure/IO/debug constant '{cur}'"]
+         else []) ++
+        (if csimpSources.contains cur then
+          [mkViol .unsafeInPureCore root.toString s!"reaches '{cur}', which a local `@[csimp]` theorem rewrites"]
          else []) ++
         (if ci.isUnsafe && !trusted then
           [mkViol .unsafeInPureCore root.toString s!"reaches unsafe declaration '{cur}'"]
@@ -998,7 +1036,8 @@ def checkEnvironment (env : Environment) (domainPureMods : List NonEmptyText)
   let (d, t, p, a, v) := foldConstants env ([], [], [], [], []) step
   { checkedDeclarations := d
     checkedTheorems := t
-    violations := v ++ checkTransitivePureSafetyBatch env p ++ checkReachableAxiomsBatch env a }
+    violations := v ++ csimpInModulesViolations env allPureSet "pure" ++
+      checkTransitivePureSafetyBatch env p ++ checkReachableAxiomsBatch env a }
 
 /-- Enforce subprocess confinement (`IO.Process.*`, `Lean.findSysroot`) strictly to authorized
     `*.ExternalTool` modules across all shell libraries and production executables. The check is
@@ -1073,14 +1112,14 @@ def checkProdSafety (env : Environment) (shellAndExeMods : List NonEmptyText) : 
           else a
         (roots', vSorry ++ vUnsafe ++ vAxiom ++ vEsc ++ viols)
   let (roots, viols) := foldConstants env ([], []) step
-  viols ++ checkReachableAxiomsBatch env roots
+  viols ++ csimpInModulesViolations env targetSet "production shell/exe" ++ checkReachableAxiomsBatch env roots
 
 /-! ### Section 4: Pure Source Command Allowlist (Zero Arbitrary Fuel) -/
 
 /-- Closed allowlist of legal pure Lean module/declaration top-level command syntax kinds.
     `Command.in` is deliberately absent: `<cmd> in <cmd>` is inspected structurally
     (`firstDisallowedKind`), so a wrapper can never hide `#eval`, `macro`, `set_option`, ….
-    `Command.eoi` is only legitimate at the true end of the file (`extractPureSourceFacts`). -/
+    `Command.eoi` is only legitimate at the true end of the file (`checkPureSourceCommands`). -/
 private def isAllowedPureCommandKind (k : SyntaxNodeKind) : Bool :=
   k == ``Lean.Parser.Command.declaration ||
   k == ``Lean.Parser.Command.deriving ||
@@ -1107,29 +1146,6 @@ private def firstDisallowedKind : Syntax → Option SyntaxNodeKind
   | .atom .. => none
   | .ident .. => none
   | .missing => some `missing
-decreasing_by
-  have := Array.sizeOf_lt_of_mem ‹_ ∈ args›
-  simp_wf
-  omega
-
-/-- The command declares a *theorem* carrying `@[simp]`/`@[grind]`, read off the parsed
-    `Lean.Syntax` (no text matching), looking through `<cmd> in <cmd>` wrappers. `@[simp] def` and
-    `attribute [simp] Foreign.thm` do not build an equational API of this module and do not count.
-    Under `loadExts := false` the `simp`/`grind` attribute syntaxes are not registered, so they parse
-    as `Attr.simple` with the attribute name as identifier; with extensions loaded they parse as
-    `Attr.simp`/`Attr.grind`. -/
-def declaresSimpOrGrindTheorem : Syntax → Bool
-  | stx@(.node _ k args) =>
-    if k == ``Lean.Parser.Command.in then
-      args.attach.any fun ⟨a, _⟩ => declaresSimpOrGrindTheorem a
-    else if k == ``Lean.Parser.Command.declaration then
-      (stx.getArg 1).isOfKind ``Lean.Parser.Command.theorem &&
-      ((stx.getArg 0).find? fun s =>
-        s.isOfKind ``Lean.Parser.Attr.simp || s.isOfKind ``Lean.Parser.Attr.grind ||
-        (s.isOfKind ``Lean.Parser.Attr.simple &&
-          ((s.getArg 0).getId == `simp || (s.getArg 0).getId == `grind))).isSome
-    else false
-  | _ => false
 decreasing_by
   have := Array.sizeOf_lt_of_mem ‹_ ∈ args›
   simp_wf
@@ -1254,12 +1270,6 @@ private def scanSource (bs : ByteArray) (i : Nat) (mode : ScanMode) (depth : Nat
   else acc
 termination_by bs.size - i
 
-/-- Everything learned about one pure module from a single `Lean.Parser.parseCommand` pass. -/
-structure PureSourceFacts where
-  violations       : List ViolationKind
-  /-- The module itself when its source declares a `@[simp]`/`@[grind]` theorem, else empty. -/
-  simpGrindModules : List NonEmptyText
-
 /-- Inspect every top-level command in a pure-library `.lean` source file using Lean's real parser
     (`Lean.Parser.parseCommand`) plus a lexical scan:
     - the closed pure command allowlist, applied through `<cmd> in <cmd>` wrappers on both sides;
@@ -1267,21 +1277,18 @@ structure PureSourceFacts where
       Under `loadExts := false` the parser knows neither these commands nor any `Init` notation or
       tactic (`=`, `≤`, `by omega`, …), so an `eoi` before the end of the file also arises for
       perfectly legitimate trailing declarations: premature `eoi` is NOT evidence of a hidden
-      command, the comment/string-aware lexical scan is;
-    - whether the module declares `@[simp]`/`@[grind]` theorems (needed by `ProofQuality` because
-      `loadExts := false` environments carry no simp/grind extension state).
+      command, the comment/string-aware lexical scan is.
     Terminates structurally on remaining input bytes (zero arbitrary fuel). -/
-def extractPureSourceFacts (env : Environment) (modName : NonEmptyText)
+def checkPureSourceCommands (env : Environment) (modName : NonEmptyText)
     (inputCtx : Lean.Parser.InputContext) (initState : Lean.Parser.ModuleParserState) :
-    PureSourceFacts :=
+    List ViolationKind :=
   let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
   let bytes := inputCtx.inputString.toUTF8
   let totalBytes := bytes.size
   let lexical := (scanSource bytes 0 .code 0 []).reverse.map fun tok =>
     mkViol .evalInPureSource modName.raw
       s!"command token '{tok}' is not allowed in a pure module (evaluation, reduction or elaboration-time execution)"
-  let rec go (st : Lean.Parser.ModuleParserState) (acc : List ViolationKind) (api : Bool) :
-      List ViolationKind × Bool :=
+  let rec go (st : Lean.Parser.ModuleParserState) (acc : List ViolationKind) : List ViolationKind :=
     if _hlt : st.pos.byteIdx < totalBytes then
       let (cmd, st', _) := Lean.Parser.parseCommand inputCtx pmctx st {}
       let found : List ViolationKind :=
@@ -1291,18 +1298,16 @@ def extractPureSourceFacts (env : Environment) (modName : NonEmptyText)
             s!"disallowed command '{k}' in pure module (only pure declarations and scoping allowed)"]
         | none => []
       let acc1 := found ++ acc
-      let api1 := api || declaresSimpOrGrindTheorem cmd
       if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
-        go st' acc1 api1
+        go st' acc1
       else
-        if cmd.getKind == ``Lean.Parser.Command.eoi then (acc1, api1)
-        else (mkViol .evalInPureSource modName.raw s!"Lean parser stalled at byte {st.pos.byteIdx}" :: acc1, api1)
+        if cmd.getKind == ``Lean.Parser.Command.eoi then acc1
+        else mkViol .evalInPureSource modName.raw s!"Lean parser stalled at byte {st.pos.byteIdx}" :: acc1
     else
-      (acc, api)
+      acc
   termination_by totalBytes - st.pos.byteIdx
   decreasing_by omega
-  let (viols, api) := go initState [] false
-  { violations := viols.reverse ++ lexical, simpGrindModules := if api then [modName] else [] }
+  (go initState []).reverse ++ lexical
 
 /-! ### Section 5: Strict 1-to-1 `/-- Concept: ... -/` Docstring Extraction -/
 
@@ -1369,5 +1374,30 @@ def extractAndCheckConceptDocstrings (env : Environment) (pureMods : List NonEmp
       | none =>
         (seen.insert subjNorm dn, vs)
   (sorted.map (fun (dn, sent, _) => (dn, sent)), v2 ++ dupViols)
+
+/-! ### Section 6: Kernel replay inputs -/
+
+/-- What the shell needs to replay a repository's own declarations through the kernel:
+    every `ConstantInfo` stored in the `.olean` of a module of `localMods`, and the (deduplicated)
+    names of the external modules those modules import directly. Imports that are themselves local
+    are excluded; the shell imports the external ones into a clean base environment and replays
+    the constants against it (`Lean.Kernel.Environment.replay`). -/
+def localReplayInputs (env : Environment) (localMods : List NonEmptyText) :
+    Std.HashMap Name ConstantInfo × List Name :=
+  let localSet : Std.HashSet String := localMods.foldl (fun s m => s.insert m.raw) {}
+  let step (acc : Std.HashMap Name ConstantInfo × Std.HashSet Name × List Name) (mn : Name) (md : ModuleData) :=
+    if !localSet.contains mn.toString then acc
+    else
+      let (consts, seen, exts) := acc
+      let consts' := (md.constNames.zip md.constants).foldl (fun m (n, c) => m.insert n c) consts
+      let (seen', exts') := md.imports.foldl (init := (seen, exts)) fun (s, es) imp =>
+        if localSet.contains imp.module.toString || s.contains imp.module then (s, es)
+        else (s.insert imp.module, imp.module :: es)
+      (consts', seen', exts')
+  let (consts, _, exts) :=
+    (env.header.moduleNames.zip env.header.moduleData).foldl
+      (init := (({} : Std.HashMap Name ConstantInfo), ({} : Std.HashSet Name), ([] : List Name)))
+      fun acc (mn, md) => step acc mn md
+  (consts, exts.reverse)
 
 end AspergillusV2.TypeDoctrine

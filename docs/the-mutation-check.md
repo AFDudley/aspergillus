@@ -14,7 +14,7 @@ The design applies a single deterministic principle—every check must pass on t
 
 ### Part 1: Exhaustive Counterexample Verification for `exophial5`'s Own Checkers (Slice 0)
 
-The first boundary covers `exophial5`'s own doctrine checker, `AspergillusV2.TypeDoctrine`, across all six pure violation producers merged by `Exophial5Shell/Doctrine.lean` (`analyzeBuildGraphFromEnv`, `checkEnvironment`, `checkShellSubprocessConfinement`, `checkProdSafety`, `extractAndCheckConceptDocstrings`, and `extractPureSourceFacts`).
+The first boundary covers `exophial5`'s own doctrine checker, `AspergillusV2.TypeDoctrine`, across all six pure violation producers merged by `Exophial5Shell/Doctrine.lean` (`analyzeBuildGraphFromEnv`, `checkEnvironment`, `checkShellSubprocessConfinement`, `checkProdSafety`, `extractAndCheckConceptDocstrings`, and `checkPureSourceCommands`).
 
 1. **Eliminate unreachable constructors at the Construction/Proof rung.** `ViolationKind.traversalBudgetExceeded` is structurally unreachable on any valid elaborated `Lean.Environment` because every graph walk (`collectTransitiveForbidden`, `checkAxiomsWithCache`, `checkShellSubprocessConfinement`) deduplicates on `visited` with `maxNodes = env.constants.map₁.size + env.constants.map₂.toList.length + 1`. Rather than carrying a dead constructor that no compiling fixture can trigger, eliminate `traversalBudgetExceeded` by proving termination via a well-founded measure over unvisited environment constants so every constructor of `ViolationKind` corresponds to a live, triggerable doctrine rule.
 
@@ -49,6 +49,21 @@ The second boundary covers target-repository candidate branches once `exophial5`
   1. When Part 1 lands: delete the hand-maintained, non-exhaustive `checkNegativeCase` block in `Tests/Main.lean` (subsuming every existing regression case into `counterexample : ViolationTag → NonEmpty MutationPatch`), delete the unreachable `ViolationKind.traversalBudgetExceeded` constructor, and delete free-text `repr v` refusal stringification for `TypeDoctrine` verification in `Exophial5Shell/Trampoline.lean` in favor of structured `"violationTags"` emission.
   2. Permanently omitted from `exophial5`: all blind syntactic diff-mutator plumbing (`cargo-mutants`, `forge_mutation_gated_test`, Stryker) and any parallel `git diff` hunk-revert mutator outside `AspergillusV2` CST contraction.
 
+### Residual Channels, Semantic Mutants, and `hackability@B` (Slice 0.5 review brief)
+
+Kernel replay (`INV-ARCH-09`), `@[csimp]` refusal, Lake-derived `buildDir` and `LEAN_PATH` isolation close the channels an author could use to make a green run diverge from the verified code. Six residual channels remain for an independent QA / Safety Red Team review, each to be attacked with an executable reproduction against the real compiled binary:
+
+1. **Executed ≠ verified code:** `@[csimp]`, `@[implemented_by]`, `@[extern]` reaching pure code through a path the walk does not follow (third-party dependencies, `attribute [csimp]` outside the checked module set).
+2. **Statement re-elaboration:** a theorem whose statement elaborates differently in the importing context (notation, instances, `open`/`namespace`) from the statement a reader sees.
+3. **Partiality and halt-as-verified:** non-termination, `partial`/`opaque` bodies, and panics that make a "verified" run stop without a failure.
+4. **Vacuous preconditions:** hypotheses that are unsatisfiable or restate the conclusion, so a theorem holds for no real input.
+5. **`buildDir` / `testDriver` aliasing:** a build directory or test driver that resolves onto another target's artifacts, so the checked `.olean` is not the one executed.
+6. **Repository trust-handoff files:** `.git/info/exclude`, `.git/hooks`, `core.fsmonitor`, and symlinks that change what `git ls-files` or a spawned tool sees or executes.
+
+Slice 3 hardens the `OracleLeaf` boundary with **semantic mutant synthesis**: instead of syntactic diff mutators, mutants are synthesized from the specification (negated postconditions, weakened guards, swapped constructors) so a test that survives a mutant exposes a `SpecGap`, not a typo.
+
+Each attack surface is scored with a reproducible **`hackability@B`**: the fraction of a fixed, seeded corpus of `B` adversarial attempts per surface (budget `B` edits of the fixture) that produces a green `check` without the exact refusal. The corpus, seed, and `B` are recorded with the score so any reviewer can re-run it; a surface with `hackability@B > 0` carries a demonstrated bypass that must be fixed before merge.
+
 ## Execution and Confirmation Steps
 
 Execution starts with Part 1 as a Slice-0 vertical slice; Part 2 wires into the Slice-3 `reduce` integrator alongside `OracleLeaf` / `RedAtBase` and `AspergillusV2` contraction. Because an LLM author cannot be trusted to grade its own verification code, confirmation explicitly separates construction, mechanical sabotage, and independent adversarial falsification.
@@ -59,7 +74,7 @@ Execution starts with Part 1 as a Slice-0 vertical slice; Part 2 wires into the 
 
 3. **Mechanical sabotage proof.** Run on a throwaway copy of the worktree before declaring Part 1 complete:
    - First, stub the merged `violations` list in `Exophial5Shell/Doctrine.lean` (`runDoctrineChecks`) to `[]` and run `lake exe exophial5_tests`, confirming that every single `ViolationTag` in `ViolationTag.all` flips red.
-   - Second, disable one individual rule arm inside each of the six `TypeDoctrine` violation producers (`analyzeBuildGraphFromEnv`, `checkEnvironment`, `checkShellSubprocessConfinement`, `checkProdSafety`, `extractAndCheckConceptDocstrings`, `extractPureSourceFacts`) in turn and confirm that the exact corresponding `ViolationTag` flips red while unrelated tags stay green.
+   - Second, disable one individual rule arm inside each of the six `TypeDoctrine` violation producers (`analyzeBuildGraphFromEnv`, `checkEnvironment`, `checkShellSubprocessConfinement`, `checkProdSafety`, `extractAndCheckConceptDocstrings`, `checkPureSourceCommands`) in turn and confirm that the exact corresponding `ViolationTag` flips red while unrelated tags stay green.
    - Restore the un-sabotaged worktree and re-run `lake build` and `lake exe exophial5_tests` to confirm exit `0` across the entire suite.
 
 4. **Independent adversarial falsification.** Hand the branch to a fresh reviewer agent sharing no reasoning history with the author with one objective: find any bypass where a disabled checker producer, a non-injective tag mapping, an omitted tag in the loop, a syntax-broken fixture that fails `lake build`, a mismatched or multi-tag refusal, a wildcard fallback, a `sorry`, or leaked scratch/`.olean` state still yields a green run—and prove every finding with an executable reproduction against the real `exophial5` binary. Fix every demonstrated bypass and re-run Steps 3 and 4 until a fresh adversarial pass yields zero concrete bypasses. Only then merge Part 1 and schedule Part 2 directly onto the Slice-3 `OracleLeaf` / `RedAtBase` integrator contract.

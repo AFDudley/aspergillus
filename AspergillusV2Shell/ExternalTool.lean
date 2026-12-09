@@ -10,6 +10,8 @@ import AspergillusV2.Types.Domain
   - Enforces an explicit closed `ExitPolicy` on every `runTool` call.
   - Confines ALL subprocess spawns (`IO.Process.output`) exclusively inside this module.
   - Scrubs `GIT_*` redirection environment variables unconditionally on every `.git` invocation.
+  - Scrubs the ambient `LEAN_PATH` on every `.lake` invocation, so a caller's environment can never
+    redirect `lake` (or the search path derived from it) to shadow `.olean` files.
 -/
 
 namespace AspergillusV2Shell.ExternalTool
@@ -263,6 +265,8 @@ private def gitScrubEnv : Array (String × Option String) := #[
   ("GIT_ALTERNATE_OBJECT_DIRECTORIES", none)
 ]
 
+private def leanPathScrubEnv : Array (String × Option String) := #[("LEAN_PATH", none)]
+
 def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
     (cwd : Option System.FilePath := none) : IO (Except String policy.Result) := do
   match ← resolveToolPath tool with
@@ -271,7 +275,8 @@ def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
     let envOverrides : Array (String × Option String) :=
       match tool with
       | .git => gitScrubEnv
-      | _ => #[]
+      | .lake => leanPathScrubEnv
+      | .pantograph => #[]
     let rawOut ←
       try
         let out ← IO.Process.output { cmd := bin, args := args, cwd := cwd, env := envOverrides }
@@ -291,5 +296,12 @@ def findLeanSysroot (cwd : Option System.FilePath := none) : IO (Except String S
       return .error "lake env printenv LEAN_SYSROOT returned empty path"
     else
       return .ok (System.FilePath.mk trimmed)
+
+/-- The Lean `.olean` search path of the Lake workspace at `cwd`, as Lake itself derives it from the
+    package configuration (`lake env printenv LEAN_PATH`) with the ambient `LEAN_PATH` scrubbed. -/
+def findLeanSearchPath (cwd : Option System.FilePath := none) : IO (Except String System.SearchPath) := do
+  match ← runTool .lake #["env", "printenv", "LEAN_PATH"] .requireZero cwd with
+  | .error e => return .error s!"failed resolving LEAN_PATH via lake: {e}"
+  | .ok (stdout, _) => return .ok (System.SearchPath.parse stdout.trimAscii.toString)
 
 end AspergillusV2Shell.ExternalTool

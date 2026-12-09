@@ -19,6 +19,9 @@ import AspergillusV2Shell.Store
   - Verifies `.olean` freshness via Lake's content-hash check (`lake --no-build --rehash build`)
     plus `.setup.json` strict-option verification and mandatory `lean-toolchain` regular file.
   - Zero `System.FilePath.pathExists`; all subprocesses confined to `ExternalTool`.
+  - `buildDir` is Lake's decoded `Lake.PackageConfig.buildDir`; the `.olean` search path is set
+    directly (never from the ambient `LEAN_PATH`), and every local declaration is replayed through
+    `Lean.Kernel.Environment.replay` (`docs/invariants.md` INV-ARCH-09).
 -/
 
 namespace AspergillusV2Shell.Doctrine
@@ -129,6 +132,8 @@ private structure DiscoveredBuildGraph where
   modToRelPath   : Std.HashMap String String
   checkedModules : List NonEmptyText
   buildTargets   : List String
+  /-- Lake's decoded `buildDir` resolved against the repository root (`lake` itself resolves it so). -/
+  buildDir       : System.FilePath
 
 private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText) :
     ShellM (PackageName × PackageName) := do
@@ -371,6 +376,7 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
       modToRelPath   := modToRel
       checkedModules := dedupNonEmpty checkedMods
       buildTargets   := dedupStr buildTargets.reverse
+      buildDir       := if pkgCfg.buildDir.isAbsolute then pkgCfg.buildDir else root / pkgCfg.buildDir
     }
 
 /-- Run full build-graph verification, content-hash `.olean` freshness, `.setup.json` option checks,
@@ -420,7 +426,7 @@ def runDoctrineCheck : ShellM CheckOutcome := do
         s!"stale or missing .olean artifact(s) detected by `lake --no-build --rehash build` (exit {code}): {detail}"
         oleanRemedy)
 
-    let irDir := root / ".lake" / "build" / "ir"
+    let irDir := disc.buildDir / "ir"
     let optMismatches := (← disc.checkedModules.mapM fun m =>
       verifySetupJsonOptions (moduleToSetupJsonPath irDir m.raw) m.raw).filterMap id
     if !optMismatches.isEmpty then
@@ -428,16 +434,34 @@ def runDoctrineCheck : ShellM CheckOutcome := do
         s!".olean build-option mismatch detected: {String.intercalate "; " optMismatches}"
         oleanRemedy)
 
-    let oleanDir := root / ".lake" / "build" / "lib" / "lean"
+    let oleanDir := disc.buildDir / "lib" / "lean"
     let sysroot ← liftIOExcept "lean-env: " envRemedy (findLeanSysroot (some root))
+    let lakeSearchPath ← liftIOExcept "lean-env: " envRemedy (findLeanSearchPath (some root))
+    -- The ambient `LEAN_PATH` is never consulted: `initSearchPath` would read it, so the search
+    -- path is set directly from the build directory, Lake's scrubbed view, and the sysroot.
+    let searchPath := (oleanDir :: lakeSearchPath) ++ [sysroot / "lib" / "lean"]
     let env ← liftIOExcept "lean-env: " envRemedy (do
       try
-        Lean.initSearchPath sysroot [oleanDir]
+        Lean.searchPathRef.set searchPath
         let imports := (disc.checkedModules.map fun m => { module := m.raw.toName : Lean.Import }).toArray
         let e ← Lean.importModules imports {}
         return .ok e
       catch e =>
         return .error s!"Lean.importModules failed during TypeDoctrine inspection: {e}")
+
+    -- Every local declaration is re-checked by the kernel against a base environment holding only
+    -- the external imports, so a `.olean` built with `debug.skipKernelTC` cannot carry forged proofs.
+    let (localConsts, externalModules) := localReplayInputs env disc.checkedModules
+    let externalImports : Array Lean.Import :=
+      if externalModules.isEmpty then #[{ module := `Init }]
+      else externalModules.toArray.map fun m => { module := m }
+    liftIOExcept "kernel-replay: " envRemedy (do
+      try
+        let baseEnv ← Lean.importModules externalImports {}
+        let _ ← Lean.Kernel.Environment.replay localConsts baseEnv.toKernelEnv
+        return .ok ()
+      catch e =>
+        return .error s!"kernel-replay: the Lean kernel rejected a local declaration of a built .olean: {e}")
 
     let bg := analyzeBuildGraphFromEnv disc.snapshot env
     let rep := checkEnvironment env bg.domainPureModules bg.inspectionPureModules
@@ -453,10 +477,9 @@ def runDoctrineCheck : ShellM CheckOutcome := do
       let src ← tryShellIO "lean-parse: " envRemedy (IO.FS.readFile fullPath)
       let inputCtx := Lean.Parser.mkInputContext src rel
       let (_, initSt, _) ← tryShellIO "lean-parse: " envRemedy (Lean.Parser.parseHeader inputCtx)
-      pure (extractPureSourceFacts env modNE inputCtx initSt)
-    let evalViols := (pureSourceFacts.map (·.violations)).flatten
-    let simpGrindMods := (pureSourceFacts.map (·.simpGrindModules)).flatten
-    let proofQualityViols := AspergillusV2.ProofQuality.checkProofQuality env bg.pureModules simpGrindMods
+      pure (checkPureSourceCommands env modNE inputCtx initSt)
+    let evalViols := pureSourceFacts.flatten
+    let proofQualityViols := AspergillusV2.ProofQuality.checkProofQuality env bg.pureModules
 
     let allViolations :=
       bg.violations ++ shellProcViols ++ prodSafetyViols ++ evalViols ++
