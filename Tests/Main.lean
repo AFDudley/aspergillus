@@ -186,7 +186,13 @@ def counterexample : ViolationTag → Counterexample
           (.write "evil_bat/lakefile.toml" (evilDepToml "evilbat" "EvilBat" "Batteries.Evil"))
           (.write "evil_bat/Batteries/Evil.lean" "unsafe def evilVal : Nat := 0\n")
           (.append lakefile "\n[[require]]\nname = \"evilbat\"\npath = \"evil_bat\"\n")
-          (.prepend domainFile "import Batteries.Evil\n") ]⟩
+          (.prepend domainFile "import Batteries.Evil\n"),
+        one "noncomputable computational def in pure core (A8)"
+          (.append domainFile "\nnoncomputable def ncNat : Nat := Classical.choose (⟨0, rfl⟩ : ∃ n : Nat, n = 0)\n"),
+        one "partial_fixpoint in pure core (A8)"
+          (.append domainFile "\ndef fixLoop (n : Nat) : Option Nat := fixLoop (n + 1)\npartial_fixpoint\n"),
+        one "partial_fixpoint in production exe (A8)"
+          (.append mainFile "\ndef exeFixLoop (n : Nat) : Option Nat := exeFixLoop (n + 1)\npartial_fixpoint\n") ]⟩
   | .nonStandardAxiom => .binary ⟨
       one "custom axiom in pure core" (.append domainFile "\naxiom customAxiom : False\n"),
       [ one "native_decide (Lean.ofReduceBool) in pure core"
@@ -250,7 +256,19 @@ def counterexample : ViolationTag → Counterexample
           (.replace lakefile "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nroots = [\"FixtureDomain\", \"Sneaky.Types.Values\"]")
           (.write "Sneaky/Types/Values.lean"
             "structure ForeignCounter where\n  private mk ::\n  raw : Nat\n  ok : raw ≠ 0\n")
-          (.prepend domainFile "import Sneaky.Types.Values\n") ]⟩
+          (.prepend domainFile "import Sneaky.Types.Values\n"),
+        one "polymorphic id String field smuggling (A4)"
+          (.append domainFile "\nstructure EvilIdStr where\n  raw : id String\n"),
+        two "polymorphic ParamEvil (raw : id String) in Types.Values (A4)"
+          (.write valuesFile "structure ParamEvil (raw : id String) where\n")
+          (.prepend domainFile "import FixtureDomain.Types.Values\n"),
+        one "let-bound type-function applied to String (let f := fun T => T; f String) (A5)"
+          (.append domainFile "\nstructure EvilLetApp where\n  raw : let f : Type → Type := fun T => T; f String\n"),
+        one "applied let-expression ((let f := fun T => T; f) String) (A5)"
+          (.append domainFile "\nstructure EvilAppLet where\n  raw : (let f : Type → Type := fun T => T; f) String\n"),
+        one "higher-kinded EvilHK id smuggling (F String + EvilHK id) (A5)"
+          (.append domainFile
+            "\nstructure EvilHK (F : Type → Type) where\n  raw : F String\n\nstructure EvilHKDomain where\n  e : EvilHK id\n") ]⟩
   | .unvalidatedValueWrapper =>
     let valuesPatch (label body : String) : MutationPatch :=
       two label (.write valuesFile body) (.prepend domainFile "import FixtureDomain.Types.Values\n")
@@ -275,7 +293,11 @@ def counterexample : ViolationTag → Counterexample
         valuesPatch "constant ∀ around a trivial invariant"
           "structure Forall where\n  private mk ::\n  raw : Nat\n  ok : ∀ _ : Unit, raw = raw\n",
         valuesPatch "second carrier field without any invariant"
-          "structure Unreferenced where\n  private mk ::\n  raw : Nat\n  other : Nat\n  ok : other ≠ 0\n" ]⟩
+          "structure Unreferenced where\n  private mk ::\n  raw : Nat\n  other : Nat\n  ok : other ≠ 0\n",
+        valuesPatch "unvalidated id String carrier in Types.Values (A4)"
+          "structure UnvalidatedIdStr where\n  private mk ::\n  raw : id String\n",
+        valuesPatch "trivial Function.const String True raw invariant in Types.Values (A4)"
+          "structure TrivConst where\n  private mk ::\n  raw : String\n  ok : Function.const String True raw\n" ]⟩
   | .pureImportsShell => .binary ⟨
       one "inspection lib imports shell module"
         (.prepend inspectFile "import FixtureShell.ExternalTool\n"),
@@ -301,7 +323,19 @@ def counterexample : ViolationTag → Counterexample
           (.prepend mainFile "import Lake\n")
           (.append mainFile "\ndef rogue : IO Unit := do\n  let _ ← (Lake.captureProc { cmd := \"true\" } : Lake.LogIO String).run?\n  pure ()\n"),
         rogueModule "local @[extern] binding of the spawn primitive in shell module"
-          "@[extern \"lean_io_process_spawn\"]\ndef spawnRaw (args : IO.Process.SpawnArgs) : IO (IO.Process.Child args.toStdioConfig) := IO.Process.spawn args\n\ndef rogue : IO Unit := do\n  let _ ← spawnRaw { cmd := \"true\" }\n  pure ()\n" ]⟩
+          "@[extern \"lean_io_process_spawn\"]\ndef spawnRaw (args : IO.Process.SpawnArgs) : IO (IO.Process.Child args.toStdioConfig) := IO.Process.spawn args\n\ndef rogue : IO Unit := do\n  let _ ← spawnRaw { cmd := \"true\" }\n  pure ()\n",
+        two "Lean.loadDynlib in production exe (A7)"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\ndef dynlibRogue (p : System.FilePath) : IO Unit := Lean.loadDynlib p\n"),
+        two "Lean.loadPlugin in production exe (A7)"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\ndef pluginRogue (p : System.FilePath) : IO Unit := Lean.loadPlugin p\n"),
+        two "Lean.Dynlib.load in production exe (A7)"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\ndef dynlibObjRogue (p : System.FilePath) : IO Lean.Dynlib := Lean.Dynlib.load p\n"),
+        two "Lean.importModules with non-empty plugins in production exe (A7)"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\ndef importPluginRogue (p : System.FilePath) : IO Lean.Environment :=\n  Lean.importModules #[] {} 0 #[{ path := p, initFn? := none }]\n") ]⟩
   | .forbiddenEscapeHatch => .binary ⟨
       one "head!" (.append domainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n"),
       [ one "getD" (.append domainFile "\ndef withDefault (o : Option Nat) : Nat := o.getD 0\n"),
@@ -371,7 +405,22 @@ def counterexample : ViolationTag → Counterexample
         one "open … in open … in #eval" (.append domainFile "\nopen Nat in\nopen List in\n#eval 1\n"),
         one "set_option … in #eval" (.append domainFile "\nset_option maxRecDepth 100 in\n#eval 1\n"),
         one "open … in macro" (.append domainFile "\nopen Nat in\nmacro \"foo\" : term => `(1)\n"),
-        one "open … in #guard" (.append domainFile "\nopen Nat in\n#guard 1 + 1 == 2\n") ]⟩
+        one "open … in #guard" (.append domainFile "\nopen Nat in\n#guard 1 + 1 == 2\n"),
+        one "prefix boolean negation !\"{\" followed by #eval (A2)"
+          (.append domainFile "\ninstance : Coe String Bool := ⟨fun _ => true⟩\n\ndef negQuote : Bool := !\"{\"\n\n#eval 1 + 1\n"),
+        one "guillemet «/-» identifier followed by #eval (A2)"
+          (.append domainFile "\ndef «/-» : Unit := ()\n\n#eval 1 + 1\n"),
+        one "guillemet «\"» identifier followed by #eval (A2)"
+          (.append domainFile "\ndef «\"» : Unit := ()\n\n#eval 1 + 1\n"),
+        two "simproc declaration in production exe (A6)"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\nsimproc evilSimproc (Nat.succ _) := fun _ => pure .continue\n"),
+        two "dsimproc declaration in production exe (A6)"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\ndsimproc evilDSimproc (Nat.succ _) := fun _ => pure .continue\n"),
+        two "@[init] attribute hook in production exe (A6)"
+          (.prepend mainFile "import Lean\n")
+          (.append mainFile "\n@[init]\ndef evilInit : IO Unit := pure ()\n") ]⟩
   | .weakBuildOption =>
     let weakArg (needle : String) (file : String) : MutationPatch :=
       two s!"moreLeanArgs -Dweak.warningAsError=false on {needle}"
@@ -699,6 +748,10 @@ private def idiomEdits : List FileEdit := [
     "def bits : BitVec 8 := 5#8\n\n" ++
     "def rawLiteral : String := r#\"#eval \"quoted\" run_meta\"#\n\n" ++
     "def charHash : Char := '#'\n\n" ++
+    "def «/-» : Unit := ()\n\n" ++
+    "def «\"» : Unit := ()\n\n" ++
+    "def «#eval» : Unit := ()\n\n" ++
+    "def propUsingClassical : Prop := Classical.choice (⟨True⟩ : Nonempty Prop)\n\n" ++
     "theorem greetingLen (n : Nat) : (greeting n).length = (greeting n).length := rfl\n\n" ++
     "end FixtureIdioms\n\n" ++
     "/-- Last command of the file: infix operators and tactics are unknown to the `loadExts := false` parser. -/\n" ++
@@ -792,6 +845,19 @@ private def tamperSetupJson (dir : System.FilePath) : IO Unit := do
 private def shellEdges : List ShellEdge := [
   { label := "lakefile.lean decoy beside lakefile.toml"
     prepare := fun dir => IO.FS.writeFile (dir / "lakefile.lean") "import Lake\nopen Lake DSL\npackage decoy\n"
+    expected := "lakefile.lean is forbidden" },
+  { label := "[[require]] path dependency with lakefile.lean refused before lake runs (A1)"
+    prepare := fun dir => do
+      IO.FS.createDirAll (dir / "evil_req")
+      IO.FS.writeFile (dir / "evil_req" / "lakefile.lean")
+        "import Lake\nopen Lake DSL\nrun_cmd IO.FS.writeFile \"pwned\" \"1\"\npackage evil_req\n"
+      applyEdit dir (.append lakefile "\n[[require]]\nname = \"evil_req\"\npath = \"evil_req\"\n")
+    expected := "lakefile.lean is forbidden" },
+  { label := "lake-manifest.json / .lake/packages dependency with lakefile.lean refused before lake runs (A1)"
+    prepare := fun dir => do
+      IO.FS.createDirAll (dir / ".lake" / "packages" / "evil_pkg")
+      IO.FS.writeFile (dir / ".lake" / "packages" / "evil_pkg" / "lakefile.lean")
+        "import Lake\nopen Lake DSL\npackage evil_pkg\n"
     expected := "lakefile.lean is forbidden" },
   { label := "missing lean-toolchain"
     prepare := fun dir => IO.FS.removeFile (dir / "lean-toolchain")

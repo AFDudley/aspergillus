@@ -366,6 +366,226 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
   | some _ =>
     throw (mkRefusal "build-graph: " "[exophial] in lakefile.toml must be a TOML table" remedy)
 
+private def resolveDepPath (baseDir : System.FilePath) (raw : String) : System.FilePath :=
+  let t := raw.trimAscii.toString
+  let p := System.FilePath.mk t
+  if p.isAbsolute || t.startsWith "/" then p else baseDir / p
+
+private def rejectLakefileLeanInDir (dir : System.FilePath) (label : String)
+    (remedy : NonEmptyText) : ShellM Unit := do
+  let lf := dir / "lakefile.lean"
+  match ← probePathShell "build-graph: " remedy lf with
+  | .absent => pure ()
+  | .regularFile | .directory | .symlink | .other =>
+    throw (mkRefusal "build-graph: "
+      s!"lakefile.lean is forbidden (Lake executes arbitrary Lean code in lakefile.lean) in {label} ({dir})"
+      (NonEmptyText.ofLiteral "delete lakefile.lean and declare the build graph solely in lakefile.toml"))
+
+private def collectTomlRequireDirs (pkgDir : System.FilePath) (tbl : Lake.Toml.Table)
+    (pkgsDir : System.FilePath) (remedy : NonEmptyText) : ShellM (List System.FilePath) := do
+  match tbl.find? `require with
+  | none => return []
+  | some (.array _ items) =>
+    let mut dirs : List System.FilePath := []
+    for item in items do
+      match item with
+      | .table _ rtbl =>
+        let subDirOpt : Option String ←
+          match rtbl.find? `subDir with
+          | none => pure none
+          | some (.string _ s) =>
+            let t := s.trimAscii.toString
+            pure (if t.isEmpty then none else some t)
+          | some _ =>
+            throw (mkRefusal "build-graph: " "[[require]].subDir in lakefile.toml must be a string" remedy)
+        match rtbl.find? `path with
+        | some (.string _ rawPath) =>
+          let dp := resolveDepPath pkgDir rawPath
+          dirs := dp :: dirs
+          match subDirOpt with
+          | some sd => dirs := (dp / sd) :: dirs
+          | none => pure ()
+        | some _ =>
+          throw (mkRefusal "build-graph: " "[[require]].path in lakefile.toml must be a string" remedy)
+        | none => pure ()
+        match rtbl.find? `name with
+        | some (.string _ nm) =>
+          let t := nm.trimAscii.toString
+          if !t.isEmpty then
+            let dp := pkgsDir / t
+            dirs := dp :: dirs
+            match subDirOpt with
+            | some sd => dirs := (dp / sd) :: dirs
+            | none => pure ()
+        | _ => pure ()
+      | _ =>
+        throw (mkRefusal "build-graph: " "[[require]] entry in lakefile.toml must be a table" remedy)
+    return dirs.reverse
+  | some _ =>
+    throw (mkRefusal "build-graph: " "require in lakefile.toml must be an array of tables" remedy)
+
+private def collectManifestDepDirs (pkgDir : System.FilePath) (remedy : NonEmptyText) :
+    ShellM (List System.FilePath × Option System.FilePath) := do
+  let manifestPath := pkgDir / "lake-manifest.json"
+  match ← probePathShell "build-graph: " remedy manifestPath with
+  | .absent => return ([], none)
+  | .directory | .symlink | .other =>
+    throw (mkRefusal "build-graph: "
+      s!"lake-manifest.json is not a regular file in {pkgDir}"
+      remedy)
+  | .regularFile =>
+    let txt ← tryShellIO "build-graph: " remedy (IO.FS.readFile manifestPath)
+    match Json.parse txt with
+    | .error e =>
+      throw (mkRefusal "build-graph: " s!"malformed JSON in {manifestPath}: {e}" remedy)
+    | .ok (.obj obj) =>
+      let pkgsDirRel : String :=
+        match obj.get? "packagesDir" with
+        | some (.str s) =>
+          let t := s.trimAscii.toString
+          if t.isEmpty then ".lake/packages" else t
+        | _ => ".lake/packages"
+      let pkgsDir := resolveDepPath pkgDir pkgsDirRel
+      let mut dirs : List System.FilePath := []
+      match obj.get? "packages" with
+      | none => pure ()
+      | some (.arr ps) =>
+        for entry in ps do
+          match entry with
+          | .obj pobj =>
+            let pkgName : String :=
+              match pobj.get? "name" with
+              | some (.str s) => s.trimAscii.toString
+              | _ => "<unnamed>"
+            match pobj.get? "configFile" with
+            | some (.str cf) =>
+              let t := cf.trimAscii.toString
+              if !t.isEmpty && t != "lakefile.toml" then
+                throw (mkRefusal "build-graph: "
+                  s!"lakefile.lean is forbidden: {manifestPath} declares non-TOML configFile '{t}' for package '{pkgName}'"
+                  (NonEmptyText.ofLiteral "delete lakefile.lean and declare all packages solely via lakefile.toml"))
+            | _ => pure ()
+            let pkgType : String :=
+              match pobj.get? "type" with
+              | some (.str s) => s.trimAscii.toString
+              | _ => ""
+            let baseDir : System.FilePath :=
+              if pkgType == "path" then
+                match pobj.get? "dir" with
+                | some (.str d) => resolveDepPath pkgDir d
+                | _ => pkgsDir / pkgName
+              else
+                pkgsDir / pkgName
+            dirs := baseDir :: dirs
+            match pobj.get? "subDir" with
+            | some (.str sd) =>
+              let t := sd.trimAscii.toString
+              if !t.isEmpty then
+                dirs := (baseDir / t) :: dirs
+            | _ => pure ()
+          | _ =>
+            throw (mkRefusal "build-graph: "
+              s!"non-object entry in 'packages' array of {manifestPath}"
+              remedy)
+      | some _ =>
+        throw (mkRefusal "build-graph: "
+          s!"'packages' field in {manifestPath} must be a JSON array"
+          remedy)
+      return (dirs.reverse, some pkgsDir)
+    | .ok _ =>
+      throw (mkRefusal "build-graph: " s!"non-object JSON in {manifestPath}" remedy)
+
+private def listPackageSubdirsIfPresent (dir : System.FilePath) (remedy : NonEmptyText) :
+    ShellM (List System.FilePath) := do
+  match ← probePathShell "build-graph: " remedy dir with
+  | .absent | .regularFile | .other => return []
+  | .directory =>
+    let entries ← tryShellIO "build-graph: " remedy dir.readDir
+    return entries.toList.map (·.path)
+  | .symlink =>
+    match ← dir.metadata.toBaseIO with
+    | .ok md =>
+      if md.type == .dir then
+        let entries ← tryShellIO "build-graph: " remedy dir.readDir
+        return entries.toList.map (·.path)
+      else return []
+    | .error (.noFileOrDirectory ..) | .error (.inappropriateType ..) => return []
+    | .error e =>
+      throw (mkRefusal "build-graph: " s!"cannot stat package directory {dir}: {e}" remedy)
+
+/-- Fail-closed recursive check rejecting `lakefile.lean` in the root repo, every `[[require]]`
+    dependency (path or named), every package listed in `lake-manifest.json`, and every entry
+    under `packagesDir` / `.lake/packages` BEFORE any `lake` subprocess is ever spawned. -/
+private def checkNoLakefileLeanInDeps (root : System.FilePath) (rootTbl : Lake.Toml.Table)
+    (rootPkgsDir : System.FilePath) (remedy : NonEmptyText) : ShellM Unit := do
+  let visitedRef ← IO.mkRef ({} : Std.HashSet String)
+  let rec inspectPkg (rem : Nat) (isRoot : Bool) (pkgDir : System.FilePath)
+      (preloadedTbl? : Option Lake.Toml.Table) (preloadedPkgsDir? : Option System.FilePath) :
+      ShellM Unit := do
+    match rem with
+    | 0 =>
+      throw (mkRefusal "build-graph: "
+        s!"dependency package nesting depth exceeded while inspecting '{pkgDir}' for forbidden lakefile.lean"
+        remedy)
+    | rem' + 1 =>
+      let canonKey : String ← match ← (IO.FS.realPath pkgDir).toBaseIO with
+        | .ok rp => pure rp.toString
+        | .error _ => pure pkgDir.toString
+      let visited ← visitedRef.get
+      if visited.contains canonKey then
+        return ()
+      visitedRef.set (visited.insert canonKey)
+      rejectLakefileLeanInDir pkgDir (if isRoot then "repository root" else "dependency package") remedy
+      let (tbl?, pkgsDir) ←
+        match preloadedTbl? with
+        | some t =>
+          let pd := match preloadedPkgsDir? with
+            | some d => d
+            | none => pkgDir / ".lake" / "packages"
+          pure (some t, pd)
+        | none =>
+          let depTomlPath := pkgDir / "lakefile.toml"
+          match ← probePathShell "build-graph: " remedy depTomlPath with
+          | .regularFile =>
+            let txt ← tryShellIO "build-graph: " remedy (IO.FS.readFile depTomlPath)
+            let ictx := Lean.Parser.mkInputContext txt depTomlPath.toString
+            let t ← match ← (Lake.Toml.loadToml ictx).toIO' with
+              | .ok parsed => pure parsed
+              | .error msgLog =>
+                let msgs ← msgLog.toList.mapM (fun m => m.toString)
+                throw (mkRefusal "build-graph: "
+                  s!"malformed TOML in dependency {depTomlPath}: {String.intercalate "; " msgs}"
+                  remedy)
+            let pdStr :=
+              match (t.tryDecodeD `packagesDir ".lake/packages").run #[] with
+              | .ok s _ =>
+                let tr := s.trimAscii.toString
+                if tr.isEmpty then ".lake/packages" else tr
+              | .error e _ => nomatch e
+            pure (some t, resolveDepPath pkgDir pdStr)
+          | .absent | .directory | .symlink | .other =>
+            pure (none, pkgDir / ".lake" / "packages")
+      let reqDirs ← match tbl? with
+        | some t => collectTomlRequireDirs pkgDir t pkgsDir remedy
+        | none => pure []
+      let (manifestDirs, manifestPkgsDir?) ← collectManifestDepDirs pkgDir remedy
+      let defaultPkgsDir := pkgDir / ".lake" / "packages"
+      let mut scanRoots : List System.FilePath := [pkgsDir]
+      match manifestPkgsDir? with
+      | some mpd =>
+        if !scanRoots.contains mpd then scanRoots := mpd :: scanRoots
+      | none => pure ()
+      if !scanRoots.contains defaultPkgsDir then
+        scanRoots := defaultPkgsDir :: scanRoots
+      let mut pkgDirEntries : List System.FilePath := []
+      for sr in scanRoots do
+        let ents ← listPackageSubdirsIfPresent sr remedy
+        pkgDirEntries := pkgDirEntries ++ ents
+      let nextDirs := reqDirs ++ manifestDirs ++ pkgDirEntries
+      for dep in nextDirs do
+        inspectPkg rem' false dep none none
+  inspectPkg 32 true root (some rootTbl) (some rootPkgsDir)
+
 private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBuildGraph) := do
   let root := System.FilePath.mk repo.path.raw
   let lakefilePath := root / "lakefile.toml"
@@ -413,6 +633,10 @@ private def discoverBuildGraph (repo : TargetRepo) : ShellM (Option DiscoveredBu
       | .error e _ => nomatch e
     if !pkgErrs.isEmpty then
       throw (mkRefusal "build-graph: " (formatTomlDecodeErrors "package" pkgErrs) lakeRemedy)
+
+    -- Refuse `lakefile.lean` in every `[[require]]` / `lake-manifest.json` / `packagesDir`
+    -- dependency BEFORE any `lake` subprocess can be invoked.
+    checkNoLakefileLeanInDeps root tbl (resolveDepPath root pkgCfg.packagesDir.toString) lakeRemedy
 
     let packageName : PackageName ←
       if pkgNameStr.isEmpty then pure .unnamed
