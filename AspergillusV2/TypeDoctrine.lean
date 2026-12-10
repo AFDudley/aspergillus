@@ -71,6 +71,11 @@ inductive ViolationTag where
   | budgetOverrideInSource
   | unanchoredEmitter
   | deadParallelSurface
+  -- Test-suite doctrine classes (`INV-TEST-01..07`, Lean `INV-LIFT-01`), detected by `AspergillusV2.TestDoctrine`.
+  | testBypassesHarness
+  | pureLogicInRuntimeTest
+  | duplicateViolationWitness
+  | subsumedByKernelProof
   deriving Repr, BEq, DecidableEq
 
 namespace ViolationTag
@@ -104,6 +109,10 @@ def code : ViolationTag → String
   | .budgetOverrideInSource          => "budgetOverrideInSource"
   | .unanchoredEmitter               => "unanchoredEmitter"
   | .deadParallelSurface             => "deadParallelSurface"
+  | .testBypassesHarness             => "testBypassesHarness"
+  | .pureLogicInRuntimeTest          => "pureLogicInRuntimeTest"
+  | .duplicateViolationWitness       => "duplicateViolationWitness"
+  | .subsumedByKernelProof           => "subsumedByKernelProof"
 
 def all : List ViolationTag := [
   .sorryInDeclaration,
@@ -133,7 +142,11 @@ def all : List ViolationTag := [
   .stringSplicedCodegen,
   .budgetOverrideInSource,
   .unanchoredEmitter,
-  .deadParallelSurface
+  .deadParallelSurface,
+  .testBypassesHarness,
+  .pureLogicInRuntimeTest,
+  .duplicateViolationWitness,
+  .subsumedByKernelProof
 ]
 
 theorem mem_all (t : ViolationTag) : t ∈ all := by cases t <;> simp [all]
@@ -170,6 +183,9 @@ def mkViol (tag : ViolationTag) (target : String) (detail : String) : ViolationK
     detail := match NonEmptyText.parse detail with
       | .ok ne => ne
       | .error _ => NonEmptyText.prependLiteral "violation: " detail }
+
+@[simp] theorem mkViol_tag (tag : ViolationTag) (target detail : String) :
+    (mkViol tag target detail).tag = tag := rfl
 
 /-- One decoded Lean option key/value pair from Lake's TOML config. -/
 structure DecodedLeanOption where
@@ -244,9 +260,11 @@ structure BuildGraphSnapshot where
   externLibs         : List NonEmptyText := []
   chartModule        : OptionalModuleName := .none
   trampolineModule   : OptionalModuleName := .none
-  metaLib            : PackageName := .unnamed
-  testLib            : PackageName := .unnamed
-  emitterLibs        : List NonEmptyText := []
+  metaLib                     : PackageName := .unnamed
+  testLib                     : PackageName := .unnamed
+  emitterLibs                 : List NonEmptyText := []
+  testHarnessModule           : OptionalModuleName := .none
+  canonicalCounterexampleDecl : OptionalModuleName := .none
   deriving Repr, BEq
 
 /-- Resolved architectural classification computed from `BuildGraphSnapshot` and `Lean.Environment`. -/
@@ -355,7 +373,7 @@ private def checkForbiddenPrecompile (scope : String) (mode : PrecompileMode) : 
     [mkViol .weakBuildOption scope
       "forbidden `precompileModules`/`precompileLibrary`/`precompileImports = true` (loads compiled native code during elaboration; INV-ARCH-02/08)"]
 
-private def rootsOverlap (a b : String) : Bool :=
+def rootsOverlap (a b : String) : Bool :=
   a == b || a.startsWith (b ++ ".") || b.startsWith (a ++ ".")
 
 /-- Check all Lake-decoded package and target build options against the closed safe option
@@ -665,6 +683,147 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
     mkViol .invalidBuildGraph f.raw
       "orphan .lean source file does not belong to any declared target or testDriver tree"
   pkgReq ++ libOptViols ++ exeOptViols ++ externLibViols ++ tdViols ++ roleViols ++ noLibViols ++ overlapViols ++ orphanViols
+
+private theorem nonEmptyText_beq_self (a : NonEmptyText) : (a == a) = true :=
+  beq_self_eq_true a.raw
+
+private theorem nonEmptyText_beq_eq_false {a b : NonEmptyText} (h : a ≠ b) : (a == b) = false := by
+  change (a.raw == b.raw) = false
+  apply beq_eq_false_iff_ne.mpr
+  intro hr
+  apply h
+  cases a; cases b; cases hr; rfl
+
+/-- Every `BuildGraphSnapshot` whose `[exophial].metaLib` names an undeclared library
+    produces an `.invalidBuildGraph` violation. -/
+theorem checkBuildGraphSnapshot_unknown_metaLib (snap : BuildGraphSnapshot) (nm : NonEmptyText)
+    (hMeta : snap.metaLib = .named nm)
+    (hMissing : ∀ l ∈ snap.libs, l.name.raw ≠ nm.raw) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
+  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
+      s!"[exophial].metaLib '{nm.raw}' is not a declared [[lean_lib]]", ?_, rfl⟩
+  simp only [checkBuildGraphSnapshot, List.mem_append]
+  left; left; left; right
+  left; left; left; left; left; left; left; left; left; left; right
+  simp [hMeta]
+  exact hMissing
+
+/-- Every `BuildGraphSnapshot` whose `[exophial].testLib` names an undeclared library
+    produces an `.invalidBuildGraph` violation. -/
+theorem checkBuildGraphSnapshot_unknown_testLib (snap : BuildGraphSnapshot) (nm : NonEmptyText)
+    (hTest : snap.testLib = .named nm)
+    (hMissing : ∀ l ∈ snap.libs, l.name.raw ≠ nm.raw) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
+  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
+      s!"[exophial].testLib '{nm.raw}' is not a declared [[lean_lib]]", ?_, rfl⟩
+  simp only [checkBuildGraphSnapshot, List.mem_append]
+  left; left; left; right
+  left; left; left; left; left; left; left; left; left; right
+  simp [hTest]
+  exact hMissing
+
+/-- Every `BuildGraphSnapshot` where `[exophial].metaLib` collides with `[exophial].shellLib`
+    produces an `.invalidBuildGraph` violation. -/
+theorem checkBuildGraphSnapshot_metaLib_eq_shellLib (snap : BuildGraphSnapshot) (nm : NonEmptyText)
+    (hMeta : snap.metaLib = .named nm) (hShell : snap.shellLib = .named nm) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
+  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
+      s!"[exophial].metaLib and shellLib cannot both be '{nm.raw}'", ?_, rfl⟩
+  simp only [checkBuildGraphSnapshot, List.mem_append]
+  left; left; left; right
+  left; left; left; left; left; right
+  simp [hMeta, hShell, nonEmptyText_beq_self]
+
+/-- Every `BuildGraphSnapshot` where `[exophial].testLib` collides with `[exophial].metaLib`
+    produces an `.invalidBuildGraph` violation. -/
+theorem checkBuildGraphSnapshot_testLib_eq_metaLib (snap : BuildGraphSnapshot) (nm : NonEmptyText)
+    (hMeta : snap.metaLib = .named nm) (hTest : snap.testLib = .named nm) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
+  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
+      s!"[exophial].metaLib and testLib cannot both be '{nm.raw}'", ?_, rfl⟩
+  simp only [checkBuildGraphSnapshot, List.mem_append]
+  left; left; left; right
+  left; left; left; left; right
+  simp [hMeta, hTest, nonEmptyText_beq_self]
+
+/-- Every `BuildGraphSnapshot` where `[exophial].testLib` collides with `testDriver`
+    produces an `.invalidBuildGraph` violation. -/
+theorem checkBuildGraphSnapshot_testLib_eq_testDriver (snap : BuildGraphSnapshot) (nm : NonEmptyText)
+    (hTest : snap.testLib = .named nm) (hTd : snap.testDriver = .named nm) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
+  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
+      s!"[exophial].testLib and testDriver cannot both be '{nm.raw}'", ?_, rfl⟩
+  simp only [checkBuildGraphSnapshot, List.mem_append]
+  left; left; left; right
+  left; right
+  simp [hTest, hTd, nonEmptyText_beq_self]
+
+/-- Every `BuildGraphSnapshot` where a `metaLib` root overlaps any other library's root
+    produces an `.invalidBuildGraph` violation. -/
+theorem checkBuildGraphSnapshot_metaLib_root_overlap (snap : BuildGraphSnapshot)
+    (ml ol : LibTargetSnapshot) (r or_ : NonEmptyText)
+    (hMl : ml ∈ snap.libs) (hOl : ol ∈ snap.libs)
+    (hMeta : snap.metaLib = .named ml.name) (hNotShell : snap.shellLib ≠ .named ml.name)
+    (hDiff : ol.name ≠ ml.name) (hr : r ∈ ml.roots) (hor : or_ ∈ ol.roots)
+    (hOv : rootsOverlap r.raw or_.raw = true) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
+  refine ⟨mkViol .invalidBuildGraph ml.name.raw
+      s!"overlappingLibRoots: metaLib '{ml.name.raw}' root '{r.raw}' overlaps library '{ol.name.raw}' root '{or_.raw}' (INV-ARCH-02/03/08)",
+      ?_, rfl⟩
+  have hNotShellBool : (match snap.shellLib with | .named s => ml.name == s | .unnamed => false) = false := by
+    cases hs : snap.shellLib with
+    | unnamed => rfl
+    | named s =>
+      exact nonEmptyText_beq_eq_false (fun hEq => hNotShell (by rw [hs, hEq]))
+  have hOlNe : (ol.name != ml.name) = true := by
+    change !(ol.name == ml.name) = true
+    rw [nonEmptyText_beq_eq_false hDiff]; rfl
+  simp only [checkBuildGraphSnapshot, List.mem_append, List.mem_flatMap, List.mem_filter,
+    List.mem_filterMap]
+  left; right
+  left; left; right
+  refine ⟨ml, ⟨hMl, ?_⟩, ?_⟩
+  · simp [hMeta, nonEmptyText_beq_self, hNotShellBool]
+  · left
+    exact ⟨ol, ⟨hOl, hOlNe⟩, r, hr, or_, hor, by simp [hOv]⟩
+
+/-- Every `BuildGraphSnapshot` where a `testLib` root overlaps any production library's root
+    produces an `.invalidBuildGraph` violation. -/
+theorem checkBuildGraphSnapshot_testLib_root_overlap (snap : BuildGraphSnapshot)
+    (tl pl : LibTargetSnapshot) (r pr : NonEmptyText)
+    (hTl : tl ∈ snap.libs) (hPl : pl ∈ snap.libs)
+    (hTest : snap.testLib = .named tl.name)
+    (hTlNotShell : snap.shellLib ≠ .named tl.name)
+    (hTlNotMeta : snap.metaLib ≠ .named tl.name)
+    (hPlNotMeta : snap.metaLib ≠ .named pl.name)
+    (hPlNotTest : snap.testLib ≠ .named pl.name)
+    (hr : r ∈ tl.roots) (hpr : pr ∈ pl.roots)
+    (hOv : rootsOverlap r.raw pr.raw = true) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
+  refine ⟨mkViol .invalidBuildGraph tl.name.raw
+      s!"overlappingLibRoots: testLib '{tl.name.raw}' root '{r.raw}' overlaps production library '{pl.name.raw}' root '{pr.raw}' (INV-ARCH-02/03/08)",
+      ?_, rfl⟩
+  have hPkgNe : ∀ (p : PackageName) (x : NonEmptyText), p ≠ .named x →
+      (match p with | .named s => x == s | .unnamed => false) = false := by
+    intro p x h
+    cases p with
+    | unnamed => rfl
+    | named s => exact nonEmptyText_beq_eq_false (fun hEq => h (by rw [hEq]))
+  have hTlShell := hPkgNe snap.shellLib tl.name hTlNotShell
+  have hTlMeta := hPkgNe snap.metaLib tl.name hTlNotMeta
+  have hPlMeta := hPkgNe snap.metaLib pl.name hPlNotMeta
+  have hPlTest := hPkgNe snap.testLib pl.name hPlNotTest
+  simp only [checkBuildGraphSnapshot, List.mem_append, List.mem_flatMap, List.mem_filter,
+    List.mem_filterMap]
+  left; right
+  left; right
+  refine ⟨tl, ⟨hTl, ?_⟩, ?_⟩
+  · simp [hTest, nonEmptyText_beq_self, hTlShell, hTlMeta]
+  · left
+    refine ⟨pl, ?_, r, hr, pr, hpr, by simp [hOv]⟩
+    cases _hPlShell : (match snap.shellLib with | .named s => pl.name == s | .unnamed => false)
+    · left; exact ⟨hPl, by simp [hPlMeta, hPlTest]⟩
+    · right; exact ⟨hPl, rfl⟩
 
 /-! ### Section 2: Module Graph Resolution & FCIS Import Enforcement -/
 

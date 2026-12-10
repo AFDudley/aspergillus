@@ -9,6 +9,7 @@ import AspergillusV2.ProofQuality
 import AspergillusV2.MetaDoctrine
 import AspergillusV2.SurfaceDoctrine
 import AspergillusV2.SourceDoctrine
+import AspergillusV2.TestDoctrine
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Domain
 
@@ -438,26 +439,30 @@ private def verifyModulesFreshAndOptions (ops : DoctrineOps)
         oleanRemedy)
 
 private structure DecodedExophialSection where
-  inspectionLib    : PackageName
-  shellLib         : PackageName
-  metaLib          : PackageName
-  testLib          : PackageName
-  emitterLibs      : List NonEmptyText
-  chartModule      : OptionalModuleName
-  trampolineModule : OptionalModuleName
+  inspectionLib               : PackageName
+  shellLib                    : PackageName
+  metaLib                     : PackageName
+  testLib                     : PackageName
+  emitterLibs                 : List NonEmptyText
+  chartModule                 : OptionalModuleName
+  trampolineModule            : OptionalModuleName
+  testHarnessModule           : OptionalModuleName
+  canonicalCounterexampleDecl : OptionalModuleName
 
 private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText) :
     DoctrineM DecodedExophialSection := do
   match tbl.find? `exophial with
   | none =>
     return {
-      inspectionLib    := .unnamed
-      shellLib         := .unnamed
-      metaLib          := .unnamed
-      testLib          := .unnamed
-      emitterLibs      := []
-      chartModule      := .none
-      trampolineModule := .none
+      inspectionLib               := .unnamed
+      shellLib                    := .unnamed
+      metaLib                     := .unnamed
+      testLib                     := .unnamed
+      emitterLibs                 := []
+      chartModule                 := .none
+      trampolineModule            := .none
+      testHarnessModule           := .none
+      canonicalCounterexampleDecl := .none
     }
   | some (.table _ etbl) =>
     let mut insp : PackageName := .unnamed
@@ -467,6 +472,8 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
     let mut emitters : List NonEmptyText := []
     let mut chartMod : OptionalModuleName := .none
     let mut trampMod : OptionalModuleName := .none
+    let mut harnessMod : OptionalModuleName := .none
+    let mut canonDecl : OptionalModuleName := .none
     for (k, v) in etbl.items do
       match k.toString, v with
       | "inspectionLib", .string _ s =>
@@ -493,18 +500,26 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
       | "trampolineModule", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
         trampMod := .some ne
+      | "testHarnessModule", .string _ s =>
+        let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
+        harnessMod := .some ne
+      | "canonicalCounterexampleDecl", .string _ s =>
+        let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
+        canonDecl := .some ne
       | key, _ =>
         throw (mkRefusal "build-graph: "
           s!"invalid or unknown key '{key}' in [exophial] section of lakefile.toml"
           remedy)
     return {
-      inspectionLib    := insp
-      shellLib         := shell
-      metaLib          := metaLibName
-      testLib          := testLibName
-      emitterLibs      := emitters
-      chartModule      := chartMod
-      trampolineModule := trampMod
+      inspectionLib               := insp
+      shellLib                    := shell
+      metaLib                     := metaLibName
+      testLib                     := testLibName
+      emitterLibs                 := emitters
+      chartModule                 := chartMod
+      trampolineModule            := trampMod
+      testHarnessModule           := harnessMod
+      canonicalCounterexampleDecl := canonDecl
     }
   | some _ =>
     throw (mkRefusal "build-graph: " "[exophial] in lakefile.toml must be a TOML table" remedy)
@@ -1336,9 +1351,11 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       externLibs         := externLibs
       chartModule        := exophialSec.chartModule
       trampolineModule   := exophialSec.trampolineModule
-      metaLib            := metaLib
-      testLib            := testLib
-      emitterLibs        := emitterLibs
+      metaLib                     := metaLib
+      testLib                     := testLib
+      emitterLibs                 := emitterLibs
+      testHarnessModule           := exophialSec.testHarnessModule
+      canonicalCounterexampleDecl := exophialSec.canonicalCounterexampleDecl
     }
     return some {
       snapshot       := snap
@@ -1406,10 +1423,13 @@ private def discoverLeanSysroot (ops : DoctrineOps) (root : System.FilePath)
     canonical `sysroot / "lib" / "lean"` AND has NO shadowing entry in any workspace or dependency
     `oleanDir`. Eliminates all `Std.Data.*` / `Batteries.*` prefix-guessing heuristics. -/
 private def computeSysrootModules (env : Lean.Environment) (canonSysrootLib : System.FilePath)
-    (nonSysrootOleanDirs : List System.FilePath) (remedy : NonEmptyText) :
+    (nonSysrootOleanDirs : List System.FilePath) (remedy : NonEmptyText)
+    (knownSysroot : Std.HashSet Lean.Name := {}) :
     DoctrineM (Std.HashSet Lean.Name) := do
-  let mut sysMods : Std.HashSet Lean.Name := {}
+  let mut sysMods : Std.HashSet Lean.Name := knownSysroot
   for mn in env.header.moduleNames do
+    if sysMods.contains mn then
+      continue
     if ← probeMetadataType "lean-env: " "sysroot .olean" remedy
         (moduleArtifactPath canonSysrootLib mn.toString ".olean") .file then
       let mut shadowed := false
@@ -1571,10 +1591,97 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let evalViols := prodSourceFacts.flatten ++ metaSourceFacts.flatten
   let proofQualityViols := AspergillusV2.ProofQuality.checkProofQuality env bg.pureModules
 
+  -- Test-suite doctrine inspection (`AspergillusV2.TestDoctrine`, `INV-TEST-01..07`, `INV-LIFT-01`).
+  -- Loaded in a separate `Lean.importModules ... (loadExts := false)` environment so test modules
+  -- NEVER mix into `pureModules` / `shellAndExeModules` (`INV-TEST-02`).
+  let declaredTestLibMods : List NonEmptyText :=
+    match disc.snapshot.testLib with
+    | .unnamed => []
+    | .named tl => (disc.snapshot.libs.filter fun l => l.name == tl).flatMap (·.modules)
+  let declaredTestDriverMods : List NonEmptyText :=
+    match disc.snapshot.testDriver with
+    | .unnamed => []
+    | .named td =>
+      (disc.snapshot.exes.filter fun e => e.name == td).flatMap fun e => e.root :: e.modules
+  let declaredTestSeeds := dedupNonEmpty (declaredTestLibMods ++ declaredTestDriverMods)
+  let testDoctrineExplicit :=
+    disc.snapshot.testHarnessModule != .none || disc.snapshot.canonicalCounterexampleDecl != .none
+  let harnessMods : List NonEmptyText :=
+    match disc.snapshot.testHarnessModule with
+    | .some hm => [hm]
+    | .none    => []
+  let testDoctrineViols ← do
+    if declaredTestSeeds.isEmpty then
+      if testDoctrineExplicit then
+        pure [mkViol .invalidBuildGraph "lakefile.toml"
+          "[exophial].testHarnessModule / canonicalCounterexampleDecl requires a declared testDriver or testLib"]
+      else
+        pure []
+    else
+      let mut presentTestSeeds : List NonEmptyText := []
+      for m in declaredTestSeeds do
+        if (← probePathM "olean: " oleanRemedy (moduleArtifactPath oleanDir m.raw ".olean")) == .regularFile then
+          presentTestSeeds := m :: presentTestSeeds
+      presentTestSeeds := presentTestSeeds.reverse
+      let seedsToInspect : List NonEmptyText ←
+        if testDoctrineExplicit then
+          verifyModulesFreshAndOptions ops repoRoot irDir oleanDir [oleanDir] declaredTestSeeds
+            " on test target(s)" oleanRemedy
+          pure declaredTestSeeds
+        else
+          pure presentTestSeeds
+      if seedsToInspect.isEmpty then
+        pure []
+      else
+        -- Exclude production `[[lean_exe]]` modules (`exeModsList`) AND any module that transitively
+        -- imports them (e.g. a broken pure module already flagged with `pureImportsShell` for
+        -- importing `Main`) so production `Main.main` never collides with `Tests.Main.main`.
+        let mut reachesExe : Std.HashSet String := exeModSet
+        for (mn, md) in env.header.moduleNames.zip env.header.moduleData do
+          if md.imports.any fun imp => reachesExe.contains imp.module.toString then
+            reachesExe := reachesExe.insert mn.toString
+        let localLibMods :=
+          (dedupNonEmpty (bg.pureModules ++ shellModsList)).filter fun m =>
+            !reachesExe.contains m.raw
+        let testImportMods := dedupNonEmpty (localLibMods ++ seedsToInspect)
+        let testEnv ← liftIOExcept "lean-env: " envRemedy (do
+          try
+            Lean.searchPathRef.set searchPath
+            let imports := (testImportMods.map fun m => { module := m.raw.toName : Lean.Import }).toArray
+            let e ← Lean.importModules imports {} (loadExts := false)
+            return .ok e
+          catch e =>
+            return .error s!"Lean.importModules failed during TestDoctrine inspection: {e}")
+        let testSysrootMods ← computeSysrootModules testEnv canonSysrootLib nonSysrootOleanDirs envRemedy sysrootModules
+        let localLibModSet : Std.HashSet String :=
+          localLibMods.foldl (fun s m => s.insert m.raw) {}
+        let mut discoveredTestMods : List NonEmptyText := seedsToInspect
+        for mn in testEnv.header.moduleNames do
+          let ms := mn.toString
+          if !testSysrootMods.contains mn && !localLibModSet.contains ms then
+            if (← probePathM "olean: " oleanRemedy (moduleArtifactPath oleanDir ms ".olean")) == .regularFile then
+              if let .ok ne := NonEmptyText.parse ms then
+                discoveredTestMods := ne :: discoveredTestMods
+        let testMods := dedupNonEmpty discoveredTestMods.reverse
+        let findings := AspergillusV2.TestDoctrine.checkTestDoctrine
+          testEnv
+          testSysrootMods
+          testMods
+          bg.pureModules
+          bg.shellAndExeModules
+          harnessMods
+          localLibMods
+          disc.snapshot.canonicalCounterexampleDecl
+        pure (findings.map (·.toViolationWithTags
+          .testBypassesHarness
+          .pureLogicInRuntimeTest
+          .duplicateViolationWitness
+          .subsumedByKernelProof))
+
   let allViolations :=
     bg.violations ++ shellProcViols ++ shellRegionViols ++ prodSafetyViols ++
     metaCodegenViols ++ emitterViols ++ deadSurfaceViols ++ evalViols ++
-    conceptViols ++ rep.violations ++ proofQualityViols
+    conceptViols ++ rep.violations ++ proofQualityViols ++ testDoctrineViols
 
   if !allViolations.isEmpty then
     return .violations allViolations

@@ -461,10 +461,25 @@ def isDirectSubprocessConst (nm : Name) : Bool :=
   s == "IO.Process.run" ||
   s.startsWith "IO.Process.Child."
 
+/-- True iff `ty` is a pure (non-IO) capability-bundle constructor returning a type declared inside
+    `harnessSet` (e.g., `mkHarnessOps : AspergillusV2Shell.TestHarness.HarnessOps`), allowing a
+    test driver to wire `IO.Process.*` into an `IO.Process`-free shared test harness exactly once
+    at the capability-injection boundary while still refusing every direct subprocess call from
+    runtime test actions. -/
+private def isHarnessCapabilityAdapter (env : Environment)
+    (constMap : Std.HashMap Name ConstantInfo)
+    (harnessSet : Std.HashSet String) (ty : Expr) : Bool :=
+  if harnessSet.isEmpty || isRuntimeIOTestType constMap ty then false
+  else
+    match (unfoldTypeHead constMap (returnTypeOf ty)).getAppFn with
+    | .const tyName _ => isInModSet env harnessSet tyName
+    | _               => false
+
 /-- Enforce test harness confinement (`INV-TEST-03`): every non-internal `defnInfo` in
     `testModules` outside `harnessModules` must route subprocess execution through `harnessModules`
     rather than calling `IO.Process.output`, `IO.Process.spawn`, `IO.Process.run`, or
-    `IO.Process.Child.*` directly. -/
+    `IO.Process.Child.*` directly (except a pure capability-bundle adapter returning a type
+    declared in `harnessModules`). -/
 def checkTestHarnessConfinement
     (env : Environment)
     (sysrootModules : Std.HashSet Name)
@@ -473,6 +488,7 @@ def checkTestHarnessConfinement
   match testModules with
   | [] => []
   | _ :: _ =>
+    let constMap := envConstMap env
     let testSet := toModuleSet testModules
     let harnessSet := toModuleSet harnessModules
     let matchAuxSet := collectMatchAuxSet env testSet
@@ -481,18 +497,20 @@ def checkTestHarnessConfinement
       else
         match ci with
         | .defnInfo dv =>
-          let directUsed : NameSet :=
-            (definitionBodies env matchAuxSet nm dv).foldl (init := dv.type.getUsedConstantsAsSet) fun s body =>
-              body.getUsedConstantsAsSet.foldl (fun s2 c => s2.insert c) s
-          let hits : List Name :=
-            directUsed.foldl (init := []) fun hs c =>
-              if isDirectSubprocessConst c then c :: hs else hs
-          let sortedHits := (hits.map (·.toString)).mergeSort (· ≤ ·) |>.eraseDups
-          let uName := (userDeclName nm).toString
-          let findings := sortedHits.map fun prim =>
-            mkFinding .testBypassesHarness uName prim
-              s!"test declaration '{uName}' directly calls '{prim}' outside harnessModules"
-          findings ++ acc
+          if isHarnessCapabilityAdapter env constMap harnessSet dv.type then acc
+          else
+            let directUsed : NameSet :=
+              (definitionBodies env matchAuxSet nm dv).foldl (init := dv.type.getUsedConstantsAsSet) fun s body =>
+                body.getUsedConstantsAsSet.foldl (fun s2 c => s2.insert c) s
+            let hits : List Name :=
+              directUsed.foldl (init := []) fun hs c =>
+                if isDirectSubprocessConst c then c :: hs else hs
+            let sortedHits := (hits.map (·.toString)).mergeSort (· ≤ ·) |>.eraseDups
+            let uName := (userDeclName nm).toString
+            let findings := sortedHits.map fun prim =>
+              mkFinding .testBypassesHarness uName prim
+                s!"test declaration '{uName}' directly calls '{prim}' outside harnessModules"
+            findings ++ acc
         | _ => acc
     sortFindings (foldModuleConstants env testSet harnessSet sysrootModules [] step)
 

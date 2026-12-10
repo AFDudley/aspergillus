@@ -9,6 +9,7 @@ import AspergillusV2.ProofQuality
 import AspergillusV2.MetaDoctrine
 import AspergillusV2.SurfaceDoctrine
 import AspergillusV2.SourceDoctrine
+import AspergillusV2.TestDoctrine
 import AspergillusV2.Syntax.Edit
 import AspergillusV2.Syntax.Cst
 import AspergillusV2.Contraction

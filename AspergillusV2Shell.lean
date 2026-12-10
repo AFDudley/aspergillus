@@ -4,6 +4,7 @@ import AspergillusV2Shell.DoctrineOps
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.Doctrine
 import AspergillusV2Shell.Trampoline
+import AspergillusV2Shell.TestHarness
 
 /-!
   `AspergillusV2Shell`: Thin imperative shell driving `AspergillusV2` over real
