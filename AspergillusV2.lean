@@ -9,6 +9,7 @@ import AspergillusV2.ProofQuality
 import AspergillusV2.Syntax.Edit
 import AspergillusV2.Syntax.Cst
 import AspergillusV2.Contraction
+import AspergillusV2.ExprCompression
 import AspergillusV2.Certificate
 import AspergillusV2.Mend.Classify
 import AspergillusV2.Mend.Graph

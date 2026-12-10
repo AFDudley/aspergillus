@@ -1,6 +1,7 @@
 import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Contraction
+import AspergillusV2.ExprCompression
 
 /-!
   `ExternalTool`-free Lean 4 CST harvesting and verified file contraction shell
@@ -21,6 +22,7 @@ namespace AspergillusV2Shell.ContractionOps
 
 open AspergillusV2.Types.Values
 open AspergillusV2.Contraction
+open AspergillusV2.ExprCompression
 
 /-- Exact summary of a verified file contraction run. -/
 structure ContractionReport where
@@ -465,5 +467,27 @@ def contractLeanFileWith (verify : System.FilePath → IO Bool) (filePath : Syst
     | .ok cs => pure cs
     | .error e => return .error e
   contractLoop env verify filePath initSrc.size initSrc initCandidates [] []
+
+/-- Load the compiled `.olean` modules listed in `targetModules` from `searchPath` (with an empty
+    plugin array `#[]`, zero `ExternalTool` / `IO.Process` calls) and compute their deterministic
+    elaborated-`Lean.Expr` complexity and ranked `AbstractionOpportunity` report. -/
+def analyzeOleanComplexity (searchPath : Lean.SearchPath) (targetModules : List Lean.Name)
+    (minSubtreeNodes : Nat := 12) (maxOpportunities : Nat := 25) :
+    IO (Except String ElaborationComplexityReport) := do
+  if targetModules.isEmpty then
+    return .error "analyzeOleanComplexity: targetModules must be non-empty"
+  let prevSearchPath ← Lean.searchPathRef.get
+  try
+    if !searchPath.isEmpty then
+      Lean.searchPathRef.set searchPath
+    let imports : Array Lean.Import :=
+      (targetModules.map fun m => { module := m : Lean.Import }).toArray
+    match ← (Lean.importModules imports {}).toBaseIO with
+    | .error err =>
+      return .error s!"analyzeOleanComplexity: Lean.importModules failed: {err}"
+    | .ok env =>
+      return .ok (analyzeEnvironmentComplexity env targetModules minSubtreeNodes maxOpportunities)
+  finally
+    Lean.searchPathRef.set prevSearchPath
 
 end AspergillusV2Shell.ContractionOps

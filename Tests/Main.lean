@@ -4,6 +4,7 @@ import AspergillusV2.Types.Values
 import AspergillusV2.Types.Domain
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.Contraction
+import AspergillusV2.ExprCompression
 import AspergillusV2Shell.ContractionOps
 
 /-!
@@ -1382,6 +1383,144 @@ private def runContractionE2E (bin template scratch : System.FilePath)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- Real E2E test for `AspergillusV2.ExprCompression` and
+    `AspergillusV2Shell.ContractionOps.analyzeOleanComplexity`:
+    compiles TWO versions of a Lean 4 fixture into real `.olean` files:
+    - Version A (`DupFixture`): 4 separate functions duplicating the same non-trivial
+      `match` + bounds-check + transform pipeline (with distinct binder names and base offsets).
+    - Version B (`ComposedFixture`): 1 shared combinator helper + 4 concise callers.
+    Verifies that:
+    1. Version A surfaces a ranked `AbstractionOpportunity` (`opportunities.length > 0`,
+       `occurrences ≥ 4`, `estimatedSavings > 0`),
+    2. Version B strictly reduces `totalValueNodes` (`reportB.totalValueNodes.val < reportA.totalValueNodes.val`),
+    3. Version B strictly reduces total duplicated savings, and
+    4. Repeated scans are bit-for-bit deterministic (`reportA == reportA2`). -/
+private def runExprCompressionE2E (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "expr-compression-e2e"
+  try
+    IO.FS.createDirAll dir
+    let sysroot ← Lean.findSysroot
+    let leanBin := (sysroot / "bin" / "lean").toString
+    let dupSrc :=
+      "namespace DupFixture\n\n" ++
+      "def transformAlpha (x : Nat) : Nat :=\n" ++
+      "  match x with\n" ++
+      "  | 0 => 1\n" ++
+      "  | n + 1 =>\n" ++
+      "    if n < 100 then\n" ++
+      "      let scaled := n * 3 + 7\n" ++
+      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
+      "    else\n" ++
+      "      let clamped := n - 100\n" ++
+      "      clamped * 2 + 41\n\n" ++
+      "def transformBeta (y : Nat) : Nat :=\n" ++
+      "  match y with\n" ++
+      "  | 0 => 2\n" ++
+      "  | m + 1 =>\n" ++
+      "    if m < 100 then\n" ++
+      "      let scaled := m * 3 + 7\n" ++
+      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
+      "    else\n" ++
+      "      let clamped := m - 100\n" ++
+      "      clamped * 2 + 41\n\n" ++
+      "def transformGamma (z : Nat) : Nat :=\n" ++
+      "  match z with\n" ++
+      "  | 0 => 3\n" ++
+      "  | k + 1 =>\n" ++
+      "    if k < 100 then\n" ++
+      "      let scaled := k * 3 + 7\n" ++
+      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
+      "    else\n" ++
+      "      let clamped := k - 100\n" ++
+      "      clamped * 2 + 41\n\n" ++
+      "def transformDelta (w : Nat) : Nat :=\n" ++
+      "  match w with\n" ++
+      "  | 0 => 4\n" ++
+      "  | j + 1 =>\n" ++
+      "    if j < 100 then\n" ++
+      "      let scaled := j * 3 + 7\n" ++
+      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
+      "    else\n" ++
+      "      let clamped := j - 100\n" ++
+      "      clamped * 2 + 41\n\n" ++
+      "end DupFixture\n"
+    let composedSrc :=
+      "namespace ComposedFixture\n\n" ++
+      "def transformPipeline (base : Nat) (x : Nat) : Nat :=\n" ++
+      "  match x with\n" ++
+      "  | 0 => base\n" ++
+      "  | n + 1 =>\n" ++
+      "    if n < 100 then\n" ++
+      "      let scaled := n * 3 + 7\n" ++
+      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
+      "    else\n" ++
+      "      let clamped := n - 100\n" ++
+      "      clamped * 2 + 41\n\n" ++
+      "def transformAlpha (x : Nat) : Nat := transformPipeline 1 x\n" ++
+      "def transformBeta (y : Nat) : Nat := transformPipeline 2 y\n" ++
+      "def transformGamma (z : Nat) : Nat := transformPipeline 3 z\n" ++
+      "def transformDelta (w : Nat) : Nat := transformPipeline 4 w\n\n" ++
+      "end ComposedFixture\n"
+    let dupFile := dir / "DupFixture.lean"
+    let compFile := dir / "ComposedFixture.lean"
+    IO.FS.writeFile dupFile dupSrc
+    IO.FS.writeFile compFile composedSrc
+    let compile (src outOlean : System.FilePath) : IO (Except String Unit) := do
+      let out ← IO.Process.output {
+        cmd := leanBin
+        args := #["-R", dir.toString, "-o", outOlean.toString, src.toString]
+        cwd := some dir
+        env := #[("LEAN_PATH", some dir.toString)]
+      }
+      if out.exitCode != 0 then
+        return .error (failureText s!"compiling {src} failed" out)
+      return .ok ()
+    if let .error e ← compile dupFile (dir / "DupFixture.olean") then
+      return .error e
+    if let .error e ← compile compFile (dir / "ComposedFixture.olean") then
+      return .error e
+    let sp : Lean.SearchPath := [dir, sysroot / "lib" / "lean"]
+    let repA ←
+      match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`DupFixture] with
+      | .ok r => pure r
+      | .error e => return .error s!"analyzeOleanComplexity(DupFixture) failed: {e}"
+    let repA2 ←
+      match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`DupFixture] with
+      | .ok r => pure r
+      | .error e => return .error s!"analyzeOleanComplexity(DupFixture #2) failed: {e}"
+    let repB ←
+      match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`ComposedFixture] with
+      | .ok r => pure r
+      | .error e => return .error s!"analyzeOleanComplexity(ComposedFixture) failed: {e}"
+    if repA != repA2 then
+      return .error "analyzeOleanComplexity is not deterministic across repeated runs"
+    if repA.totalDecls.val != 4 then
+      return .error s!"expected 4 user decls in DupFixture, got {repA.totalDecls.val}"
+    if repB.totalDecls.val != 5 then
+      return .error s!"expected 5 user decls in ComposedFixture, got {repB.totalDecls.val}"
+    match repA.opportunities with
+    | [] =>
+      return .error s!"expected non-empty abstraction opportunities for DupFixture (totalValueNodes={repA.totalValueNodes.val})"
+    | top :: _ =>
+      if top.estimatedSavings.val == 0 then
+        return .error s!"expected positive estimatedSavings for DupFixture top opportunity, got {repr top}"
+      if top.occurrences.val < 4 then
+        return .error s!"expected top opportunity to appear across all 4 functions, got occ={top.occurrences.val}: {repr top}"
+      if top.sampleDecls.length < 4 then
+        return .error s!"expected 4 sampleDecls for DupFixture top opportunity, got {top.sampleDecls.map (·.raw)}"
+    if !(repB.totalValueNodes.val < repA.totalValueNodes.val) then
+      return .error s!"expected ComposedFixture totalValueNodes ({repB.totalValueNodes.val}) < DupFixture ({repA.totalValueNodes.val})"
+    let totalSavings (r : AspergillusV2.ExprCompression.ElaborationComplexityReport) : Nat :=
+      r.opportunities.foldl (fun acc o => acc + o.estimatedSavings.val) 0
+    let savA := totalSavings repA
+    let savB := totalSavings repB
+    if !(savB < savA) then
+      return .error s!"expected ComposedFixture duplicated savings ({savB}) < DupFixture ({savA})"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 /-! ### Driver -/
 
 private def report (failures : IO.Ref (Array String)) (label : String) (r : Except String Unit) : IO Unit :=
@@ -1502,7 +1641,9 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
     { label := "negative control / legitimate pure idiom corpus (incl. theorem-only & ground decide) builds and checks clean"
       run := runIdiomCorpus bin template scratch lakeEnv : Job },
     { label := "contraction / contractLeanFileWith deletes dead private decls & unused have, preserves live defs, passes doctrine check"
-      run := runContractionE2E bin template scratch lakeEnv : Job }]
+      run := runContractionE2E bin template scratch lakeEnv : Job },
+    { label := "expr-compression / analyzeOleanComplexity surfaces duplicated pipeline & verifies strict node + savings shrink after composition"
+      run := runExprCompressionE2E scratch : Job }]
   runJobs failures (tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs)
 
 def main : IO UInt32 := do
