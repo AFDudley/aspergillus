@@ -51,6 +51,7 @@ inductive ViolationTag where
   | pureImportsShell
   | pureImportsLeanCompiler
   | unauthorizedSubprocess
+  | shellBypassesRegion
   | forbiddenEscapeHatch
   | unresolvedConstant
   | evalInPureSource
@@ -80,6 +81,7 @@ def code : ViolationTag → String
   | .pureImportsShell         => "pureImportsShell"
   | .pureImportsLeanCompiler  => "pureImportsLeanCompiler"
   | .unauthorizedSubprocess   => "unauthorizedSubprocess"
+  | .shellBypassesRegion      => "shellBypassesRegion"
   | .forbiddenEscapeHatch     => "forbiddenEscapeHatch"
   | .unresolvedConstant       => "unresolvedConstant"
   | .evalInPureSource         => "evalInPureSource"
@@ -105,6 +107,7 @@ def all : List ViolationTag := [
   .pureImportsShell,
   .pureImportsLeanCompiler,
   .unauthorizedSubprocess,
+  .shellBypassesRegion,
   .forbiddenEscapeHatch,
   .unresolvedConstant,
   .evalInPureSource,
@@ -138,6 +141,9 @@ structure ViolationKind where
 
 namespace ViolationKind
 
+def shellBypassesRegion (declName : NonEmptyText) (detail : NonEmptyText) : ViolationKind :=
+  { tag := .shellBypassesRegion, target := declName, detail := detail }
+
 def render (v : ViolationKind) : String :=
   s!"[{v.tag.code}] {v.target.raw}: {v.detail.raw}"
 
@@ -163,6 +169,12 @@ structure DecodedLeanOption where
 inductive PrecompileMode where
   | disabled
   | enabled
+  deriving Repr, BEq, DecidableEq
+
+/-- Closed optional module name declared in `[exophial]` (replaces raw `Option String`). -/
+inductive OptionalModuleName where
+  | none
+  | some (modName : NonEmptyText)
   deriving Repr, BEq, DecidableEq
 
 /-- One decoded `[[lean_lib]]` target from Lake's TOML config + resolved modules under `srcDir`. -/
@@ -217,6 +229,8 @@ structure BuildGraphSnapshot where
   pkgExtraDepTargets : List NonEmptyText := []
   pkgNativeExtras    : List NonEmptyText := []
   externLibs         : List NonEmptyText := []
+  chartModule        : OptionalModuleName := .none
+  trampolineModule   : OptionalModuleName := .none
   deriving Repr, BEq
 
 /-- Resolved architectural classification computed from `BuildGraphSnapshot` and `Lean.Environment`. -/
@@ -447,7 +461,42 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
        if i == s then
          [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].inspectionLib and shellLib cannot both be '{i.raw}'"]
        else []
-     | _, _ => [])
+     | _, _ => []) ++
+    (match snap.chartModule, snap.trampolineModule with
+     | .none, .none => []
+     | .some cm, .none =>
+       [mkViol .invalidBuildGraph "lakefile.toml"
+         s!"[exophial].chartModule '{cm.raw}' requires paired [exophial].trampolineModule"]
+     | .none, .some tm =>
+       [mkViol .invalidBuildGraph "lakefile.toml"
+         s!"[exophial].trampolineModule '{tm.raw}' requires paired [exophial].chartModule"]
+     | .some cm, .some tm =>
+       let needShell :=
+         match snap.shellLib with
+         | .named _ => []
+         | .unnamed =>
+           [mkViol .invalidBuildGraph "lakefile.toml"
+             s!"[exophial].trampolineModule '{tm.raw}' requires [exophial].shellLib"]
+       let shellModSet : Std.HashSet String :=
+         shellLibs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
+       let pureModSet : Std.HashSet String :=
+         pureLibs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
+       let chartInShell :=
+         if shellModSet.contains cm.raw then
+           [mkViol .invalidBuildGraph cm.raw
+             s!"[exophial].chartModule '{cm.raw}' belongs to shellLib instead of pure core"]
+         else []
+       let trampInPure :=
+         if pureModSet.contains tm.raw then
+           [mkViol .invalidBuildGraph tm.raw
+             s!"[exophial].trampolineModule '{tm.raw}' belongs to pure core instead of shellLib"]
+         else []
+       let sameMod :=
+         if cm == tm then
+           [mkViol .invalidBuildGraph "lakefile.toml"
+             s!"[exophial].chartModule and trampolineModule cannot both be '{cm.raw}'"]
+         else []
+       needShell ++ chartInShell ++ trampInPure ++ sameMod)
   let noLibViols :=
     if snap.libs.isEmpty then
       [mkViol .invalidBuildGraph "lakefile.toml" "must declare at least one pure [[lean_lib]] target"]
@@ -2767,6 +2816,272 @@ def checkShellSubprocessConfinement (env : Environment) (sysrootModules : Std.Ha
   ffiViols ++ authDirectViols ++ authTransitiveViols ++
     walkConstants env [] (roots.map fun r => (r, r)) visit fun root cur =>
       mkViol .unresolvedConstant root.toString s!"subprocess traversal exceeded environment size at '{cur}'"
+
+private def envHasModule (env : Environment) (modName : Name) : Bool :=
+  (env.header.moduleNames.idxOf? modName).isSome
+
+private def lastNameComponent : Name → String
+  | .str _ s => s
+  | _ => ""
+
+private def isNumberedSuffixOf (pfx s : String) : Bool :=
+  if s.startsWith pfx then
+    let rest := (s.drop pfx.length).toString
+    !rest.isEmpty && rest.toList.all Char.isDigit
+  else false
+
+private def trampolineAuxExactComponents : List String :=
+  ["eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases", "below", "ibelow",
+   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "ctorIdx",
+   "toCtorIdx", "ctorElim", "ctorElimType", "mutual", "unary", "redArg", "boxed"]
+
+private def isTrampolineAuxComponent (c : String) : Bool :=
+  c.startsWith "_" || c.endsWith "ctorIdx" ||
+  isNumberedSuffixOf "eq_" c || isNumberedSuffixOf "proof_" c || isNumberedSuffixOf "match_" c ||
+  isNumberedSuffixOf "sizeOf_" c || isNumberedSuffixOf "brecOn_" c || isNumberedSuffixOf "below_" c ||
+  isNumberedSuffixOf "binductionOn_" c || isNumberedSuffixOf "ibelow_" c ||
+  trampolineAuxExactComponents.contains c
+
+private def hasTrampolineAuxComponent : Name → Bool
+  | .anonymous => false
+  | .num _ _ => true
+  | .str p s => isTrampolineAuxComponent s || hasTrampolineAuxComponent p
+
+private def isMatchAuxDecl (env : Environment) (nm : Name) : Bool :=
+  match env.getModuleIdxFor? nm with
+  | some modIdx =>
+    (Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).any (·.name == nm)
+  | none => false
+
+private def isCompilerAuxDecl (env : Environment) (nm : Name) : Bool :=
+  Lean.isPrivateName nm ||
+  nm.hasMacroScopes ||
+  hasTrampolineAuxComponent nm ||
+  env.isProjectionFn nm ||
+  isMatchAuxDecl env nm ||
+  Lean.isAuxRecursor env nm ||
+  isCompilerSafeRecAux env nm
+
+private def returnTypeOf : Expr → Expr
+  | .mdata _ inner => returnTypeOf inner
+  | .forallE _ _ body _ => returnTypeOf body
+  | e => e
+
+private def isIOReturnTypeGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
+    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m) (e : Expr) : Bool :=
+  let ret := peelMData (returnTypeOf e)
+  match ret.getAppFn with
+  | .const nm lvls =>
+    if isForbiddenIOMonadName nm then true
+    else
+      match hfind : m[nm]? with
+      | some (.defnInfo dv) =>
+        if hnot : nm ∉ unfolded then
+          have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
+          have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
+          have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
+            match List.mem_cons.mp hn with
+            | .inl h => h ▸ hmem
+            | .inr h => hsub n h
+          let body := dv.value.instantiateLevelParams dv.levelParams lvls
+          let reduced := ret.getAppArgs.foldl (init := body) fun fn arg =>
+            match peelMData fn with
+            | .lam _ _ b _ => b.instantiate1 arg
+            | other => .app other arg
+          isIOReturnTypeGo m (nm :: unfolded) hnd' hsub' reduced
+        else false
+      | _ => false
+  | _ => false
+termination_by m.size - unfolded.length
+decreasing_by
+  simp_wf
+  exact unfold_measure_lt hnd hsub ‹_› ‹_›
+
+private def isIOReturnType (m : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
+  isIOReturnTypeGo m [] List.nodup_nil (fun _ h => nomatch h) e
+
+/-- Visit-once reachability search over `env`'s constant dependency graph, descending only into
+    non-theorem constants whose defining module lies in `walkableMods` (and never descending past
+    `stopMods`). Returns the first reached constant satisfying `hit`, or `none`. -/
+private def findReachableConst (env : Environment)
+    (walkableMods : Std.HashSet Name) (stopMods : Std.HashSet Name)
+    (hit : Name → Bool) (seeds : List Name) : Option Name :=
+  let fuel := constantCount env + seeds.length + 1
+  let (seen0, queue0) :=
+    seeds.foldl (init := (({} : Std.HashSet Name), ([] : List Name))) fun (s, q) n =>
+      if s.contains n then (s, q) else (s.insert n, n :: q)
+  let rec go (rem : Nat) (seen : Std.HashSet Name) : List Name → Option Name
+    | [] => none
+    | cur :: queue =>
+      match rem with
+      | 0 => none
+      | r + 1 =>
+        if hit cur then some cur
+        else
+          match moduleNameOf env cur with
+          | some mn =>
+            if stopMods.contains mn || !walkableMods.contains mn then
+              go r seen queue
+            else
+              match env.find? cur with
+              | none => go r seen queue
+              | some (.thmInfo _) => go r seen queue
+              | some ci =>
+                let next := usedConstants ci
+                let (seen', queue') := next.foldl (init := (seen, queue)) fun (s, q) c =>
+                  if s.contains c then (s, q) else (s.insert c, c :: q)
+                go r seen' queue'
+          | none => go r seen queue
+  go fuel seen0 queue0
+
+/-- Enforce `Region`-driven shell entrypoint confinement when a repository declares
+    `[exophial].chartModule` and `[exophial].trampolineModule`:
+    1. Both keys must be paired (if both are `.none`, returns `[]`; if only one is `.some`,
+       refuses with `.invalidBuildGraph`).
+    2. `chartModule` must be a pure core module (in `pureMods`, never in `shellMods`), present in
+       `env`, and must declare at least one public `structure`/`inductive` (the pure `Region` /
+       state-machine abstraction).
+    3. `trampolineModule` must be a `shellLib` module (in `shellMods`, never in `pureMods`),
+       present in `env`, and must transitively reference at least one declaration from
+       `chartModule`.
+    4. Every public `IO` runner declaration in `trampolineModule` must transitively reference
+       `chartModule`, preventing ad-hoc imperative entrypoints inside `trampolineModule` from
+       bypassing the pure statechart.
+    5. Every `main` entrypoint declaration in `exeMods` must transitively reach `trampolineModule`
+       and must NOT bypass `trampolineModule` to call `authorizedToolModules` or other `shellLib`
+       modules directly. -/
+def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
+    (pureMods shellMods exeMods : List Name) : List ViolationKind :=
+  match snap.chartModule, snap.trampolineModule with
+  | .none, .none => []
+  | .some cm, .none =>
+    [mkViol .invalidBuildGraph "lakefile.toml"
+      s!"[exophial].chartModule '{cm.raw}' requires paired [exophial].trampolineModule"]
+  | .none, .some tm =>
+    [mkViol .invalidBuildGraph "lakefile.toml"
+      s!"[exophial].trampolineModule '{tm.raw}' requires paired [exophial].chartModule"]
+  | .some cm, .some tm =>
+    let chartName := cm.raw.toName
+    let trampName := tm.raw.toName
+    let pureSet : Std.HashSet Name := pureMods.foldl (fun s m => s.insert m) {}
+    let shellSet : Std.HashSet Name := shellMods.foldl (fun s m => s.insert m) {}
+    let exeSet : Std.HashSet Name := exeMods.foldl (fun s m => s.insert m) {}
+    let placementViols : List ViolationKind :=
+      (if cm == tm then
+        [mkViol .invalidBuildGraph "lakefile.toml"
+          s!"[exophial].chartModule and trampolineModule cannot both be '{cm.raw}'"]
+       else []) ++
+      (if shellSet.contains chartName then
+        [mkViol .invalidBuildGraph cm.raw
+          s!"[exophial].chartModule '{cm.raw}' belongs to shellLib instead of pure core"]
+       else if !pureSet.contains chartName then
+        [mkViol .invalidBuildGraph cm.raw
+          s!"[exophial].chartModule '{cm.raw}' is not a pure core module"]
+       else if !envHasModule env chartName then
+        [mkViol .invalidBuildGraph cm.raw
+          s!"[exophial].chartModule '{cm.raw}' is missing from the elaborated Lean.Environment"]
+       else []) ++
+      (if pureSet.contains trampName then
+        [mkViol .invalidBuildGraph tm.raw
+          s!"[exophial].trampolineModule '{tm.raw}' belongs to pure core instead of shellLib"]
+       else if !shellSet.contains trampName then
+        [mkViol .invalidBuildGraph tm.raw
+          s!"[exophial].trampolineModule '{tm.raw}' is not a shellLib module"]
+       else if !envHasModule env trampName then
+        [mkViol .invalidBuildGraph tm.raw
+          s!"[exophial].trampolineModule '{tm.raw}' is missing from the elaborated Lean.Environment"]
+       else [])
+    if !placementViols.isEmpty then placementViols
+    else
+      let constMap := envConstMap env
+      let chartHasRegionType : Bool :=
+        foldConstants env false fun hit nm ci =>
+          if hit then true
+          else if moduleNameOf env nm == some chartName && !Lean.isPrivateName nm then
+            match ci with
+            | .inductInfo _ => true
+            | _ => false
+          else false
+      let chartTypeViols : List ViolationKind :=
+        if chartHasRegionType then []
+        else
+          [mkViol .invalidBuildGraph cm.raw
+            s!"[exophial].chartModule '{cm.raw}' must declare at least one pure Region / state-machine structure or inductive type"]
+      if !chartTypeViols.isEmpty then chartTypeViols
+      else
+        let pureAndShellSet : Std.HashSet Name :=
+          shellSet.fold (fun s m => s.insert m) pureSet
+        let allLocalSet : Std.HashSet Name :=
+          exeSet.fold (fun s m => s.insert m) pureAndShellSet
+        let exeAndShellSet : Std.HashSet Name :=
+          exeSet.fold (fun s m => s.insert m) shellSet
+        let trampStopSet : Std.HashSet Name := ({} : Std.HashSet Name).insert trampName
+        let authToolMod? : Option Name :=
+          match snap.shellLib with
+          | .named s => some (s.raw ++ ".ExternalTool").toName
+          | .unnamed => none
+        let (trampDecls, trampPublicIORunners, mainDecls) :=
+          foldConstants env (([] : List Name), ([] : List Name), ([] : List Name)) fun (td, ioR, md) nm ci =>
+            match moduleNameOf env nm with
+            | some mn =>
+              if mn == trampName then
+                match ci with
+                | .defnInfo dv =>
+                  let td' := nm :: td
+                  let ioR' :=
+                    if !isCompilerAuxDecl env nm && isIOReturnType constMap dv.type then nm :: ioR
+                    else ioR
+                  (td', ioR', md)
+                | .opaqueInfo ov =>
+                  let td' := nm :: td
+                  let ioR' :=
+                    if !isCompilerAuxDecl env nm && isIOReturnType constMap ov.type then nm :: ioR
+                    else ioR
+                  (td', ioR', md)
+                | _ => (td, ioR, md)
+              else if exeSet.contains mn then
+                match ci with
+                | .defnInfo _ | .opaqueInfo _ =>
+                  if !Lean.isPrivateName nm && (nm == `main || lastNameComponent nm == "main") then
+                    (td, ioR, nm :: md)
+                  else (td, ioR, md)
+                | _ => (td, ioR, md)
+              else (td, ioR, md)
+            | none => (td, ioR, md)
+        let reachesChart (seeds : List Name) : Bool :=
+          (findReachableConst env pureAndShellSet {} (fun c => moduleNameOf env c == some chartName) seeds).isSome
+        let trampViols : List ViolationKind :=
+          if !reachesChart trampDecls then
+            [mkViol .shellBypassesRegion tm.raw
+              s!"trampolineModule '{tm.raw}' does not transitively reference any declaration from chartModule '{cm.raw}'"]
+          else
+            trampPublicIORunners.filterMap fun nm =>
+              if reachesChart [nm] then none
+              else
+                some (mkViol .shellBypassesRegion nm.toString
+                  s!"public IO runner '{nm}' in trampolineModule '{tm.raw}' does not transitively reference chartModule '{cm.raw}'")
+        let mainViols : List ViolationKind :=
+          mainDecls.flatMap fun nm =>
+            let reachViol :=
+              match findReachableConst env allLocalSet {} (fun c => moduleNameOf env c == some trampName) [nm] with
+              | some _ => []
+              | none =>
+                [mkViol .shellBypassesRegion nm.toString
+                  s!"executable entrypoint '{nm}' does not transitively dispatch through trampolineModule '{tm.raw}'"]
+            let bypassViol :=
+              match findReachableConst env exeAndShellSet trampStopSet
+                  (fun c => match moduleNameOf env c with | some mn => shellSet.contains mn && mn != trampName | none => false)
+                  [nm] with
+              | none => []
+              | some bypassed =>
+                let bypassedMod := match moduleNameOf env bypassed with | some mn => mn.toString | none => "<unknown>"
+                let kindLabel :=
+                  if authToolMod? == moduleNameOf env bypassed then "authorized ExternalTool module"
+                  else "shellLib module"
+                [mkViol .shellBypassesRegion nm.toString
+                  s!"executable entrypoint '{nm}' bypasses trampolineModule '{tm.raw}' to call '{bypassed}' in {kindLabel} '{bypassedMod}'"]
+            reachViol ++ bypassViol
+        trampViols ++ mainViols
 
 /-- Enforce production safety (`sorry`, `unsafe`, `partial`/`opaque` outside `@[extern]` in
     authorized `ExternalTool` modules, `partial_fixpoint`, non-standard axioms, `Init.Util` debug

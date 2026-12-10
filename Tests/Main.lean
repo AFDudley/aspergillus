@@ -397,6 +397,40 @@ def counterexample : ViolationTag → Counterexample
         one "unclosed IO.Process.output via private helper inside authorized ExternalTool (W-ARCH-10)"
           (.append "FixtureShell/ExternalTool.lean"
             "\nprivate def FixtureShell.ExternalTool.helperRun (c : String) : IO IO.Process.Output :=\n  IO.Process.output { cmd := c }\n\ndef FixtureShell.ExternalTool.runViaHelper (cmd : String) : IO IO.Process.Output :=\n  FixtureShell.ExternalTool.helperRun cmd\n") ]⟩
+  | .shellBypassesRegion =>
+    let chartSrc :=
+      "namespace FixtureDomain.Chart\n\ninductive Phase where\n  | ready\n  | done\n\nstructure Region where\n  phase : Phase\n\ndef step : Region → Region\n  | ⟨.ready⟩ => ⟨.done⟩\n  | ⟨.done⟩ => ⟨.done⟩\n\nend FixtureDomain.Chart\n"
+    let validTrampSrc :=
+      "import FixtureDomain.Chart\nimport FixtureShell.ExternalTool\n\nnamespace FixtureShell.Trampoline\n\ndef run : IO UInt32 := do\n  let r := FixtureDomain.Chart.step ⟨.ready⟩\n  match r.phase with\n  | .ready => FixtureShell.ExternalTool.runTrue\n  | .done => FixtureShell.ExternalTool.runTrue\n\nend FixtureShell.Trampoline\n"
+    let bypassTrampSrc :=
+      "import FixtureShell.ExternalTool\n\nnamespace FixtureShell.Trampoline\n\ndef run : IO UInt32 := FixtureShell.ExternalTool.runTrue\n\nend FixtureShell.Trampoline\n"
+    let rogueRunnerTrampSrc :=
+      validTrampSrc ++ "\ndef FixtureShell.Trampoline.rogueRun : IO UInt32 := FixtureShell.ExternalTool.runTrue\n"
+    let enableRegionToml :=
+      FileEdit.replace lakefile
+        "shellLib = \"FixtureShell\""
+        "shellLib = \"FixtureShell\"\nchartModule = \"FixtureDomain.Chart\"\ntrampolineModule = \"FixtureShell.Trampoline\""
+    let regionPatch (label : String) (trampSrc mainSrc : String) : MutationPatch :=
+      { label
+        edits := ⟨enableRegionToml, [
+          .write "FixtureDomain/Chart.lean" chartSrc,
+          .prepend domainFile "import FixtureDomain.Chart\n",
+          .write "FixtureShell/Trampoline.lean" trampSrc,
+          .prepend "FixtureShell.lean" "import FixtureShell.Trampoline\n",
+          .write mainFile mainSrc]⟩ }
+    .binary ⟨
+      regionPatch "Main.main bypasses Trampoline to call ExternalTool directly"
+        validTrampSrc
+        "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.ExternalTool.runTrue\n",
+      [ regionPatch "Main.main calls both ExternalTool and Trampoline (mixed bypass)"
+          validTrampSrc
+          "import FixtureShell\n\ndef main : IO UInt32 := do\n  let _ ← FixtureShell.ExternalTool.runTrue\n  FixtureShell.Trampoline.run\n",
+        regionPatch "Trampoline never references chartModule"
+          bypassTrampSrc
+          "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.Trampoline.run\n",
+        regionPatch "Trampoline exposes rogue public IO runner bypassing chartModule"
+          rogueRunnerTrampSrc
+          "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.Trampoline.run\n" ]⟩
   | .forbiddenEscapeHatch => .binary ⟨
       one "head!" (.append domainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n"),
       [ one "getD" (.append domainFile "\ndef withDefault (o : Option Nat) : Nat := o.getD 0\n"),
@@ -531,7 +565,15 @@ def counterexample : ViolationTag → Counterexample
           (.write "Main.lean" "import FixtureShell\n\ndef main : IO UInt32 := pure 0\n")
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\""
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"main_as_tests\"]\ntestDriver = \"main_as_tests\"")
-          (.replace lakefile "name = \"fixture_tests\"\nroot = \"Tests.Main\"" "name = \"main_as_tests\"\nroot = \"Main\"") ]⟩
+          (.replace lakefile "name = \"fixture_tests\"\nroot = \"Tests.Main\"" "name = \"main_as_tests\"\nroot = \"Main\""),
+        one "unpaired [exophial].chartModule without trampolineModule"
+          (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nchartModule = \"FixtureDomain\""),
+        four "chartModule placed in shellLib instead of pure core"
+          (.replace lakefile "shellLib = \"FixtureShell\""
+            "shellLib = \"FixtureShell\"\nchartModule = \"FixtureShell.Chart\"\ntrampolineModule = \"FixtureShell.Trampoline\"")
+          (.write "FixtureShell/Chart.lean" "namespace FixtureShell.Chart\nstructure Region where\n  ok : Unit\nend FixtureShell.Chart\n")
+          (.write "FixtureShell/Trampoline.lean" "import FixtureShell.Chart\nnamespace FixtureShell.Trampoline\ndef run : IO UInt32 := let _ := FixtureShell.Chart.Region.mk (); pure 0\nend FixtureShell.Trampoline\n")
+          (.prepend "FixtureShell.lean" "import FixtureShell.Chart\nimport FixtureShell.Trampoline\n") ]⟩
   | .invalidConceptDocstring => .binary ⟨
       one "subject does not match declaration"
         (.append domainFile "\n/-- Concept: Mismatch is a thing. -/\ndef conceptWrongSubject : Nat := 1\n"),
@@ -1521,6 +1563,144 @@ private def runExprCompressionE2E (scratch : System.FilePath) : IO (Except Strin
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- Real-binary E2E regression tests for `Region`-driven shell entrypoint confinement
+    (`checkShellRegionConfinement`):
+    1. Positive: `[exophial] chartModule = "PureCore.Chart"` + `trampolineModule = "AppShell.Trampoline"`
+       where `Main.main` routes through `AppShell.Trampoline` driving `PureCore.Chart.Region` → PASS (exit 0).
+    2. Negative 1: `Main.main` bypasses `AppShell.Trampoline` and calls `AppShell.ExternalTool` directly
+       → REFUSED (`["shellBypassesRegion"]`, exit 1).
+    3. Negative 2: `AppShell.Trampoline` never references `PureCore.Chart`
+       → REFUSED (`["shellBypassesRegion"]`, exit 1).
+    4. Negative 3: `chartModule` placed in `shellLib` (`AppShell.Chart`) instead of pure core
+       → REFUSED (`["invalidBuildGraph"]`, exit 1). -/
+private def runRegionConfinementE2E (bin scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let base := scratch / "region-confinement-base"
+  let writeBase (rel content : String) : IO Unit := applyEdit base (.write rel content)
+  try
+    IO.FS.createDirAll base
+    writeBase "lean-toolchain" "leanprover/lean4:v4.35.0\n"
+    writeBase ".gitignore" ".lake/\n"
+    writeBase "lakefile.toml" r##"name = "region_fixture"
+defaultTargets = ["PureCore", "AppShell", "region_app", "region_tests"]
+testDriver = "region_tests"
+enableArtifactCache = true
+restoreAllArtifacts = true
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[exophial]
+shellLib = "AppShell"
+chartModule = "PureCore.Chart"
+trampolineModule = "AppShell.Trampoline"
+
+[[lean_lib]]
+name = "PureCore"
+
+[[lean_lib]]
+name = "AppShell"
+
+[[lean_exe]]
+name = "region_app"
+root = "Main"
+
+[[lean_exe]]
+name = "region_tests"
+root = "Tests.Main"
+"##
+    writeBase "PureCore.lean" "import PureCore.Chart\n"
+    writeBase "PureCore/Chart.lean" r##"namespace PureCore.Chart
+
+inductive Phase where
+  | ready
+  | done
+
+structure Region where
+  phase : Phase
+
+def step : Region → Region
+  | ⟨.ready⟩ => ⟨.done⟩
+  | ⟨.done⟩  => ⟨.done⟩
+
+end PureCore.Chart
+"##
+    writeBase "AppShell.lean" "import AppShell.ExternalTool\nimport AppShell.Trampoline\n"
+    writeBase "AppShell/ExternalTool.lean" r##"namespace AppShell.ExternalTool
+
+def runTrue : IO UInt32 := do
+  let out ← IO.Process.output { cmd := "true" }
+  pure out.exitCode
+
+end AppShell.ExternalTool
+"##
+    writeBase "AppShell/Trampoline.lean" r##"import PureCore.Chart
+import AppShell.ExternalTool
+
+namespace AppShell.Trampoline
+
+def run : IO UInt32 := do
+  let r := PureCore.Chart.step ⟨.ready⟩
+  match r.phase with
+  | .ready => AppShell.ExternalTool.runTrue
+  | .done  => AppShell.ExternalTool.runTrue
+
+end AppShell.Trampoline
+"##
+    writeBase "Main.lean" "import AppShell\n\ndef main : IO UInt32 :=\n  AppShell.Trampoline.run\n"
+    writeBase "Tests/Main.lean" "def main : IO UInt32 := pure 0\n"
+    mustSucceed "region git init" (← runIn base "git" #["init", "-q", "."])
+    mustSucceed "region git add" (← runIn base "git" #["add", "-A"])
+    mustSucceed "region git commit"
+      (← runIn base "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "region fixture"])
+    let b0 ← runIn base "lake" #["build"] lakeEnv
+    if b0.exitCode != 0 then
+      return .error (failureText "region base lake build" b0)
+    -- 1. Positive case: PASS (exit 0, ok=true, violationTags=[])
+    match ← runCheck bin base lakeEnv with
+    | .error e => return .error s!"positive case: {e}"
+    | .ok v =>
+      unless v.exitCode == 0 && v.ok && v.tags.isEmpty do
+        return .error s!"positive case expected exit 0 / ok=true / tags=[], got:\n{v.raw}"
+    -- Helper to clone base, apply edits, build, and assert expected refusal tag
+    let runNeg (slug : String) (expectedTag : ViolationTag) (edits : List FileEdit) : IO (Except String Unit) := do
+      let dir := scratch / s!"region-confinement-{slug}"
+      freshCopy base dir
+      for e in edits do
+        applyEdit dir e
+      let b ← runIn dir "lake" #["build"] lakeEnv
+      if b.exitCode != 0 then
+        return .error (failureText s!"negative {slug} lake build" b)
+      match ← runCheck bin dir lakeEnv with
+      | .error e => return .error s!"negative {slug}: {e}"
+      | .ok v =>
+        match expectRefusal expectedTag v with
+        | .ok () => return .ok ()
+        | .error e => return .error s!"negative {slug}: {e}"
+    -- 2. Negative case 1: Main.main bypasses AppShell.Trampoline and calls AppShell.ExternalTool directly
+    if let .error e := ← runNeg "neg1-main-bypass" .shellBypassesRegion [
+        .write "Main.lean" "import AppShell\n\ndef main : IO UInt32 :=\n  AppShell.ExternalTool.runTrue\n"
+      ] then
+      return .error e
+    -- 3. Negative case 2: AppShell.Trampoline never references PureCore.Chart
+    if let .error e := ← runNeg "neg2-trampoline-no-chart" .shellBypassesRegion [
+        .write "AppShell/Trampoline.lean"
+          "import AppShell.ExternalTool\n\nnamespace AppShell.Trampoline\n\ndef run : IO UInt32 :=\n  AppShell.ExternalTool.runTrue\n\nend AppShell.Trampoline\n"
+      ] then
+      return .error e
+    -- 4. Negative case 3: chartModule placed in shellLib instead of pure core
+    if let .error e := ← runNeg "neg3-chart-in-shell" .invalidBuildGraph [
+        .write "AppShell/Chart.lean"
+          "namespace AppShell.Chart\n\nstructure Region where\n  ok : Unit\n\nend AppShell.Chart\n",
+        .prepend "AppShell.lean" "import AppShell.Chart\n",
+        .replace "lakefile.toml" "chartModule = \"PureCore.Chart\"" "chartModule = \"AppShell.Chart\""
+      ] then
+      return .error e
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+
 /-! ### Driver -/
 
 private def report (failures : IO.Ref (Array String)) (label : String) (r : Except String Unit) : IO Unit :=
@@ -1643,7 +1823,9 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
     { label := "contraction / contractLeanFileWith deletes dead private decls & unused have, preserves live defs, passes doctrine check"
       run := runContractionE2E bin template scratch lakeEnv : Job },
     { label := "expr-compression / analyzeOleanComplexity surfaces duplicated pipeline & verifies strict node + savings shrink after composition"
-      run := runExprCompressionE2E scratch : Job }]
+      run := runExprCompressionE2E scratch : Job },
+    { label := "region-confinement / PureCore.Chart + AppShell.Trampoline positive pass and 3 negative refusals (Main bypass, Trampoline no-Chart, Chart in shellLib)"
+      run := runRegionConfinementE2E bin scratch lakeEnv : Job }]
   runJobs failures (tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs)
 
 def main : IO UInt32 := do

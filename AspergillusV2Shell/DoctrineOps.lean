@@ -434,13 +434,27 @@ private def verifyModulesFreshAndOptions (ops : DoctrineOps)
         s!".olean build-option mismatch detected{mismatchScope}: {String.intercalate "; " mismatches}"
         oleanRemedy)
 
+private structure DecodedExophialSection where
+  inspectionLib    : PackageName
+  shellLib         : PackageName
+  chartModule      : OptionalModuleName
+  trampolineModule : OptionalModuleName
+
 private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText) :
-    DoctrineM (PackageName × PackageName) := do
+    DoctrineM DecodedExophialSection := do
   match tbl.find? `exophial with
-  | none => return (.unnamed, .unnamed)
+  | none =>
+    return {
+      inspectionLib    := .unnamed
+      shellLib         := .unnamed
+      chartModule      := .none
+      trampolineModule := .none
+    }
   | some (.table _ etbl) =>
     let mut insp : PackageName := .unnamed
     let mut shell : PackageName := .unnamed
+    let mut chartMod : OptionalModuleName := .none
+    let mut trampMod : OptionalModuleName := .none
     for (k, v) in etbl.items do
       match k.toString, v with
       | "inspectionLib", .string _ s =>
@@ -449,11 +463,22 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
       | "shellLib", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
         shell := .named ne
+      | "chartModule", .string _ s =>
+        let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
+        chartMod := .some ne
+      | "trampolineModule", .string _ s =>
+        let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
+        trampMod := .some ne
       | key, _ =>
         throw (mkRefusal "build-graph: "
           s!"invalid or unknown key '{key}' in [exophial] section of lakefile.toml"
           remedy)
-    return (insp, shell)
+    return {
+      inspectionLib    := insp
+      shellLib         := shell
+      chartModule      := chartMod
+      trampolineModule := trampMod
+    }
   | some _ =>
     throw (mkRefusal "build-graph: " "[exophial] in lakefile.toml must be a TOML table" remedy)
 
@@ -1118,7 +1143,9 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
     let testDriver ← parseOptPkgName pkgCfg.testDriver
     let defaultTargets ← liftPure "build-graph: " lakeRemedy
       (parseNonEmptyList (decodeTomlD tbl `defaultTargets (#[] : Array String)))
-    let (inspectionLib, shellLib) ← decodeExophialSection tbl lakeRemedy
+    let exophialSec ← decodeExophialSection tbl lakeRemedy
+    let inspectionLib := exophialSec.inspectionLib
+    let shellLib := exophialSec.shellLib
     let pkgLeanOptions ← liftPure "build-graph: " lakeRemedy (decodeLeanOpts pkgCfg.leanOptions)
     let pkgMoreLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.moreLeanArgs)
     let pkgWeakLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.weakLeanArgs)
@@ -1273,6 +1300,8 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       pkgExtraDepTargets := pkgExtraDepTargets
       pkgNativeExtras    := pkgNativeExtras
       externLibs         := externLibs
+      chartModule        := exophialSec.chartModule
+      trampolineModule   := exophialSec.trampolineModule
     }
     return some {
       snapshot       := snap
@@ -1462,6 +1491,13 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let rep := checkEnvironment env sysrootModules bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
   let shellProcViols := checkShellSubprocessConfinement env sysrootModules bg.shellAndExeModules bg.authorizedToolModules
     bg.pureModules bg.valuesModulePrefixes
+  let exeModsList := dedupNonEmpty (bg.prodExes.flatMap (·.modules))
+  let exeModSet : Std.HashSet String := exeModsList.foldl (fun s m => s.insert m.raw) {}
+  let shellModsList := bg.shellAndExeModules.filter fun m => !exeModSet.contains m.raw
+  let shellRegionViols := checkShellRegionConfinement env disc.snapshot
+    (bg.pureModules.map (·.raw.toName))
+    (shellModsList.map (·.raw.toName))
+    (exeModsList.map (·.raw.toName))
   let prodSafetyViols := checkProdSafety env sysrootModules bg.shellAndExeModules bg.authorizedToolModules
   let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
@@ -1477,7 +1513,7 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let proofQualityViols := AspergillusV2.ProofQuality.checkProofQuality env bg.pureModules
 
   let allViolations :=
-    bg.violations ++ shellProcViols ++ prodSafetyViols ++ evalViols ++
+    bg.violations ++ shellProcViols ++ shellRegionViols ++ prodSafetyViols ++ evalViols ++
     conceptViols ++ rep.violations ++ proofQualityViols
 
   if !allViolations.isEmpty then
