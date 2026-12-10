@@ -15,7 +15,7 @@ import AspergillusV2.TypeDoctrine
   - Zero raw primitives (`String`, `Nat`, `Bool`, `Option`) in any `structure` or `inductive` field.
   - Zero arbitrary fuel: call-graph traversal and type-alias unfolding terminate structurally on
     `constMap.size - visited.size` via `Std.HashSet` cardinality and `queue.length`.
-  - Precision: pure file/syntax inspectors (such as `AspergillusV2.TypeDoctrine.checkProdSourceCommands`)
+  - Precision: pure file/syntax inspectors (such as `AspergillusV2.SourceDoctrine.checkSourceCommandsForRole`)
     that parse source text without elaborating or executing codegen produce zero false positives.
 -/
 
@@ -252,35 +252,6 @@ private inductive FoundName where
   | found (name : Name)
   deriving Repr, BEq, DecidableEq
 
-namespace FoundName
-
-private def orElse : FoundName → FoundName → FoundName
-  | .found n, _ => .found n
-  | .absent, b  => b
-
-private def isFound : FoundName → Bool
-  | .found _ => true
-  | .absent  => false
-
-end FoundName
-
-/-- Closed reachability summary collected for a single inspected declaration (zero raw primitives). -/
-private structure ReachState where
-  parserHit  : FoundName
-  codegenHit : FoundName
-  dynStrHit  : FoundName
-
-private def ReachState.empty : ReachState :=
-  { parserHit := .absent, codegenHit := .absent, dynStrHit := .absent }
-
-private def ReachState.allFound (st : ReachState) : Bool :=
-  st.parserHit.isFound && st.codegenHit.isFound && st.dynStrHit.isFound
-
-private def ReachState.record (st : ReachState) (cur : Name) : ReachState :=
-  { parserHit  := if isStringParserApi cur then st.parserHit.orElse (.found cur) else st.parserHit
-    codegenHit := if isCodegenExecApi cur then st.codegenHit.orElse (.found cur) else st.codegenHit
-    dynStrHit  := if isDynamicStringApi cur then st.dynStrHit.orElse (.found cur) else st.dynStrHit }
-
 private def peelMData : Expr → Expr
   | .mdata _ inner => peelMData inner
   | e => e
@@ -342,42 +313,55 @@ private def bodyCallees (env : Environment) (constMap : Std.HashMap Name Constan
   let unsafeRec := Name.str cur "_unsafe_rec"
   if constMap.contains unsafeRec then unsafeRec :: withImpl else withImpl
 
-/-- Visit-once transitive call-graph walk over `constMap`, stopping expansion at verified
-    `sysrootModules` boundaries and matched Lean API entrypoints. Terminates structurally on
-    `(constMap.size - visited.size, queue.length)` with zero arbitrary fuel and zero `partial`. -/
-private def walkReachGo (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
-    (sysrootModules : Std.HashSet Name)
-    (visited : Std.HashSet Name) (hsub : ∀ n ∈ visited, n ∈ constMap)
-    (st : ReachState) (queue : List Name) : ReachState :=
-  if st.allFound then st
-  else
-    match queue with
-    | [] => st
-    | cur :: rest =>
-      let st1 := st.record cur
-      if st1.allFound then st1
-      else if hseen : visited.contains cur then
-        walkReachGo env constMap sysrootModules visited hsub st1 rest
+private def isStopApi (n : Name) : Bool :=
+  isStringParserApi n || isCodegenExecApi n || isDynamicStringApi n
+
+/-- Build the reverse call graph (`callee ↦ callers`) once across all non-sysroot, non-API
+    computational declarations in `env`, so reachability from all API sets runs in `O(V + E)`
+    total instead of re-walking expression trees per target declaration. -/
+private def buildReverseCallGraph (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
+    (sysrootModules : Std.HashSet Name) : Std.HashMap Name (List Name) :=
+  TypeDoctrine.foldConstants env ({} : Std.HashMap Name (List Name)) fun rev nm ci =>
+    match ci with
+    | .defnInfo _ | .opaqueInfo _ =>
+      if isSysrootModule env sysrootModules nm || isStopApi nm then rev
       else
-        match hfind : constMap[cur]? with
-        | none =>
-          walkReachGo env constMap sysrootModules visited hsub st1 rest
-        | some ci =>
-          have _hnot : cur ∉ visited := fun h => hseen (Std.HashSet.contains_iff_mem.mpr h)
-          have hmem : cur ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-          have hsub' : ∀ n ∈ visited.insert cur, n ∈ constMap := fun n hn =>
-            match Std.HashSet.mem_insert.mp hn with
-            | .inl hbeq => (beq_iff_eq.mp hbeq) ▸ hmem
-            | .inr hold => hsub n hold
-          let stopHere :=
-            isSysrootModule env sysrootModules cur ||
-            isStringParserApi cur ||
-            isCodegenExecApi cur ||
-            isDynamicStringApi cur
-          let nextQueue :=
-            if stopHere then rest
-            else bodyCallees env constMap cur ci ++ rest
-          walkReachGo env constMap sysrootModules (visited.insert cur) hsub' st1 nextQueue
+        (bodyCallees env constMap nm ci).foldl (init := rev) fun m callee =>
+          let existing := match m[callee]? with | some cs => cs | none => []
+          m.insert callee (nm :: existing)
+    | _ => rev
+
+/-- Single-pass reverse reachability walk over `revAdj`, mapping every non-sysroot constant that
+    transitively calls some API in `seeds` to a witness API name in `seeds`. Terminates
+    structurally on `(constMap.size - visited.size, queue.length)` with zero arbitrary fuel and
+    zero `partial`. -/
+private def reverseReachGo (constMap : Std.HashMap Name ConstantInfo)
+    (revAdj : Std.HashMap Name (List Name))
+    (visited : Std.HashSet Name) (hsub : ∀ n ∈ visited, n ∈ constMap)
+    (witness : Std.HashMap Name Name) (queue : List (Name × Name)) :
+    Std.HashMap Name Name :=
+  match queue with
+  | [] => witness
+  | (cur, originApi) :: rest =>
+    if hseen : visited.contains cur then
+      reverseReachGo constMap revAdj visited hsub witness rest
+    else
+      match hfind : constMap[cur]? with
+      | none =>
+        reverseReachGo constMap revAdj visited hsub witness rest
+      | some _ =>
+        have _hnot : cur ∉ visited := fun h => hseen (Std.HashSet.contains_iff_mem.mpr h)
+        have hmem : cur ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
+        have hsub' : ∀ n ∈ visited.insert cur, n ∈ constMap := fun n hn =>
+          match Std.HashSet.mem_insert.mp hn with
+          | .inl hbeq => (beq_iff_eq.mp hbeq) ▸ hmem
+          | .inr hold => hsub n hold
+        let visited' := visited.insert cur
+        let witness' := witness.insert cur originApi
+        let parents := match revAdj[cur]? with | some ps => ps | none => []
+        let nextQueue := parents.foldl (init := rest) fun q p =>
+          if visited'.contains p then q else (p, originApi) :: q
+        reverseReachGo constMap revAdj visited' hsub' witness' nextQueue
 termination_by (constMap.size - visited.size, queue.length)
 decreasing_by
   all_goals simp_wf
@@ -385,46 +369,45 @@ decreasing_by
     | exact Prod.Lex.left _ _ (hashSet_insert_measure_lt hsub ‹_› ‹_›)
     | exact Prod.Lex.right _ (by simp)
 
-private def inspectDeclaration (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
-    (sysrootModules : Std.HashSet Name) (nm : Name) (ci : ConstantInfo) : Option StringSpliceFinding :=
-  let ⟨visited0, hsub0⟩ : { v : Std.HashSet Name // ∀ n ∈ v, n ∈ constMap } :=
-    match hfind : constMap[nm]? with
-    | some _ =>
-      have hmem : nm ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-      ⟨({} : Std.HashSet Name).insert nm, fun n hn =>
-        match Std.HashSet.mem_insert.mp hn with
-        | .inl hbeq => (beq_iff_eq.mp hbeq) ▸ hmem
-        | .inr hold => False.elim (by simp at hold)⟩
-    | none => ⟨{}, fun _ h => False.elim (by simp at h)⟩
-  let seeds := bodyCallees env constMap nm ci
-  let st := walkReachGo env constMap sysrootModules visited0 hsub0 ReachState.empty seeds
-  match st.parserHit with
-  | .absent => none
-  | .found parserNm =>
+private def computeApiWitnesses (constMap : Std.HashMap Name ConstantInfo)
+    (revAdj : Std.HashMap Name (List Name)) (seeds : List Name) : Std.HashMap Name Name :=
+  let initQueue : List (Name × Name) :=
+    seeds.foldl (init := []) fun acc api =>
+      let callers := match revAdj[api]? with | some cs => cs | none => []
+      callers.foldl (init := acc) fun q caller => (caller, api) :: q
+  reverseReachGo constMap revAdj {} (fun _ h => by simp at h) {} initQueue
+
+private def inspectDeclaration (constMap : Std.HashMap Name ConstantInfo)
+    (parserWitness codegenWitness dynStrWitness : Std.HashMap Name Name)
+    (nm : Name) (ci : ConstantInfo) : Option StringSpliceFinding :=
+  match parserWitness[nm]? with
+  | none => none
+  | some parserNm =>
     let elabTypeHit := elabOrMacroTypeOf constMap ci.type
-    match st.codegenHit, elabTypeHit with
-    | .found codegenNm, _ =>
+    match codegenWitness[nm]?, elabTypeHit with
+    | some codegenNm, _ =>
       let reason : StringSpliceReason :=
-        if st.dynStrHit.isFound then .stringConcatParserCall
-        else .dynamicParserInElaborator
+        match dynStrWitness[nm]? with
+        | some _ => .stringConcatParserCall
+        | none   => .dynamicParserInElaborator
       some {
         declName           := nameToNonEmpty "<decl>:" (userName nm)
         parserCallee       := nameToNonEmpty "<parser>:" parserNm
         elabOrFormatCallee := nameToNonEmpty "<elab>:" codegenNm
         reason             := reason
       }
-    | .absent, .found elabTyNm =>
+    | none, .found elabTyNm =>
       let (reason, secondCallee) : StringSpliceReason × Name :=
-        match st.dynStrHit with
-        | .found fmtNm => (.stringConcatParserCall, fmtNm)
-        | .absent      => (.dynamicParserInElaborator, elabTyNm)
+        match dynStrWitness[nm]? with
+        | some fmtNm => (.stringConcatParserCall, fmtNm)
+        | none       => (.dynamicParserInElaborator, elabTyNm)
       some {
         declName           := nameToNonEmpty "<decl>:" (userName nm)
         parserCallee       := nameToNonEmpty "<parser>:" parserNm
         elabOrFormatCallee := nameToNonEmpty "<elab>:" secondCallee
         reason             := reason
       }
-    | .absent, .absent => none
+    | none, .absent => none
 
 private def findingLess (a b : StringSpliceFinding) : Bool :=
   a.declName.raw < b.declName.raw ||
@@ -439,6 +422,10 @@ def checkStringSplicedCodegen (env : Environment) (sysrootModules : Std.HashSet 
   if targetModules.isEmpty then []
   else
     let constMap := envConstMap env
+    let revAdj := buildReverseCallGraph env constMap sysrootModules
+    let parserWitness := computeApiWitnesses constMap revAdj stringParserApiNames
+    let codegenWitness := computeApiWitnesses constMap revAdj codegenExecApiNames
+    let dynStrWitness := computeApiWitnesses constMap revAdj dynamicStringApiNames
     let targetSet : Std.HashSet String := targetModules.foldl (fun s m => s.insert m.raw) {}
     let findings := TypeDoctrine.foldConstants env ([] : List StringSpliceFinding) fun acc nm ci =>
       match ci with
@@ -446,7 +433,7 @@ def checkStringSplicedCodegen (env : Environment) (sysrootModules : Std.HashSet 
         match TypeDoctrine.moduleNameOf env nm with
         | some mn =>
           if targetSet.contains mn.toString && !isCompilerInternalAux env nm then
-            match inspectDeclaration env constMap sysrootModules nm ci with
+            match inspectDeclaration constMap parserWitness codegenWitness dynStrWitness nm ci with
             | some f => f :: acc
             | none => acc
           else acc

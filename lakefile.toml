@@ -13,12 +13,17 @@ warningAsError = true
 [exophial]
 inspectionLib = "AspergillusV2"
 shellLib = "AspergillusV2Shell"
+testLib = "Tests"
 
 [[lean_lib]]
 name = "AspergillusV2"
 
 [[lean_lib]]
 name = "AspergillusV2Shell"
+
+[[lean_lib]]
+name = "Tests"
+roots = ["Tests.NewDoctrineTests"]
 
 [[lean_exe]]
 name = "aspergillus"

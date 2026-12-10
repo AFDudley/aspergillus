@@ -6,6 +6,7 @@ import AspergillusV2.TypeDoctrine
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2Shell.ContractionOps
+import Tests.NewDoctrineTests
 
 /-!
   Real-surface end-to-end test suite for `aspergillus` v2 (`Tests.Main`).
@@ -460,7 +461,7 @@ def counterexample : ViolationTag → Counterexample
       one "#eval" (.append domainFile "\n#eval 1 + 1\n"),
       [ one "#print" (.append domainFile "\n#print Nat\n"),
         one "#check" (.append domainFile "\n#check Nat\n"),
-        one "set_option" (.append domainFile "\nset_option maxRecDepth 1024\n"),
+        one "set_option pp.all true" (.append domainFile "\nset_option pp.all true\n"),
         one "#print in inspection lib" (.append inspectFile "\n#print Nat\n"),
         one "#guard (unparseable under loadExts := false)"
           (.append domainFile "\n#guard true\n\ndef afterGuard : Nat := 1\n"),
@@ -498,7 +499,7 @@ def counterexample : ViolationTag → Counterexample
           (.append inspectFile "\nrun_meta pure ()\n"),
         one "open … in #eval" (.append domainFile "\nopen Nat in\n#eval 1\n"),
         one "open … in open … in #eval" (.append domainFile "\nopen Nat in\nopen List in\n#eval 1\n"),
-        one "set_option … in #eval" (.append domainFile "\nset_option maxRecDepth 100 in\n#eval 1\n"),
+        one "set_option … in #eval" (.append domainFile "\nset_option pp.all true in\n#eval 1\n"),
         one "open … in macro" (.append domainFile "\nopen Nat in\nmacro \"foo\" : term => `(1)\n"),
         one "open … in #guard" (.append domainFile "\nopen Nat in\n#guard 1 + 1 == 2\n"),
         one "prefix boolean negation !\"{\" followed by #eval (A2)"
@@ -654,18 +655,34 @@ def counterexample : ViolationTag → Counterexample
         factsModule "" "recursive module with five theorems and no simp/grind lemma",
         factsModule "\n@[simp] def simpDef : Nat := 1\n" "recursive module with five theorems whose only @[simp] is on a def",
         factsModule "\nattribute [simp] Nat.add_comm\n" "recursive module with five theorems whose only simp is `attribute [simp]` of a foreign theorem" ]⟩
-  | .stringSplicedCodegen => .environmentOnly
-      "tag registered by build-graph workstream; binary counterexample lands with meta-string-splice checker"
-      (pure [mkViol .stringSplicedCodegen "pending" "tag registered"])
-  | .budgetOverrideInSource => .environmentOnly
-      "tag registered by build-graph workstream; binary counterexample lands with source-budget checker"
-      (pure [mkViol .budgetOverrideInSource "pending" "tag registered"])
-  | .unanchoredEmitter => .environmentOnly
-      "tag registered by build-graph workstream; binary counterexample lands with surface-doctrine checker"
-      (pure [mkViol .unanchoredEmitter "pending" "tag registered"])
-  | .deadParallelSurface => .environmentOnly
-      "tag registered by build-graph workstream; binary counterexample lands with surface-doctrine checker"
-      (pure [mkViol .deadParallelSurface "pending" "tag registered"])
+  | .stringSplicedCodegen => .binary ⟨
+      two "string-spliced runParserCategory + elabCommand in production exe"
+        (.prepend mainFile "import Lean\n")
+        (.append mainFile
+          "\ndef splicedElab (nm : String) : Lean.Elab.Command.CommandElabM Unit := do\n  let env ← Lean.getEnv\n  match Lean.Parser.runParserCategory env `command (\"def \" ++ nm ++ \" : Nat := 1\") \"<spliced>\" with\n  | .ok stx => Lean.Elab.Command.elabCommand stx\n  | .error err => Lean.throwError err\n"),
+      []⟩
+  | .budgetOverrideInSource => .binary ⟨
+      one "set_option maxHeartbeats in pure core"
+        (.append domainFile "\nset_option maxHeartbeats 4000000 in\ndef bigBudget : Nat := 1\n"),
+      [ one "set_option maxRecDepth in pure core"
+          (.append domainFile "\nset_option maxRecDepth 1024\n"),
+        one "set_option synthInstance.maxHeartbeats in pure core"
+          (.append domainFile "\nset_option synthInstance.maxHeartbeats 40000 in\ndef synthBudget : Nat := 1\n"),
+        one "set_option maxHeartbeats in production exe"
+          (.append mainFile "\nset_option maxHeartbeats 4000000 in\ndef exeBudget : Nat := 1\n") ]⟩
+  | .unanchoredEmitter => .binary ⟨
+      three "unproved recursive AST emitter in domain pure core"
+        (.append domainFile
+          "\ninductive MiniExpr where\n  | leaf\n  | node (a b : MiniExpr)\n\ndef MiniExpr.emit : MiniExpr → String\n  | .leaf => \"x\"\n  | .node a b => \"(\" ++ a.emit ++ \",\" ++ b.emit ++ \")\"\n")
+        (.prepend mainFile "import FixtureDomain\n")
+        (.replace mainFile "def main : IO UInt32 := pure 0"
+          "def main : IO UInt32 := do\n  let _ := MiniExpr.emit .leaf\n  pure 0"),
+      []⟩
+  | .deadParallelSurface => .binary ⟨
+      one "uncalled surface table over multi-constructor inductive in domain pure core"
+        (.append domainFile
+          "\ninductive MiniMode where\n  | fast\n  | slow\n\ndef MiniMode.label : MiniMode → String\n  | .fast => \"fast\"\n  | .slow => \"slow\"\n"),
+      []⟩
 
 /-! ### Scratch repository plumbing -/
 
@@ -2040,7 +2057,9 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
       run := runRegionConfinementE2E bin scratch lakeEnv : Job },
     { label := "meta-and-test-lib-roles / metaLib + testLib + emitterLibs positive pass and 13 negative refusals (import confinement, subprocess, escape hatch, build-graph disjointness)"
       run := runMetaAndTestLibRolesE2E bin scratch lakeEnv : Job }]
-  runJobs failures (tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs)
+  let newDoctrineRaw ← Tests.NewDoctrineTests.newDoctrineTestJobs bin scratch lakeEnv
+  let newDoctrineJobs : List Job := newDoctrineRaw.map fun (label, run) => { label, run }
+  runJobs failures (tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs ++ newDoctrineJobs)
 
 def main : IO UInt32 := do
   let cwd ← IO.currentDir

@@ -21,8 +21,7 @@ import AspergillusV2.TypeDoctrine
        `builtin_initialize`, and (in `.prodCoreOrShell`) `macro`/`elab` even when `loadExts := false`
        triggers parser error recovery.
   - Role policy:
-    - `.prodCoreOrShell`: strict declaration/scoping allowlist matching
-      `TypeDoctrine.checkProdSourceCommands`, classifying resource-budget overrides
+    - `.prodCoreOrShell`: strict declaration/scoping allowlist classifying resource-budget overrides
       (`maxHeartbeats`, `maxRecDepth`, `synthInstance.maxHeartbeats`, `synthInstance.maxSize`,
       `tactic.simp.maxSteps`, `grind.maxSteps`, `heartbeats`, `unlock_limits`, including `weak.*`
       prefixes) as `.budgetOverride` and all other non-allowlisted commands / `set_option` as

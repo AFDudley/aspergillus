@@ -6,6 +6,9 @@ import Lake.Config.Artifact
 import Lake.Toml.Decode
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.ProofQuality
+import AspergillusV2.MetaDoctrine
+import AspergillusV2.SurfaceDoctrine
+import AspergillusV2.SourceDoctrine
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Domain
 
@@ -1534,21 +1537,43 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     (shellModsList.map (·.raw.toName))
     (exeModsList.map (·.raw.toName))
   let prodSafetyViols := checkProdSafety env sysrootModules shellAndMetaMods bg.authorizedToolModules bg.metaModules
+  let metaCodegenViols :=
+    (AspergillusV2.MetaDoctrine.checkStringSplicedCodegen env sysrootModules shellAndMetaMods).map
+      (·.toViolationWithTag .stringSplicedCodegen)
+  let emitterLibSet : Std.HashSet String :=
+    disc.snapshot.emitterLibs.foldl (fun s e => s.insert e.raw) {}
+  let anchoredEmitterMods : List NonEmptyText := dedupNonEmpty (
+    disc.snapshot.emitterLibs ++
+    (disc.snapshot.libs.filter fun l => emitterLibSet.contains l.name.raw).flatMap (·.modules))
+  let emitterViols :=
+    (AspergillusV2.SurfaceDoctrine.checkUnanchoredEmitters env bg.domainPureModules allLocalMods anchoredEmitterMods).map
+      (·.toViolationWithTags .unanchoredEmitter .deadParallelSurface)
+  let deadSurfaceViols :=
+    (AspergillusV2.SurfaceDoctrine.checkDeadParallelSurfaces env bg.domainPureModules allLocalMods
+      (dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules ++ bg.testModules))).map
+      (·.toViolationWithTags .unanchoredEmitter .deadParallelSurface)
   let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
-  -- Inspect EVERY production module's `.lean` source file (pure, shell, and exe) uniformly.
+  -- Inspect EVERY production module's `.lean` source file (pure, shell, exe, and metaLib) with its role.
   let allProdSourceMods := dedupNonEmpty (bg.pureModules ++ bg.shellAndExeModules)
-  let prodSourceFacts ← allProdSourceMods.mapM fun (modNE : NonEmptyText) => do
+  let prodSourceModSet : Std.HashSet String := allProdSourceMods.foldl (fun s m => s.insert m.raw) {}
+  let metaOnlySourceMods := bg.metaModules.filter fun m => !prodSourceModSet.contains m.raw
+  let scanSourceWithRole (role : AspergillusV2.SourceDoctrine.ModuleSourceRole) (modNE : NonEmptyText) :
+      DoctrineM (List ViolationKind) := do
     let (fullPath, labelPath) ← resolveModuleSourcePath repoRoot disc lakeSrcPath modNE.raw envRemedy
     let src ← tryIO "lean-parse: " envRemedy (IO.FS.readFile fullPath)
     let inputCtx := Lean.Parser.mkInputContext src labelPath
     let (_, initSt, _) ← tryIO "lean-parse: " envRemedy (Lean.Parser.parseHeader inputCtx)
-    pure (checkProdSourceCommands env modNE inputCtx initSt)
-  let evalViols := prodSourceFacts.flatten
+    pure ((AspergillusV2.SourceDoctrine.checkSourceCommandsForRole role env modNE inputCtx initSt).map
+      (·.toViolationWithTags .budgetOverrideInSource .evalInPureSource))
+  let prodSourceFacts ← allProdSourceMods.mapM (scanSourceWithRole .prodCoreOrShell)
+  let metaSourceFacts ← metaOnlySourceMods.mapM (scanSourceWithRole .metaLib)
+  let evalViols := prodSourceFacts.flatten ++ metaSourceFacts.flatten
   let proofQualityViols := AspergillusV2.ProofQuality.checkProofQuality env bg.pureModules
 
   let allViolations :=
-    bg.violations ++ shellProcViols ++ shellRegionViols ++ prodSafetyViols ++ evalViols ++
+    bg.violations ++ shellProcViols ++ shellRegionViols ++ prodSafetyViols ++
+    metaCodegenViols ++ emitterViols ++ deadSurfaceViols ++ evalViols ++
     conceptViols ++ rep.violations ++ proofQualityViols
 
   if !allViolations.isEmpty then

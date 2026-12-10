@@ -381,10 +381,14 @@ def checkUnanchoredEmitters
     (domainPureModules : List NonEmptyText)
     (allLocalModules : List NonEmptyText)
     (anchoredEmitterModules : List NonEmptyText := []) : List SurfaceFinding :=
+  if domainPureModules.isEmpty then []
+  else
   let domainSet := moduleSetOf domainPureModules
   let anchoredModSet := moduleSetOf anchoredEmitterModules
   let targetSet := domainSet.fold (init := ({} : Std.HashSet String)) fun s m =>
     if anchoredModSet.contains m then s else s.insert m
+  if targetSet.isEmpty then []
+  else
   let localSet := unionModuleSets (moduleSetOf allLocalModules) domainSet
   let localInds := localTypeInductives env localSet
   let depGraph := localInductiveDepGraph env localInds
@@ -429,6 +433,8 @@ def checkDeadParallelSurfaces
     (domainPureModules : List NonEmptyText)
     (allLocalModules : List NonEmptyText)
     (entryAndProofModules : List NonEmptyText) : List SurfaceFinding :=
+  if domainPureModules.isEmpty then []
+  else
   let domainSet := moduleSetOf domainPureModules
   let localSet := unionModuleSets (moduleSetOf allLocalModules) domainSet
   let scanSet := unionModuleSets localSet (moduleSetOf entryAndProofModules)
