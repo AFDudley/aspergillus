@@ -448,6 +448,7 @@ private structure DecodedExophialSection where
   trampolineModule            : OptionalModuleName
   testHarnessModule           : OptionalModuleName
   canonicalCounterexampleDecl : OptionalModuleName
+  boundaryEnums               : List NonEmptyText
 
 private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText) :
     DoctrineM DecodedExophialSection := do
@@ -463,6 +464,7 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
       trampolineModule            := .none
       testHarnessModule           := .none
       canonicalCounterexampleDecl := .none
+      boundaryEnums               := []
     }
   | some (.table _ etbl) =>
     let mut insp : PackageName := .unnamed
@@ -474,6 +476,7 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
     let mut trampMod : OptionalModuleName := .none
     let mut harnessMod : OptionalModuleName := .none
     let mut canonDecl : OptionalModuleName := .none
+    let mut bEnums : List NonEmptyText := []
     for (k, v) in etbl.items do
       match k.toString, v with
       | "inspectionLib", .string _ s =>
@@ -506,6 +509,12 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
       | "canonicalCounterexampleDecl", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
         canonDecl := .some ne
+      | "boundaryEnums", .array _ items =>
+        let parsed ← items.toList.mapM fun
+          | .string _ s => liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
+          | _ => throw (mkRefusal "build-graph: "
+              "every entry in [exophial].boundaryEnums must be a non-empty string" remedy)
+        bEnums := dedupNonEmpty parsed
       | key, _ =>
         throw (mkRefusal "build-graph: "
           s!"invalid or unknown key '{key}' in [exophial] section of lakefile.toml"
@@ -520,6 +529,7 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
       trampolineModule            := trampMod
       testHarnessModule           := harnessMod
       canonicalCounterexampleDecl := canonDecl
+      boundaryEnums               := bEnums
     }
   | some _ =>
     throw (mkRefusal "build-graph: " "[exophial] in lakefile.toml must be a TOML table" remedy)
@@ -1356,6 +1366,7 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       emitterLibs                 := emitterLibs
       testHarnessModule           := exophialSec.testHarnessModule
       canonicalCounterexampleDecl := exophialSec.canonicalCounterexampleDecl
+      boundaryEnums               := exophialSec.boundaryEnums
     }
     return some {
       snapshot       := snap
@@ -1605,7 +1616,9 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
       (disc.snapshot.exes.filter fun e => e.name == td).flatMap fun e => e.root :: e.modules
   let declaredTestSeeds := dedupNonEmpty (declaredTestLibMods ++ declaredTestDriverMods)
   let testDoctrineExplicit :=
-    disc.snapshot.testHarnessModule != .none || disc.snapshot.canonicalCounterexampleDecl != .none
+    disc.snapshot.testHarnessModule != .none ||
+    disc.snapshot.canonicalCounterexampleDecl != .none ||
+    !disc.snapshot.boundaryEnums.isEmpty
   let harnessMods : List NonEmptyText :=
     match disc.snapshot.testHarnessModule with
     | .some hm => [hm]
@@ -1614,7 +1627,7 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     if declaredTestSeeds.isEmpty then
       if testDoctrineExplicit then
         pure [mkViol .invalidBuildGraph "lakefile.toml"
-          "[exophial].testHarnessModule / canonicalCounterexampleDecl requires a declared testDriver or testLib"]
+          "[exophial].testHarnessModule / canonicalCounterexampleDecl / boundaryEnums requires a declared testDriver or testLib"]
       else
         pure []
     else
@@ -1663,6 +1676,7 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
               if let .ok ne := NonEmptyText.parse ms then
                 discoveredTestMods := ne :: discoveredTestMods
         let testMods := dedupNonEmpty discoveredTestMods.reverse
+        let boundarySourceMods := dedupNonEmpty (bg.authorizedToolModules ++ anchoredEmitterMods)
         let findings := AspergillusV2.TestDoctrine.checkTestDoctrine
           testEnv
           testSysrootMods
@@ -1672,11 +1686,14 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
           harnessMods
           localLibMods
           disc.snapshot.canonicalCounterexampleDecl
+          boundarySourceMods
+          disc.snapshot.boundaryEnums
         pure (findings.map (·.toViolationWithTags
           .testBypassesHarness
           .pureLogicInRuntimeTest
           .duplicateViolationWitness
-          .subsumedByKernelProof))
+          .subsumedByKernelProof
+          .untestedBoundaryConstructor))
 
   let allViolations :=
     bg.violations ++ shellProcViols ++ shellRegionViols ++ prodSafetyViols ++

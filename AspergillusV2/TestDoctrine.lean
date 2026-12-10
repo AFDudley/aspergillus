@@ -29,23 +29,26 @@ inductive TestFindingKind where
   | pureLogicInRuntimeTest
   | duplicateViolationWitness
   | subsumedByKernelProof
+  | untestedBoundaryConstructor
   deriving Repr, BEq, DecidableEq
 
 namespace TestFindingKind
 
 /-- Stable machine-readable identifier for each `TestFindingKind`. -/
 def code : TestFindingKind → String
-  | .testBypassesHarness       => "testBypassesHarness"
-  | .pureLogicInRuntimeTest    => "pureLogicInRuntimeTest"
-  | .duplicateViolationWitness => "duplicateViolationWitness"
-  | .subsumedByKernelProof     => "subsumedByKernelProof"
+  | .testBypassesHarness         => "testBypassesHarness"
+  | .pureLogicInRuntimeTest      => "pureLogicInRuntimeTest"
+  | .duplicateViolationWitness   => "duplicateViolationWitness"
+  | .subsumedByKernelProof       => "subsumedByKernelProof"
+  | .untestedBoundaryConstructor => "untestedBoundaryConstructor"
 
 /-- Exhaustive list of all `TestFindingKind` constructors. -/
 def all : List TestFindingKind :=
   [ .testBypassesHarness,
     .pureLogicInRuntimeTest,
     .duplicateViolationWitness,
-    .subsumedByKernelProof ]
+    .subsumedByKernelProof,
+    .untestedBoundaryConstructor ]
 
 theorem mem_all (k : TestFindingKind) : k ∈ all := by
   cases k <;> simp [all]
@@ -68,14 +71,15 @@ structure TestFinding where
 /-- Map a `TestFinding` into `TypeDoctrine.ViolationKind` using caller-supplied
     `TypeDoctrine.ViolationTag` values (decoupled from `TypeDoctrine.lean`). -/
 def TestFinding.toViolationWithTags
-    (bypassTag pureRuntimeTag dupWitnessTag subsumedTag : TypeDoctrine.ViolationTag)
+    (bypassTag pureRuntimeTag dupWitnessTag subsumedTag boundaryTag : TypeDoctrine.ViolationTag)
     (f : TestFinding) : TypeDoctrine.ViolationKind :=
   let tag :=
     match f.kind with
-    | .testBypassesHarness       => bypassTag
-    | .pureLogicInRuntimeTest    => pureRuntimeTag
-    | .duplicateViolationWitness => dupWitnessTag
-    | .subsumedByKernelProof     => subsumedTag
+    | .testBypassesHarness         => bypassTag
+    | .pureLogicInRuntimeTest      => pureRuntimeTag
+    | .duplicateViolationWitness   => dupWitnessTag
+    | .subsumedByKernelProof       => subsumedTag
+    | .untestedBoundaryConstructor => boundaryTag
   { tag := tag, target := f.declName, detail := f.detail }
 
 /-- Reflexive total preorder on `TestFinding` for deterministic sorting by
@@ -951,11 +955,145 @@ def checkSubsumedByKernelProof
           findings ++ acc
       sortFindings (foldModuleConstants env testSet {} {} [] step)
 
+/-! ### Detector 5: `checkBoundaryExhaustiveness` (`untestedBoundaryConstructor`) -/
+
+private def isPrivateDecl (nm : Name) : Bool :=
+  (privateToUserName? nm).isSome
+
+private def hasInstancePrefix (instSet : Std.HashSet Name) : Name → Bool
+  | .anonymous    => false
+  | nm@(.str p _) => instSet.contains nm || hasInstancePrefix instSet p
+  | nm@(.num p _) => instSet.contains nm || hasInstancePrefix instSet p
+
+private def boundaryStandardTypeclassHeads : List Name :=
+  [ ``Repr, ``ToString, ``BEq, ``DecidableEq, ``Decidable, ``Inhabited, ``Hashable,
+    ``Ord, ``LT, ``LE, ``Append, ``EmptyCollection, ``LawfulBEq ]
+
+private def hasStandardTypeclassReturnHead (constMap : Std.HashMap Name ConstantInfo) (ty : Expr) : Bool :=
+  match (unfoldTypeHead constMap (returnTypeOf ty)).getAppFn with
+  | .const nm _ => boundaryStandardTypeclassHeads.contains nm
+  | _           => false
+
+private def isTypeLevelInductive (iv : InductiveVal) : Bool :=
+  match peelMData (returnTypeOf iv.type) with
+  | .sort .zero => false
+  | .sort _     => true
+  | _           => false
+
+private def hasAtLeastTwoCtors (iv : InductiveVal) : Bool :=
+  match iv.ctors with
+  | _ :: _ :: _ => true
+  | _           => false
+
+private def matchesExplicitBoundaryEnum (explicitEnums : List NonEmptyText) (nm : Name) : Bool :=
+  let u := userDeclName nm
+  let fullStr := u.toString
+  let lastStr := lastNameComponent u
+  explicitEnums.any fun e =>
+    fullStr == e.raw || lastStr == e.raw || fullStr.endsWith ("." ++ e.raw)
+
+/-- Enforce scoped boundary exhaustiveness: every local `Type`-level `inductive` type `T` (defined
+    in `allLocalModules`, with `≥ 2` constructors) that is either explicitly listed in
+    `explicitBoundaryEnums` or appears directly as a parameter type head of a non-private,
+    non-instance `defnInfo` in `boundarySourceModules` (authorized `ExternalTool` modules and
+    declared `emitterLibs`) must have every constructor `ctor ∈ indVal.ctors` transitively
+    referenced by `testModules`. -/
+def checkBoundaryExhaustiveness
+    (env : Environment)
+    (testModules : List NonEmptyText)
+    (allLocalModules : List NonEmptyText)
+    (boundarySourceModules : List NonEmptyText)
+    (explicitBoundaryEnums : List NonEmptyText := []) : List TestFinding :=
+  match testModules with
+  | [] => []
+  | _ :: _ =>
+    match boundarySourceModules, explicitBoundaryEnums with
+    | [], [] => []
+    | _, _ =>
+      let constMap := envConstMap env
+      let testSet := toModuleSet testModules
+      let allLocalSet := toModuleSet allLocalModules
+      let boundarySourceSet := toModuleSet boundarySourceModules
+      let scopeSet : Std.HashSet String :=
+        boundarySourceSet.fold (fun s m => s.insert m)
+          (allLocalSet.fold (fun s m => s.insert m) testSet)
+      let matchAuxSet := collectMatchAuxSet env scopeSet
+      let instSet := collectInstanceSet env scopeSet
+      -- 1. Collect all local `Type`-level inductives in `allLocalModules` with `≥ 2` constructors.
+      let localInds : Std.HashMap Name InductiveVal :=
+        foldModuleConstants env allLocalSet {} {} {} fun acc nm ci =>
+          if isInternalFast env matchAuxSet nm then acc
+          else
+            match ci with
+            | .inductInfo iv =>
+              if isTypeLevelInductive iv && hasAtLeastTwoCtors iv then
+                acc.insert nm iv
+              else acc
+            | _ => acc
+      if localInds.isEmpty then []
+      else
+        -- 2a. Explicit boundary enums listed in `explicitBoundaryEnums`.
+        let explicitMatched : Std.HashSet Name :=
+          if explicitBoundaryEnums.isEmpty then {}
+          else
+            localInds.fold (init := {}) fun acc indNm _ =>
+              if matchesExplicitBoundaryEnum explicitBoundaryEnums indNm then
+                acc.insert indNm
+              else acc
+        -- 2b. Structural boundary enums appearing directly as parameter type heads of
+        --     non-private, non-instance, non-internal `defnInfo` in `boundarySourceModules`.
+        let boundaryInds : Std.HashSet Name :=
+          foldModuleConstants env boundarySourceSet {} {} explicitMatched fun acc nm ci =>
+            if isPrivateDecl nm || isInternalFast env matchAuxSet nm || hasInstancePrefix instSet nm then
+              acc
+            else
+              match ci with
+              | .defnInfo dv =>
+                if hasStandardTypeclassReturnHead constMap dv.type then acc
+                else
+                  (collectParamDomains dv.type).foldl (init := acc) fun s dom =>
+                    match (unfoldTypeHead constMap dom).getAppFn with
+                    | .const tyName _ =>
+                      if localInds.contains tyName then s.insert tyName else s
+                    | _ => s
+              | _ => acc
+        if boundaryInds.isEmpty then []
+        else
+          -- 3. Collect all constants transitively referenced by all non-internal declarations
+          --    in `testModules` (single fast pass over `testModules` + their local test callees).
+          let testSeeds : List Name :=
+            foldModuleConstants env testSet {} {} [] fun acc nm ci =>
+              if isInternalFast env matchAuxSet nm then acc
+              else
+                match ci with
+                | .inductInfo _ | .ctorInfo _ | .recInfo _ | .quotInfo _ => acc
+                | _ => nm :: acc
+          let shouldExpandTest (cur : Name) (ci : ConstantInfo) : Bool :=
+            match ci with
+            | .inductInfo _ | .ctorInfo _ | .recInfo _ | .quotInfo _ => false
+            | _ => isInModSet env testSet cur
+          let testRefs : Std.HashSet Name :=
+            collectTransitiveCallees constMap shouldExpandTest testSeeds
+          -- 4. Emit `untestedBoundaryConstructor` for every constructor not referenced in `testRefs`.
+          let findings : List TestFinding :=
+            boundaryInds.fold (init := []) fun acc indNm =>
+              match localInds[indNm]? with
+              | none => acc
+              | some iv =>
+                let indStr := (userDeclName indNm).toString
+                iv.ctors.foldl (init := acc) fun acc2 ctor =>
+                  if testRefs.contains ctor then acc2
+                  else
+                    let ctorStr := (userDeclName ctor).toString
+                    mkFinding .untestedBoundaryConstructor indStr ctorStr
+                      s!"boundary inductive '{indStr}' constructor '{ctorStr}' is never referenced in testModules" :: acc2
+          sortFindings findings
+
 /-! ### Combined Deterministic Entrypoint -/
 
-/-- Run all four test-doctrine detectors (`INV-TEST-01..07`, Lean `INV-LIFT-01`) over
-    `testModules` in `env` and return findings sorted deterministically by
-    `(declName, kind, subject, detail)`. -/
+/-- Run all five test-doctrine detectors (`INV-TEST-01..07`, Lean `INV-LIFT-01`, and scoped
+    boundary exhaustiveness) over `testModules` in `env` and return findings sorted
+    deterministically by `(declName, kind, subject, detail)`. -/
 def checkTestDoctrine
     (env : Environment)
     (sysrootModules : Std.HashSet Name)
@@ -964,7 +1102,9 @@ def checkTestDoctrine
     (shellAndExeModules : List NonEmptyText)
     (harnessModules : List NonEmptyText)
     (allLocalModules : List NonEmptyText)
-    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName := .none) :
+    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName := .none)
+    (boundarySourceModules : List NonEmptyText := [])
+    (explicitBoundaryEnums : List NonEmptyText := []) :
     List TestFinding :=
   match testModules with
   | [] => []
@@ -973,45 +1113,51 @@ def checkTestDoctrine
     let f2 := checkPureLogicInRuntimeTest env sysrootModules testModules pureModules shellAndExeModules harnessModules
     let f3 := checkDuplicateViolationWitnesses env testModules harnessModules canonicalCounterexampleDecl
     let f4 := checkSubsumedByKernelProof env testModules allLocalModules
-    sortFindings (f1 ++ f2 ++ f3 ++ f4)
+    let f5 := checkBoundaryExhaustiveness env testModules allLocalModules boundarySourceModules explicitBoundaryEnums
+    sortFindings (f1 ++ f2 ++ f3 ++ f4 ++ f5)
 
 /-! ### Kernel-Checked Theorems (Standard Axioms Only) -/
 
 @[simp] theorem toViolationWithTags_testBypassesHarness
-    (b p d s : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
-    (TestFinding.toViolationWithTags b p d s ⟨.testBypassesHarness, declName, subject, detail⟩).tag = b :=
+    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+    (TestFinding.toViolationWithTags b p d s e ⟨.testBypassesHarness, declName, subject, detail⟩).tag = b :=
   rfl
 
 @[simp] theorem toViolationWithTags_pureLogicInRuntimeTest
-    (b p d s : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
-    (TestFinding.toViolationWithTags b p d s ⟨.pureLogicInRuntimeTest, declName, subject, detail⟩).tag = p :=
+    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+    (TestFinding.toViolationWithTags b p d s e ⟨.pureLogicInRuntimeTest, declName, subject, detail⟩).tag = p :=
   rfl
 
 @[simp] theorem toViolationWithTags_duplicateViolationWitness
-    (b p d s : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
-    (TestFinding.toViolationWithTags b p d s ⟨.duplicateViolationWitness, declName, subject, detail⟩).tag = d :=
+    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+    (TestFinding.toViolationWithTags b p d s e ⟨.duplicateViolationWitness, declName, subject, detail⟩).tag = d :=
   rfl
 
 @[simp] theorem toViolationWithTags_subsumedByKernelProof
-    (b p d s : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
-    (TestFinding.toViolationWithTags b p d s ⟨.subsumedByKernelProof, declName, subject, detail⟩).tag = s :=
+    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+    (TestFinding.toViolationWithTags b p d s e ⟨.subsumedByKernelProof, declName, subject, detail⟩).tag = s :=
+  rfl
+
+@[simp] theorem toViolationWithTags_untestedBoundaryConstructor
+    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+    (TestFinding.toViolationWithTags b p d s e ⟨.untestedBoundaryConstructor, declName, subject, detail⟩).tag = e :=
   rfl
 
 @[simp] theorem toViolationWithTags_target
-    (b p d s : TypeDoctrine.ViolationTag) (f : TestFinding) :
-    (f.toViolationWithTags b p d s).target = f.declName :=
+    (b p d s e : TypeDoctrine.ViolationTag) (f : TestFinding) :
+    (f.toViolationWithTags b p d s e).target = f.declName :=
   rfl
 
 @[simp] theorem toViolationWithTags_detail
-    (b p d s : TypeDoctrine.ViolationTag) (f : TestFinding) :
-    (f.toViolationWithTags b p d s).detail = f.detail :=
+    (b p d s e : TypeDoctrine.ViolationTag) (f : TestFinding) :
+    (f.toViolationWithTags b p d s e).detail = f.detail :=
   rfl
 
-/-- Soundness of tag projection: every `TestFinding` maps exclusively to one of the four supplied
+/-- Soundness of tag projection: every `TestFinding` maps exclusively to one of the five supplied
     `TypeDoctrine.ViolationTag`s. -/
 theorem toViolationWithTags_tag_mem
-    (b p d s : TypeDoctrine.ViolationTag) (f : TestFinding) :
-    (f.toViolationWithTags b p d s).tag ∈ [b, p, d, s] := by
+    (b p d s e : TypeDoctrine.ViolationTag) (f : TestFinding) :
+    (f.toViolationWithTags b p d s e).tag ∈ [b, p, d, s, e] := by
   cases f with
   | mk kind declName subject detail =>
     cases kind <;> simp [TestFinding.toViolationWithTags]
@@ -1052,41 +1198,57 @@ theorem sortFindings_perm (xs : List TestFinding) : (sortFindings xs).Perm xs :=
     checkSubsumedByKernelProof env [] allLocalModules = [] :=
   rfl
 
+@[simp] theorem checkBoundaryExhaustiveness_nil
+    (env : Environment)
+    (allLocalModules boundarySourceModules explicitBoundaryEnums : List NonEmptyText) :
+    checkBoundaryExhaustiveness env [] allLocalModules boundarySourceModules explicitBoundaryEnums = [] :=
+  rfl
+
+@[simp] theorem checkBoundaryExhaustiveness_nil_boundaries
+    (env : Environment) (m : NonEmptyText) (ms allLocalModules : List NonEmptyText) :
+    checkBoundaryExhaustiveness env (m :: ms) allLocalModules [] [] = [] :=
+  rfl
+
 @[simp] theorem checkTestDoctrine_nil
     (env : Environment) (sysrootModules : Std.HashSet Name)
     (pureModules shellAndExeModules harnessModules allLocalModules : List NonEmptyText)
-    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName) :
+    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName)
+    (boundarySourceModules explicitBoundaryEnums : List NonEmptyText) :
     checkTestDoctrine env sysrootModules [] pureModules shellAndExeModules harnessModules
-      allLocalModules canonicalCounterexampleDecl = [] :=
+      allLocalModules canonicalCounterexampleDecl boundarySourceModules explicitBoundaryEnums = [] :=
   rfl
 
 /-- Completeness and soundness of the combined entrypoint: when `testModules` is non-empty,
-    a finding `f` is emitted by `checkTestDoctrine` if and only if at least one of the four
+    a finding `f` is emitted by `checkTestDoctrine` if and only if at least one of the five
     detectors emits `f`. -/
 theorem mem_checkTestDoctrine_cons
     (env : Environment) (sysrootModules : Std.HashSet Name)
     (m : NonEmptyText) (ms pureModules shellAndExeModules harnessModules allLocalModules : List NonEmptyText)
-    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName) (f : TestFinding) :
+    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName)
+    (boundarySourceModules explicitBoundaryEnums : List NonEmptyText) (f : TestFinding) :
     f ∈ checkTestDoctrine env sysrootModules (m :: ms) pureModules shellAndExeModules harnessModules
-      allLocalModules canonicalCounterexampleDecl ↔
+      allLocalModules canonicalCounterexampleDecl boundarySourceModules explicitBoundaryEnums ↔
       f ∈ checkTestHarnessConfinement env sysrootModules (m :: ms) harnessModules ∨
       f ∈ checkPureLogicInRuntimeTest env sysrootModules (m :: ms) pureModules shellAndExeModules harnessModules ∨
       f ∈ checkDuplicateViolationWitnesses env (m :: ms) harnessModules canonicalCounterexampleDecl ∨
-      f ∈ checkSubsumedByKernelProof env (m :: ms) allLocalModules := by
+      f ∈ checkSubsumedByKernelProof env (m :: ms) allLocalModules ∨
+      f ∈ checkBoundaryExhaustiveness env (m :: ms) allLocalModules boundarySourceModules explicitBoundaryEnums := by
   simp [checkTestDoctrine, List.mem_append]
 
 /-- Exact finding-count conservation: `checkTestDoctrine` neither drops nor duplicates findings
-    produced by the four detectors. -/
+    produced by the five detectors. -/
 theorem length_checkTestDoctrine_cons
     (env : Environment) (sysrootModules : Std.HashSet Name)
     (m : NonEmptyText) (ms pureModules shellAndExeModules harnessModules allLocalModules : List NonEmptyText)
-    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName) :
+    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName)
+    (boundarySourceModules explicitBoundaryEnums : List NonEmptyText) :
     (checkTestDoctrine env sysrootModules (m :: ms) pureModules shellAndExeModules harnessModules
-      allLocalModules canonicalCounterexampleDecl).length =
+      allLocalModules canonicalCounterexampleDecl boundarySourceModules explicitBoundaryEnums).length =
       (checkTestHarnessConfinement env sysrootModules (m :: ms) harnessModules).length +
       (checkPureLogicInRuntimeTest env sysrootModules (m :: ms) pureModules shellAndExeModules harnessModules).length +
       (checkDuplicateViolationWitnesses env (m :: ms) harnessModules canonicalCounterexampleDecl).length +
-      (checkSubsumedByKernelProof env (m :: ms) allLocalModules).length := by
+      (checkSubsumedByKernelProof env (m :: ms) allLocalModules).length +
+      (checkBoundaryExhaustiveness env (m :: ms) allLocalModules boundarySourceModules explicitBoundaryEnums).length := by
   simp [checkTestDoctrine, List.length_append, Nat.add_assoc]
 
 end AspergillusV2.TestDoctrine

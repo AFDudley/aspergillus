@@ -6,6 +6,7 @@ import AspergillusV2.TypeDoctrine
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2Shell.ContractionOps
+import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.TestHarness
 
 /-!
@@ -791,6 +792,21 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
       [ one "ground 0-binder theorem testing FixtureDomain.Color.next subsumed by Color.next_next"
           (.write "Tests/Main.lean"
             "import FixtureDomain\n\ntheorem groundColorExample : FixtureDomain.Color.next .red = .green := rfl\n\ndef main : IO UInt32 := pure 0\n") ]⟩
+  | .untestedBoundaryConstructor => .binary ⟨
+      three "2-ctor ToolCmd passed to FixtureShell.ExternalTool where Tests.Main only tests .ping"
+        (.append domainFile
+          "\ninductive ToolCmd where\n  | ping\n  | pong\n  deriving BEq, DecidableEq\n")
+        (.write "FixtureShell/ExternalTool.lean"
+          "import FixtureDomain\n\nnamespace FixtureShell.ExternalTool\n\ndef runTrue : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n\ndef runToolCmd (c : ToolCmd) : IO UInt32 := do\n  let bin := match c with | .ping => \"true\" | .pong => \"true\"\n  let out ← IO.Process.output { cmd := bin }\n  pure out.exitCode\n\nend FixtureShell.ExternalTool\n")
+        (.write "Tests/Main.lean"
+          "import FixtureDomain\nimport FixtureShell.ExternalTool\n\ndef testPingOnly : IO UInt32 :=\n  FixtureShell.ExternalTool.runToolCmd .ping\n\ndef main : IO UInt32 := testPingOnly\n"),
+      [ three "explicit [exophial].boundaryEnums = [\"CliAction\"] where Tests.Main only tests .check"
+          (.replace lakefile "shellLib = \"FixtureShell\""
+            "shellLib = \"FixtureShell\"\nboundaryEnums = [\"CliAction\"]")
+          (.append domainFile
+            "\ninductive CliAction where\n  | check\n  | format\n  deriving BEq, DecidableEq\n")
+          (.write "Tests/Main.lean"
+            "import FixtureDomain\n\ndef testCliCheck : IO UInt32 := do\n  let _ := CliAction.check\n  let _ ← IO.getEnv \"HOME\"\n  pure 0\n\ndef main : IO UInt32 := testCliCheck\n") ]⟩
 
 /-! ### Scratch repository plumbing -/
 
@@ -1050,17 +1066,36 @@ private def idiomEdits : List FileEdit := [
     "def readIt (p : System.FilePath) : IO String := do\n  IO.println \"reading\"\n  IO.FS.readFile p\n\n" ++
     "def viaTool : IO UInt32 := FixtureShell.ExternalTool.runTrue\n"),
   .prepend "FixtureShell/ExternalTool.lean" "import FixtureDomain\n",
+  .append domainFile (
+    "\ninductive ToolCmd where\n  | ping\n  | pong\n  deriving BEq, DecidableEq\n\n" ++
+    "inductive CliAction where\n  | check\n  | format\n  deriving BEq, DecidableEq\n"),
   .append "FixtureShell/ExternalTool.lean" (
     "\n@[extern \"lean_nat_add\"]\nopaque FixtureShell.ExternalTool.extAdd (a b : Nat) : Nat\n\n" ++
     "def FixtureShell.ExternalTool.runClosedTool (t : FixtureDomain.Color) (args : Array String) : IO IO.Process.Output :=\n" ++
     "  let bin := match t with | .red => \"true\" | .green => \"false\"\n" ++
-    "  IO.Process.output { cmd := bin, args }\n"),
+    "  IO.Process.output { cmd := bin, args }\n\n" ++
+    "def FixtureShell.ExternalTool.runToolCmd (c : ToolCmd) : IO UInt32 := do\n" ++
+    "  let bin := match c with | .ping => \"true\" | .pong => \"true\"\n" ++
+    "  let out ← IO.Process.output { cmd := bin }\n" ++
+    "  pure out.exitCode\n"),
   .append domainFile (
     "\n-- set_option maxHeartbeats 4000000\n" ++
     "/- set_option maxRecDepth 2000 -/\n" ++
     "def budgetDocNote : String := \"set_option maxHeartbeats 4000000\"\n"),
+  .replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nboundaryEnums = [\"CliAction\"]",
   .replace lakefile "name = \"FixtureShell\"" "name = \"FixtureShell\"\nmoreLeancArgs = [\"-I.\"]",
   .write "Tests/Helper.lean" "def testHelper : Nat := 1\n",
+  .write "Tests/Main.lean" (
+    "import FixtureDomain\nimport FixtureShell.ExternalTool\n\n" ++
+    "def testBoundaryExhaustive : IO UInt32 := do\n" ++
+    "  let _ ← FixtureShell.ExternalTool.runClosedTool .red #[]\n" ++
+    "  let _ ← FixtureShell.ExternalTool.runClosedTool .green #[]\n" ++
+    "  let _ ← FixtureShell.ExternalTool.runToolCmd .ping\n" ++
+    "  let _ ← FixtureShell.ExternalTool.runToolCmd .pong\n" ++
+    "  let _ := CliAction.check\n" ++
+    "  let _ := CliAction.format\n" ++
+    "  pure 0\n\n" ++
+    "def main : IO UInt32 := testBoundaryExhaustive\n"),
   .prepend "FixtureShell.lean" "import FixtureShell.Reader\n"]
 
 private def runIdiomCorpus (ops : HarnessOps) (bin template scratch : System.FilePath)
@@ -1959,7 +1994,11 @@ def metaStatus : PureCore.Status := .ready
 
 end AppMeta
 "##
-    writeBase "AppTest.lean" r##"/-! Test helper library exempt from pure-core TypeDoctrine (raw primitives + #guard + IO allowed). -/
+    writeBase "AppTest.lean" r##"import PureCore.Types.Values
+import AppEmit
+import AppShell.ExternalTool
+
+/-! Test helper library exempt from pure-core TypeDoctrine (raw primitives + #guard + IO allowed). -/
 
 namespace AppTest
 
@@ -1971,7 +2010,10 @@ structure RawFixture where
 
 def runHelper : IO UInt32 := do
   let _ : RawFixture := { label := "ok", count := 1 }
-  pure 0
+  let leaf := AppEmit.EmitAst.lit (PureCore.Types.Values.NonEmptyText.ofLiteral "x")
+  let pair := AppEmit.EmitAst.pair leaf leaf
+  let _ := AppEmit.EmitAst.emit pair
+  AppShell.ExternalTool.runTrue
 
 end AppTest
 "##
@@ -1996,6 +2038,40 @@ def main : IO UInt32 := do
   catch e => return .error s!"IO error: {e}"
   finally
     let _ ← (IO.FS.removeDirAll base).toBaseIO
+
+/-- Real runtime boundary check exercising every constructor of
+    `AspergillusV2.Types.Domain.ExternalTool` and `AspergillusV2Shell.ExternalTool.ExitPolicy`. -/
+private def runExternalToolBoundaryCheck : IO (Except String Unit) := do
+  match ← AspergillusV2Shell.ExternalTool.runTool .git #["--version"] .requireZeroAndEmptyStderr with
+  | .error e => return .error s!"ExternalTool.git / requireZeroAndEmptyStderr failed: {e}"
+  | .ok (out : String) =>
+    if !hasSub out "git" then
+      return .error s!"unexpected git --version output: {out}"
+  match ← AspergillusV2Shell.ExternalTool.runTool .lake #["--version"] .requireZero with
+  | .error e => return .error s!"ExternalTool.lake / requireZero failed: {e}"
+  | .ok ((out, _) : String × String) =>
+    if out.trimAscii.toString.isEmpty then
+      return .error "lake --version returned empty stdout"
+  match ← AspergillusV2Shell.ExternalTool.runTool .git #["--version"] (.requireCodeAndEmptyStderr 0) with
+  | .error e => return .error s!"ExternalTool.git / requireCodeAndEmptyStderr 0 failed: {e}"
+  | .ok (out : String) =>
+    if !hasSub out "git" then
+      return .error s!"unexpected git --version output under requireCodeAndEmptyStderr: {out}"
+  match ← AspergillusV2Shell.ExternalTool.runTool .git #["--version"] .probeExitStatus with
+  | .error e => return .error s!"ExternalTool.git / probeExitStatus failed: {e}"
+  | .ok (.exitedZero out _) =>
+    if !hasSub out "git" then
+      return .error s!"unexpected git --version output under probeExitStatus: {out}"
+  | .ok (.exitedNonZero code _ stderr) =>
+    return .error s!"git --version unexpectedly exited {code}: {stderr}"
+  match ← AspergillusV2Shell.ExternalTool.resolveToolPath .pantograph with
+  | .ok p =>
+    if p.trimAscii.toString.isEmpty then
+      return .error "ExternalTool.pantograph resolved to empty path"
+  | .error e =>
+    if !hasSub e "pantograph" then
+      return .error s!"ExternalTool.pantograph failure did not mention pantograph: {e}"
+  return .ok ()
 
 /-! ### Driver -/
 
@@ -2110,7 +2186,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("region-confinement / PureCore.Chart + AppShell.Trampoline positive pass",
       runRegionConfinementPositiveE2E ops bin scratch lakeEnv),
     ("meta-test-emitter-surface / metaLib + testLib + emitterLibs + hygienic elab + proved emitter + anchored surfaces positive pass",
-      runMetaAndTestLibPositiveE2E ops bin scratch lakeEnv)]
+      runMetaAndTestLibPositiveE2E ops bin scratch lakeEnv),
+    ("external-tool / ExternalTool & ExitPolicy boundary exhaustiveness",
+      runExternalToolBoundaryCheck)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

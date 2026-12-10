@@ -76,6 +76,7 @@ inductive ViolationTag where
   | pureLogicInRuntimeTest
   | duplicateViolationWitness
   | subsumedByKernelProof
+  | untestedBoundaryConstructor
   deriving Repr, BEq, DecidableEq
 
 namespace ViolationTag
@@ -113,6 +114,7 @@ def code : ViolationTag → String
   | .pureLogicInRuntimeTest          => "pureLogicInRuntimeTest"
   | .duplicateViolationWitness       => "duplicateViolationWitness"
   | .subsumedByKernelProof           => "subsumedByKernelProof"
+  | .untestedBoundaryConstructor     => "untestedBoundaryConstructor"
 
 def all : List ViolationTag := [
   .sorryInDeclaration,
@@ -146,7 +148,8 @@ def all : List ViolationTag := [
   .testBypassesHarness,
   .pureLogicInRuntimeTest,
   .duplicateViolationWitness,
-  .subsumedByKernelProof
+  .subsumedByKernelProof,
+  .untestedBoundaryConstructor
 ]
 
 theorem mem_all (t : ViolationTag) : t ∈ all := by cases t <;> simp [all]
@@ -265,6 +268,7 @@ structure BuildGraphSnapshot where
   emitterLibs                 : List NonEmptyText := []
   testHarnessModule           : OptionalModuleName := .none
   canonicalCounterexampleDecl : OptionalModuleName := .none
+  boundaryEnums               : List NonEmptyText := []
   deriving Repr, BEq
 
 /-- Resolved architectural classification computed from `BuildGraphSnapshot` and `Lean.Environment`. -/
