@@ -3,6 +3,8 @@ import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Domain
 import AspergillusV2.TypeDoctrine
+import AspergillusV2.Contraction
+import AspergillusV2Shell.ContractionOps
 
 /-!
   Real-surface end-to-end test suite for `aspergillus` v2 (`Tests.Main`).
@@ -1314,6 +1316,72 @@ private def runPackageOverridesOffline (bin template scratch : System.FilePath)
     let _ ← (IO.FS.removeDirAll ovPkg).toBaseIO
     let _ ← (IO.FS.removeFile symOv).toBaseIO
 
+/-- Real E2E test for `AspergillusV2Shell.ContractionOps.contractLeanFileWith`:
+    creates a temporary Lean 4 repository containing a dead `private def`, dead `private theorem`,
+    redundant `have` block, and a live `def` + theorem required by `FixtureMain.lean`, runs
+    `contractLeanFileWith` with real `lake build` as the soundness oracle, and asserts that:
+    1. dead subtrees are deterministically deleted (`afterBytes < beforeBytes`),
+    2. live declarations are preserved (`lake build` stays green), and
+    3. `aspergillus --json check` on the contracted repository passes with 0 violations. -/
+private def runContractionE2E (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "contraction-e2e"
+  try
+    freshCopy template dir
+    let targetRel := "FixtureDomain/ShrinkTarget.lean"
+    let targetPath := dir / targetRel
+    let initialSrc :=
+      "namespace FixtureDomain\n\n" ++
+      "private def deadHelper (n : Nat) : Nat :=\n  n * 2 + 42\n\n" ++
+      "private theorem deadLemma (n : Nat) : n + 0 = n := by\n  omega\n\n" ++
+      "def liveDouble (n : Nat) : Nat :=\n  n + n\n\n" ++
+      "theorem liveDouble_proof (n : Nat) : liveDouble n = n + n := by\n" ++
+      "  have hUnused : 1 + 1 = 2 := rfl\n" ++
+      "  rfl\n\n" ++
+      "end FixtureDomain\n"
+    applyEdit dir (.write targetRel initialSrc)
+    applyEdit dir (.prepend domainFile "import FixtureDomain.ShrinkTarget\n")
+    applyEdit dir (.write mainFile (
+      "import FixtureShell\n" ++
+      "import FixtureDomain.ShrinkTarget\n\n" ++
+      "def main : IO UInt32 := do\n" ++
+      "  let _ := FixtureDomain.liveDouble_proof 21\n" ++
+      "  if FixtureDomain.liveDouble 21 == 42 then pure 0 else pure 1\n"))
+    let built0 ← runIn dir "lake" #["build"] lakeEnv
+    if built0.exitCode != 0 then
+      return .error (failureText "contraction-e2e baseline build failed" built0)
+    let verify (_p : System.FilePath) : IO Bool := do
+      let out ← runIn dir "lake" #["build"] lakeEnv
+      return out.exitCode == 0
+    match ← AspergillusV2Shell.ContractionOps.contractLeanFileWith verify targetPath with
+    | .error e =>
+      return .error s!"contractLeanFileWith failed: {e}"
+    | .ok rep =>
+      if !(rep.afterBytes < rep.beforeBytes) then
+        return .error s!"expected strict byte shrink, got before={rep.beforeBytes}, after={rep.afterBytes}"
+      if rep.acceptedEdits.isEmpty then
+        return .error "expected at least one accepted contraction edit"
+      if rep.rejectedEdits.isEmpty then
+        return .error "expected at least one rejected edit (preserving live declarations)"
+      let afterSrc ← IO.FS.readFile targetPath
+      if hasSub afterSrc "deadHelper" then
+        return .error s!"dead `private def deadHelper` was not deleted:\n{afterSrc}"
+      if hasSub afterSrc "deadLemma" then
+        return .error s!"dead `private theorem deadLemma` was not deleted:\n{afterSrc}"
+      if hasSub afterSrc "hUnused" then
+        return .error s!"redundant `have hUnused` was not deleted:\n{afterSrc}"
+      if !hasSub afterSrc "liveDouble" || !hasSub afterSrc "liveDouble_proof" then
+        return .error s!"live declarations were not preserved:\n{afterSrc}"
+      let built1 ← runIn dir "lake" #["build"] lakeEnv
+      if built1.exitCode != 0 then
+        return .error (failureText "post-contraction lake build failed" built1)
+      match ← runCheck bin dir lakeEnv with
+      | .error e => return .error e
+      | .ok v => return expectClean v
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 /-! ### Driver -/
 
 private def report (failures : IO.Ref (Array String)) (label : String) (r : Except String Unit) : IO Unit :=
@@ -1432,7 +1500,9 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
       run := runPackageOverridesOffline bin template scratch lakeEnv : Job }]
   let corpusJobs : List Job := [
     { label := "negative control / legitimate pure idiom corpus (incl. theorem-only & ground decide) builds and checks clean"
-      run := runIdiomCorpus bin template scratch lakeEnv : Job }]
+      run := runIdiomCorpus bin template scratch lakeEnv : Job },
+    { label := "contraction / contractLeanFileWith deletes dead private decls & unused have, preserves live defs, passes doctrine check"
+      run := runContractionE2E bin template scratch lakeEnv : Job }]
   runJobs failures (tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs)
 
 def main : IO UInt32 := do
