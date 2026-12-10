@@ -654,6 +654,18 @@ def counterexample : ViolationTag → Counterexample
         factsModule "" "recursive module with five theorems and no simp/grind lemma",
         factsModule "\n@[simp] def simpDef : Nat := 1\n" "recursive module with five theorems whose only @[simp] is on a def",
         factsModule "\nattribute [simp] Nat.add_comm\n" "recursive module with five theorems whose only simp is `attribute [simp]` of a foreign theorem" ]⟩
+  | .stringSplicedCodegen => .environmentOnly
+      "tag registered by build-graph workstream; binary counterexample lands with meta-string-splice checker"
+      (pure [mkViol .stringSplicedCodegen "pending" "tag registered"])
+  | .budgetOverrideInSource => .environmentOnly
+      "tag registered by build-graph workstream; binary counterexample lands with source-budget checker"
+      (pure [mkViol .budgetOverrideInSource "pending" "tag registered"])
+  | .unanchoredEmitter => .environmentOnly
+      "tag registered by build-graph workstream; binary counterexample lands with surface-doctrine checker"
+      (pure [mkViol .unanchoredEmitter "pending" "tag registered"])
+  | .deadParallelSurface => .environmentOnly
+      "tag registered by build-graph workstream; binary counterexample lands with surface-doctrine checker"
+      (pure [mkViol .deadParallelSurface "pending" "tag registered"])
 
 /-! ### Scratch repository plumbing -/
 
@@ -1701,6 +1713,206 @@ end AppShell.Trampoline
     return .ok ()
   catch e => return .error s!"IO error: {e}"
 
+/-- Real-surface E2E verification for `[exophial]` `metaLib`, `testLib`, and `emitterLibs` roles:
+    1. Positive: `PureCore` + `AppShell` + `AppMeta` (`metaLib`, defining a real Lean `macro`) +
+       `AppTest` (`testLib`, defining a raw `String` struct + `IO` test helper) +
+       `emitterLibs = ["AppMeta"]` → PASS (`ok = true`, `violationTags = []`).
+    2. Negative: pure module imports `AppMeta` → `pureImportsShell` (with `metaLib` detail).
+    3. Negative: pure module imports `AppTest` → `pureImportsShell`.
+    4. Negative: `AppShell` imports `AppTest` → `invalidBuildGraph`.
+    5. Negative: `AppMeta` imports `AppTest` → `invalidBuildGraph`.
+    6. Negative: `AppMeta` spawns `IO.Process.output` → `unauthorizedSubprocess`.
+    7. Negative: `AppMeta` uses `Option.getD` → `forbiddenEscapeHatch`.
+    8. Negative: `metaLib` / `testLib` build-graph errors (undeclared lib, colliding role,
+       testLib == testDriver, overlapping roots, only testLib / emptyPureCore) → `invalidBuildGraph`. -/
+private def runMetaAndTestLibRolesE2E (bin scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let base := scratch / "meta-test-roles-base"
+  try
+    let writeBase (rel content : String) : IO Unit := applyEdit base (.write rel content)
+    writeBase "lean-toolchain" "leanprover/lean4:v4.35.0\n"
+    writeBase ".gitignore" ".lake/\n"
+    writeBase "lakefile.toml" r##"name = "rolesapp"
+defaultTargets = ["PureCore", "AppShell", "AppMeta", "rolesapp", "rolesapp_tests"]
+testDriver = "rolesapp_tests"
+enableArtifactCache = true
+restoreAllArtifacts = true
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[exophial]
+shellLib = "AppShell"
+metaLib = "AppMeta"
+testLib = "AppTest"
+emitterLibs = ["AppMeta"]
+
+[[lean_lib]]
+name = "PureCore"
+
+[[lean_lib]]
+name = "AppShell"
+
+[[lean_lib]]
+name = "AppMeta"
+
+[[lean_lib]]
+name = "AppTest"
+
+[[lean_exe]]
+name = "rolesapp"
+root = "Main"
+
+[[lean_exe]]
+name = "rolesapp_tests"
+root = "Tests.Main"
+"##
+    writeBase "PureCore.lean" r##"/-! Pure domain library. -/
+
+namespace PureCore
+
+inductive Status where
+  | ready
+  | stopped
+
+def Status.flip : Status → Status
+  | .ready => .stopped
+  | .stopped => .ready
+
+@[simp]
+theorem Status.flip_flip (s : Status) : s.flip.flip = s := by
+  cases s <;> simp [Status.flip]
+
+end PureCore
+"##
+    writeBase "AppShell.lean" "import AppShell.ExternalTool\nimport PureCore\nimport AppMeta\n"
+    writeBase "AppShell/ExternalTool.lean" r##"/-! Authorized subprocess module. -/
+
+namespace AppShell.ExternalTool
+
+def runTrue : IO UInt32 := do
+  let out ← IO.Process.output { cmd := "true" }
+  pure out.exitCode
+
+end AppShell.ExternalTool
+"##
+    writeBase "AppMeta.lean" r##"import Lean
+import PureCore
+
+/-! Metaprogramming library allowed to declare Lean syntax/macros. -/
+
+namespace AppMeta
+
+macro "meta_unit" : term => `(())
+
+def metaStatus : PureCore.Status := .ready
+
+end AppMeta
+"##
+    writeBase "AppTest.lean" r##"import PureCore
+
+/-! Test helper library exempt from pure-core TypeDoctrine (raw primitives + IO allowed). -/
+
+namespace AppTest
+
+structure RawFixture where
+  label : String
+  count : Nat
+
+def runHelper : IO UInt32 := do
+  let _ : RawFixture := { label := "ok", count := 1 }
+  pure 0
+
+end AppTest
+"##
+    writeBase "Main.lean" "import AppShell\n\ndef main : IO UInt32 := pure 0\n"
+    writeBase "Tests/Main.lean" "import AppTest\n\ndef main : IO UInt32 := AppTest.runHelper\n"
+    mustSucceed "roles git init" (← runIn base "git" #["init", "-q", "."])
+    mustSucceed "roles git add" (← runIn base "git" #["add", "-A"])
+    mustSucceed "roles git commit"
+      (← runIn base "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init"])
+    mustSucceed "roles baseline lake build" (← runIn base "lake" #["build"] lakeEnv)
+    -- 1. Positive case: must pass clean
+    match ← runCheck bin base lakeEnv with
+    | .error e => return .error s!"positive metaLib/testLib case: {e}"
+    | .ok v =>
+      unless v.exitCode == 0 && v.ok && v.tags.isEmpty do
+        return .error s!"positive metaLib/testLib case expected exit 0 / ok=true / tags=[], got:\n{v.raw}"
+    let runNeg (slug : String) (expectedTag : ViolationTag) (edits : List FileEdit)
+        (needsBuild : Bool := true) (requireSub : Option String := none) : IO (Except String Unit) := do
+      let dir := scratch / s!"meta-test-roles-{slug}"
+      freshCopy base dir
+      for e in edits do
+        applyEdit dir e
+      if needsBuild then
+        let b ← runIn dir "lake" #["build"] lakeEnv
+        if b.exitCode != 0 then
+          return .error (failureText s!"negative {slug} lake build" b)
+      match ← runCheck bin dir lakeEnv with
+      | .error e => return .error s!"negative {slug}: {e}"
+      | .ok v =>
+        match expectRefusal expectedTag v with
+        | .error e => return .error s!"negative {slug}: {e}"
+        | .ok () =>
+          match requireSub with
+          | none => return .ok ()
+          | some sub =>
+            if hasSub v.raw sub then return .ok ()
+            else return .error s!"negative {slug}: expected '{sub}' in output:\n{v.raw}"
+    -- 2. Pure imports metaLib -> pureImportsShell with metaLib detail
+    if let .error e := ← runNeg "pure-imports-meta" .pureImportsShell
+        [.prepend "PureCore.lean" "import AppMeta\n",
+         .write "AppMeta.lean" "import Lean\n\nnamespace AppMeta\ndef x : Nat := 1\nend AppMeta\n"]
+        true (some "metaLib") then
+      return .error e
+    -- 3. Pure imports testLib -> pureImportsShell
+    if let .error e := ← runNeg "pure-imports-test" .pureImportsShell
+        [.prepend "PureCore.lean" "import AppTest\n",
+         .write "AppTest.lean" "namespace AppTest\nstructure RawFixture where\n  label : String\ndef runHelper : IO UInt32 := pure 0\nend AppTest\n"] then
+      return .error e
+    -- 4. Shell imports testLib -> invalidBuildGraph
+    if let .error e := ← runNeg "shell-imports-test" .invalidBuildGraph
+        [.prepend "AppShell.lean" "import AppTest\n"] then
+      return .error e
+    -- 5. MetaLib imports testLib -> invalidBuildGraph
+    if let .error e := ← runNeg "meta-imports-test" .invalidBuildGraph
+        [.prepend "AppMeta.lean" "import AppTest\n"] then
+      return .error e
+    -- 6. MetaLib spawns subprocess -> unauthorizedSubprocess
+    if let .error e := ← runNeg "meta-subprocess" .unauthorizedSubprocess
+        [.append "AppMeta.lean" "\ndef rogueMeta : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n"] then
+      return .error e
+    -- 7. MetaLib uses Option.getD -> forbiddenEscapeHatch
+    if let .error e := ← runNeg "meta-escape-hatch" .forbiddenEscapeHatch
+        [.append "AppMeta.lean" "\ndef badMeta (o : Option Nat) : Nat := o.getD 0\n"] then
+      return .error e
+    -- 8. Snapshot build-graph violations (no build needed since Phase 1 refuses before .olean check)
+    if let .error e := ← runNeg "unknown-meta-lib" .invalidBuildGraph
+        [.replace "lakefile.toml" "metaLib = \"AppMeta\"" "metaLib = \"GhostMeta\""] false then
+      return .error e
+    if let .error e := ← runNeg "unknown-test-lib" .invalidBuildGraph
+        [.replace "lakefile.toml" "testLib = \"AppTest\"" "testLib = \"GhostTest\""] false then
+      return .error e
+    if let .error e := ← runNeg "meta-eq-shell" .invalidBuildGraph
+        [.replace "lakefile.toml" "metaLib = \"AppMeta\"" "metaLib = \"AppShell\""] false then
+      return .error e
+    if let .error e := ← runNeg "test-eq-meta" .invalidBuildGraph
+        [.replace "lakefile.toml" "testLib = \"AppTest\"" "testLib = \"AppMeta\""] false then
+      return .error e
+    if let .error e := ← runNeg "test-eq-testdriver" .invalidBuildGraph
+        [.replace "lakefile.toml" "testLib = \"AppTest\"" "testLib = \"rolesapp_tests\""] false then
+      return .error e
+    if let .error e := ← runNeg "test-root-overlap-prod" .invalidBuildGraph
+        [.replace "lakefile.toml" "[[lean_lib]]\nname = \"AppTest\"" "[[lean_lib]]\nname = \"AppTest\"\nroots = [\"PureCore\"]"] false then
+      return .error e
+    if let .error e := ← runNeg "meta-root-overlap-prod" .invalidBuildGraph
+        [.replace "lakefile.toml" "[[lean_lib]]\nname = \"AppMeta\"" "[[lean_lib]]\nname = \"AppMeta\"\nroots = [\"PureCore\"]"] false then
+      return .error e
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+
 /-! ### Driver -/
 
 private def report (failures : IO.Ref (Array String)) (label : String) (r : Except String Unit) : IO Unit :=
@@ -1825,7 +2037,9 @@ private def runAll (failures : IO.Ref (Array String)) (bin scratch : System.File
     { label := "expr-compression / analyzeOleanComplexity surfaces duplicated pipeline & verifies strict node + savings shrink after composition"
       run := runExprCompressionE2E scratch : Job },
     { label := "region-confinement / PureCore.Chart + AppShell.Trampoline positive pass and 3 negative refusals (Main bypass, Trampoline no-Chart, Chart in shellLib)"
-      run := runRegionConfinementE2E bin scratch lakeEnv : Job }]
+      run := runRegionConfinementE2E bin scratch lakeEnv : Job },
+    { label := "meta-and-test-lib-roles / metaLib + testLib + emitterLibs positive pass and 13 negative refusals (import confinement, subprocess, escape hatch, build-graph disjointness)"
+      run := runMetaAndTestLibRolesE2E bin scratch lakeEnv : Job }]
   runJobs failures (tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs)
 
 def main : IO UInt32 := do

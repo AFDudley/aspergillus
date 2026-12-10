@@ -66,6 +66,11 @@ inductive ViolationTag where
   | rawScalarIfChain
   | anonymousNestedConjProp
   | manualBitBlastOrMissingSimpApi
+  -- Metaprogramming, source-budget, and surface-anchoring doctrine classes.
+  | stringSplicedCodegen
+  | budgetOverrideInSource
+  | unanchoredEmitter
+  | deadParallelSurface
   deriving Repr, BEq, DecidableEq
 
 namespace ViolationTag
@@ -95,6 +100,10 @@ def code : ViolationTag → String
   | .rawScalarIfChain                => "rawScalarIfChain"
   | .anonymousNestedConjProp         => "anonymousNestedConjProp"
   | .manualBitBlastOrMissingSimpApi  => "manualBitBlastOrMissingSimpApi"
+  | .stringSplicedCodegen            => "stringSplicedCodegen"
+  | .budgetOverrideInSource          => "budgetOverrideInSource"
+  | .unanchoredEmitter               => "unanchoredEmitter"
+  | .deadParallelSurface             => "deadParallelSurface"
 
 def all : List ViolationTag := [
   .sorryInDeclaration,
@@ -120,7 +129,11 @@ def all : List ViolationTag := [
   .duplicatedPrivateHelperLemma,
   .rawScalarIfChain,
   .anonymousNestedConjProp,
-  .manualBitBlastOrMissingSimpApi
+  .manualBitBlastOrMissingSimpApi,
+  .stringSplicedCodegen,
+  .budgetOverrideInSource,
+  .unanchoredEmitter,
+  .deadParallelSurface
 ]
 
 theorem mem_all (t : ViolationTag) : t ∈ all := by cases t <;> simp [all]
@@ -231,6 +244,9 @@ structure BuildGraphSnapshot where
   externLibs         : List NonEmptyText := []
   chartModule        : OptionalModuleName := .none
   trampolineModule   : OptionalModuleName := .none
+  metaLib            : PackageName := .unnamed
+  testLib            : PackageName := .unnamed
+  emitterLibs        : List NonEmptyText := []
   deriving Repr, BEq
 
 /-- Resolved architectural classification computed from `BuildGraphSnapshot` and `Lean.Environment`. -/
@@ -246,6 +262,10 @@ structure BuildGraphReport where
   authorizedToolModules : List NonEmptyText
   valuesModulePrefixes  : List NonEmptyText
   violations            : List ViolationKind
+  metaLibs              : List LibTargetSnapshot := []
+  testLibs              : List LibTargetSnapshot := []
+  metaModules           : List NonEmptyText := []
+  testModules           : List NonEmptyText := []
   deriving Repr, BEq
 
 /-- Result of pure-core `Lean.Environment` inspection. -/
@@ -345,8 +365,18 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
     match snap.shellLib with
     | .named s => l.name == s
     | .unnamed => false
+  let isMetaLib (l : LibTargetSnapshot) : Bool :=
+    match snap.metaLib with
+    | .named m => l.name == m
+    | .unnamed => false
+  let isTestLib (l : LibTargetSnapshot) : Bool :=
+    match snap.testLib with
+    | .named t => l.name == t
+    | .unnamed => false
   let shellLibs := snap.libs.filter isShellLib
-  let pureLibs := snap.libs.filter (fun l => !isShellLib l)
+  let metaLibs := snap.libs.filter (fun l => isMetaLib l && !isShellLib l)
+  let testLibs := snap.libs.filter (fun l => isTestLib l && !isShellLib l && !isMetaLib l)
+  let pureLibs := snap.libs.filter (fun l => !isShellLib l && !isMetaLib l && !isTestLib l)
   let prodExes :=
     match snap.testDriver with
     | .unnamed => snap.exes
@@ -456,10 +486,56 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
      | .named nm =>
        if libNames.contains nm.raw then []
        else [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].shellLib '{nm.raw}' is not a declared [[lean_lib]]"]) ++
+    (match snap.metaLib with
+     | .unnamed => []
+     | .named nm =>
+       if libNames.contains nm.raw then []
+       else [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].metaLib '{nm.raw}' is not a declared [[lean_lib]]"]) ++
+    (match snap.testLib with
+     | .unnamed => []
+     | .named nm =>
+       if libNames.contains nm.raw then []
+       else [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].testLib '{nm.raw}' is not a declared [[lean_lib]]"]) ++
     (match snap.inspectionLib, snap.shellLib with
      | .named i, .named s =>
        if i == s then
          [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].inspectionLib and shellLib cannot both be '{i.raw}'"]
+       else []
+     | _, _ => []) ++
+    (match snap.metaLib, snap.inspectionLib with
+     | .named m, .named i =>
+       if m == i then
+         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].metaLib and inspectionLib cannot both be '{m.raw}'"]
+       else []
+     | _, _ => []) ++
+    (match snap.metaLib, snap.shellLib with
+     | .named m, .named s =>
+       if m == s then
+         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].metaLib and shellLib cannot both be '{m.raw}'"]
+       else []
+     | _, _ => []) ++
+    (match snap.metaLib, snap.testLib with
+     | .named m, .named t =>
+       if m == t then
+         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].metaLib and testLib cannot both be '{m.raw}'"]
+       else []
+     | _, _ => []) ++
+    (match snap.testLib, snap.inspectionLib with
+     | .named t, .named i =>
+       if t == i then
+         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].testLib and inspectionLib cannot both be '{t.raw}'"]
+       else []
+     | _, _ => []) ++
+    (match snap.testLib, snap.shellLib with
+     | .named t, .named s =>
+       if t == s then
+         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].testLib and shellLib cannot both be '{t.raw}'"]
+       else []
+     | _, _ => []) ++
+    (match snap.testLib, snap.testDriver with
+     | .named t, .named td =>
+       if t == td then
+         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].testLib and testDriver cannot both be '{t.raw}'"]
        else []
      | _, _ => []) ++
     (match snap.chartModule, snap.trampolineModule with
@@ -533,7 +609,52 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
               (own, mkViol .invalidBuildGraph l.name.raw
                 s!"overlappingLibRoots: module '{m.raw}' belongs to multiple [[lean_lib]] targets ('{firstLib}' and '{l.name.raw}') (INV-ARCH-02/03/08)" :: acc)
           | none => (own.insert m.raw l.name.raw, acc)
-    pureVsShellViols ++ crossLibViols.reverse
+    let metaOverlapViols := metaLibs.flatMap fun ml =>
+      let otherLibRootOverlaps := (snap.libs.filter (fun ol => ol.name != ml.name)).flatMap fun ol =>
+        ml.roots.flatMap fun r =>
+          ol.roots.filterMap fun or_ =>
+            if rootsOverlap r.raw or_.raw then
+              some (mkViol .invalidBuildGraph ml.name.raw
+                s!"overlappingLibRoots: metaLib '{ml.name.raw}' root '{r.raw}' overlaps library '{ol.name.raw}' root '{or_.raw}' (INV-ARCH-02/03/08)")
+            else none
+      let exeOverlaps := snap.exes.flatMap fun e =>
+        let rOv := ml.roots.filterMap fun r =>
+          if rootsOverlap r.raw e.root.raw then
+            some (mkViol .invalidBuildGraph ml.name.raw
+              s!"overlappingLibRoots: metaLib '{ml.name.raw}' root '{r.raw}' overlaps executable '{e.name.raw}' root '{e.root.raw}' (INV-ARCH-02/03/08)")
+          else none
+        let eModSet : Std.HashSet String := e.modules.foldl (fun s m => s.insert m.raw) {}
+        let mOv := ml.modules.filterMap fun m =>
+          if eModSet.contains m.raw then
+            some (mkViol .invalidBuildGraph ml.name.raw
+              s!"overlappingLibRoots: metaLib '{ml.name.raw}' module '{m.raw}' overlaps executable '{e.name.raw}' (INV-ARCH-02/03/08)")
+          else none
+        rOv ++ mOv
+      otherLibRootOverlaps ++ exeOverlaps
+    let testLibOverlapViols := testLibs.flatMap fun tl =>
+      let prodNonMetaLibs := pureLibs ++ shellLibs
+      let prodLibRootOverlaps := prodNonMetaLibs.flatMap fun pl =>
+        tl.roots.flatMap fun r =>
+          pl.roots.filterMap fun pr =>
+            if rootsOverlap r.raw pr.raw then
+              some (mkViol .invalidBuildGraph tl.name.raw
+                s!"overlappingLibRoots: testLib '{tl.name.raw}' root '{r.raw}' overlaps production library '{pl.name.raw}' root '{pr.raw}' (INV-ARCH-02/03/08)")
+            else none
+      let prodExeOverlaps := prodExes.flatMap fun e =>
+        let rOv := tl.roots.filterMap fun r =>
+          if rootsOverlap r.raw e.root.raw then
+            some (mkViol .invalidBuildGraph tl.name.raw
+              s!"overlappingLibRoots: testLib '{tl.name.raw}' root '{r.raw}' overlaps production executable '{e.name.raw}' root '{e.root.raw}' (INV-ARCH-02/03/08)")
+          else none
+        let eModSet : Std.HashSet String := e.modules.foldl (fun s m => s.insert m.raw) {}
+        let mOv := tl.modules.filterMap fun m =>
+          if eModSet.contains m.raw then
+            some (mkViol .invalidBuildGraph tl.name.raw
+              s!"overlappingLibRoots: testLib '{tl.name.raw}' module '{m.raw}' overlaps production executable '{e.name.raw}' (INV-ARCH-02/03/08)")
+          else none
+        rOv ++ mOv
+      prodLibRootOverlaps ++ prodExeOverlaps
+    pureVsShellViols ++ metaOverlapViols ++ testLibOverlapViols ++ crossLibViols.reverse
   let orphanViols := snap.orphanLeanFiles.map fun f =>
     mkViol .invalidBuildGraph f.raw
       "orphan .lean source file does not belong to any declared target or testDriver tree"
@@ -591,9 +712,19 @@ def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment)
     match snap.inspectionLib with
     | .named i => l.name == i
     | .unnamed => false
+  let isMetaLib (l : LibTargetSnapshot) : Bool :=
+    match snap.metaLib with
+    | .named m => l.name == m
+    | .unnamed => false
+  let isTestLib (l : LibTargetSnapshot) : Bool :=
+    match snap.testLib with
+    | .named t => l.name == t
+    | .unnamed => false
   let shellLibs := snap.libs.filter isShellLib
   let inspLibs := snap.libs.filter (fun l => isInspLib l && !isShellLib l)
-  let domainLibs := snap.libs.filter (fun l => !isShellLib l && !isInspLib l)
+  let metaLibs := snap.libs.filter (fun l => isMetaLib l && !isShellLib l && !isInspLib l)
+  let testLibs := snap.libs.filter (fun l => isTestLib l && !isShellLib l && !isInspLib l && !isMetaLib l)
+  let domainLibs := snap.libs.filter (fun l => !isShellLib l && !isInspLib l && !isMetaLib l && !isTestLib l)
   let prodExes :=
     match snap.testDriver with
     | .unnamed => snap.exes
@@ -603,7 +734,7 @@ def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment)
     | .unnamed => []
     | .named td => snap.exes.filter (fun (e : ExeTargetSnapshot) => e.name == td)
   let prodRootPrefixes : List String :=
-    (snap.libs.map (fun l => l.roots.map (·.raw))).flatten ++
+    ((domainLibs ++ inspLibs ++ shellLibs ++ metaLibs).map (fun l => l.roots.map (·.raw))).flatten ++
     (prodExes.map (·.root.raw))
   let testNsPrefixes : List String :=
     testDriverExes.map fun te =>
@@ -619,9 +750,27 @@ def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment)
       pickPrefix "" segs
   let isTestNamespace (modStr : String) : Bool :=
     testNsPrefixes.any fun p => !p.isEmpty && (modStr == p || modStr.startsWith (p ++ "."))
+  let testLibModSet : Std.HashSet String :=
+    testLibs.foldl (init := {}) fun s l =>
+      l.modules.foldl (fun s2 m => s2.insert m.raw) s
+  let testLibRootPrefixes : List String :=
+    (testLibs.map (fun l => l.roots.map (·.raw))).flatten
+  let isTestLibModule (modStr : String) : Bool :=
+    testLibModSet.contains modStr ||
+    testLibRootPrefixes.any fun r => !r.isEmpty && (modStr == r || modStr.startsWith (r ++ "."))
+  let isTestModule (modStr : String) : Bool :=
+    isTestNamespace modStr || isTestLibModule modStr
   let shellModSet : Std.HashSet String :=
     shellLibs.foldl (init := {}) fun s l =>
       l.modules.foldl (fun s2 m => s2.insert m.raw) s
+  let metaLibModSet : Std.HashSet String :=
+    metaLibs.foldl (init := {}) fun s l =>
+      l.modules.foldl (fun s2 m => s2.insert m.raw) s
+  let metaLibRootPrefixes : List String :=
+    (metaLibs.map (fun l => l.roots.map (·.raw))).flatten
+  let isDeclaredMetaModule (modStr : String) : Bool :=
+    metaLibModSet.contains modStr ||
+    metaLibRootPrefixes.any fun r => !r.isEmpty && (modStr == r || modStr.startsWith (r ++ "."))
   let depShellModSet : Std.HashSet String :=
     snap.depShellModules.foldl (init := {}) fun s m => s.insert m.raw
   let isDepShellModule (modStr : String) : Bool :=
@@ -632,57 +781,84 @@ def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment)
       e.modules.foldl (fun s2 m => s2.insert m.raw) s
   let domainSeeds := (domainLibs.map (·.modules)).flatten.map (fun m => m.raw.toName)
   let inspSeeds := (inspLibs.map (·.modules)).flatten.map (fun m => m.raw.toName)
+  let metaSeeds := (metaLibs.map (·.modules)).flatten.map (fun m => m.raw.toName)
+  let testSeeds := (testLibs.map (·.modules)).flatten.map (fun m => m.raw.toName)
   let declaredPureSeedSet : Std.HashSet String :=
     (domainSeeds ++ inspSeeds).foldl (init := {}) fun s n => s.insert n.toString
   let seedOverlapViols : List ViolationKind :=
     (domainSeeds ++ inspSeeds).filterMap fun n =>
       let s := n.toString
-      if shellModSet.contains s || exeModSet.contains s || isDepShellModule s then
+      if shellModSet.contains s || exeModSet.contains s || isDepShellModule s ||
+         metaLibModSet.contains s || testLibModSet.contains s then
         some (mkViol .invalidBuildGraph s
-          s!"overlappingLibRoots: declared pure module '{s}' also belongs to shell/executable target (INV-ARCH-02/03/08)")
+          s!"overlappingLibRoots: declared pure module '{s}' also belongs to shell/meta/test/executable target (INV-ARCH-02/03/08)")
       else none
   let shellAndExeSeeds := ((shellLibs.map (·.modules)).flatten ++ (prodExes.map (·.modules)).flatten).map (fun m => m.raw.toName)
   let domainClosure := transitiveLocalModules env sysrootModules domainSeeds
   let inspClosure := transitiveLocalModules env sysrootModules inspSeeds
+  let metaClosure := transitiveLocalModules env sysrootModules metaSeeds
   let shellAndExeClosure := transitiveLocalModules env sysrootModules shellAndExeSeeds
-  -- Check import boundaries on every module in domainClosure, inspClosure, and shellAndExeClosure
+  let testClosure := transitiveLocalModules env sysrootModules testSeeds
+  let isNonPureTarget (s : String) : Bool :=
+    !declaredPureSeedSet.contains s &&
+    (shellModSet.contains s || exeModSet.contains s || isDepShellModule s ||
+     isDeclaredMetaModule s || isTestModule s)
+  -- Check import boundaries on every module in domainClosure, inspClosure, metaClosure, and shellAndExeClosure
   let checkPureImport (allowLean : Bool) (modName : Name) (acc : List ViolationKind) : List ViolationKind :=
-    match envModuleImports env modName with
-    | none =>
-      mkViol .unresolvedConstant modName.toString "module missing from elaborated Lean.Environment header" :: acc
-    | some imps =>
-      imps.foldl (init := acc) fun a imp =>
-        let impStr := imp.toString
-        if shellModSet.contains impStr || exeModSet.contains impStr || isDepShellModule impStr || isTestNamespace impStr then
-          mkViol .pureImportsShell modName.toString s!"pure module imports shell/test/executable module '{impStr}' (INV-ARCH-01)" :: a
-        else if !allowLean && isLeanCompilerModule imp then
-          mkViol .pureImportsLeanCompiler modName.toString s!"domain pure module imports Lean/Lake compiler module '{impStr}'" :: a
-        else if allowLean && (impStr == "Lake" || impStr.startsWith "Lake.") then
-          mkViol .pureImportsShell modName.toString s!"inspection pure module imports Lake module '{impStr}'" :: a
-        else a
+    if isNonPureTarget modName.toString then acc
+    else
+      match envModuleImports env modName with
+      | none =>
+        mkViol .unresolvedConstant modName.toString "module missing from elaborated Lean.Environment header" :: acc
+      | some imps =>
+        imps.foldl (init := acc) fun a imp =>
+          let impStr := imp.toString
+          if isDeclaredMetaModule impStr then
+            mkViol .pureImportsShell modName.toString s!"INV-ARCH-01: pure module imports metaLib module '{impStr}'" :: a
+          else if shellModSet.contains impStr || exeModSet.contains impStr || isDepShellModule impStr || isTestModule impStr then
+            mkViol .pureImportsShell modName.toString s!"pure module imports shell/test/executable module '{impStr}' (INV-ARCH-01)" :: a
+          else if !allowLean && isLeanCompilerModule imp then
+            mkViol .pureImportsLeanCompiler modName.toString s!"domain pure module imports Lean/Lake compiler module '{impStr}'" :: a
+          else if allowLean && (impStr == "Lake" || impStr.startsWith "Lake.") then
+            mkViol .pureImportsShell modName.toString s!"inspection pure module imports Lake module '{impStr}'" :: a
+          else a
   let checkShellImport (modName : Name) (acc : List ViolationKind) : List ViolationKind :=
-    if domainClosure.contains modName || inspClosure.contains modName then acc
+    if domainClosure.contains modName || inspClosure.contains modName ||
+       isDeclaredMetaModule modName.toString || isTestModule modName.toString then acc
     else
       match envModuleImports env modName with
       | none => acc
       | some imps =>
         imps.foldl (init := acc) fun a imp =>
           let impStr := imp.toString
-          if isTestNamespace impStr then
+          if isTestModule impStr then
             mkViol .invalidBuildGraph modName.toString
               s!"production shell/executable module imports test module '{impStr}' (INV-TEST-02)" :: a
           else a
+  let checkMetaImport (modName : Name) (acc : List ViolationKind) : List ViolationKind :=
+    if domainClosure.contains modName || inspClosure.contains modName || isTestModule modName.toString then acc
+    else
+      match envModuleImports env modName with
+      | none => acc
+      | some imps =>
+        imps.foldl (init := acc) fun a imp =>
+          let impStr := imp.toString
+          if isTestModule impStr then
+            mkViol .invalidBuildGraph modName.toString
+              s!"metaLib module imports test module '{impStr}' (INV-TEST-02)" :: a
+          else a
   let importViols :=
-    shellAndExeClosure.foldl (fun acc m => checkShellImport m acc)
-      (domainClosure.foldl (fun acc m => checkPureImport false m acc)
-        (inspClosure.foldl (fun acc m => checkPureImport true m acc) []))
+    metaClosure.foldl (fun acc m => checkMetaImport m acc)
+      (shellAndExeClosure.foldl (fun acc m => checkShellImport m acc)
+        (domainClosure.foldl (fun acc m => checkPureImport false m acc)
+          (inspClosure.foldl (fun acc m => checkPureImport true m acc) [])))
   -- Declared pure seeds are NEVER silently dropped even if they overlap shell/exe targets;
-  -- only non-seed shell/exe/dep-shell modules reached strictly via an already-flagged illegal
-  -- `pureImportsShell` import edge are omitted from `pureMods`.
+  -- only non-seed shell/exe/dep-shell/meta/test modules reached strictly via an already-flagged
+  -- illegal `pureImportsShell` import edge are omitted from `pureMods`.
   let nameSetToNE (ns : NameSet) : List NonEmptyText :=
     ns.foldl (init := []) fun acc n =>
       let s := n.toString
-      if !declaredPureSeedSet.contains s && (shellModSet.contains s || exeModSet.contains s || isDepShellModule s) then acc
+      if isNonPureTarget s then acc
       else match NonEmptyText.parse s with
         | .ok ne => ne :: acc
         | .error _ => acc
@@ -695,15 +871,34 @@ def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment)
         "emptyPureCore: resolved pure core module set is empty (zero pure modules to inspect)"]
     else []
   let pureModSet : Std.HashSet String := pureMods.foldl (fun s m => s.insert m.raw) {}
+  let metaTransitiveMods : List NonEmptyText :=
+    metaClosure.foldl (init := []) fun acc n =>
+      let s := n.toString
+      if pureModSet.contains s || shellModSet.contains s || exeModSet.contains s ||
+         isDepShellModule s || isTestModule s then acc
+      else match NonEmptyText.parse s with
+        | .ok ne => ne :: acc
+        | .error _ => acc
+  let metaMods := dedupNonEmpty ((metaLibs.map (·.modules)).flatten ++ metaTransitiveMods)
+  let metaModSet : Std.HashSet String := metaMods.foldl (fun s m => s.insert m.raw) {}
   let shellTransitiveMods : List NonEmptyText :=
     shellAndExeClosure.foldl (init := []) fun acc n =>
       let s := n.toString
-      if pureModSet.contains s then acc
+      if pureModSet.contains s || metaModSet.contains s || isTestModule s then acc
       else match NonEmptyText.parse s with
         | .ok ne => ne :: acc
         | .error _ => acc
   let shellAndExeMods := dedupNonEmpty
     ((shellLibs.map (·.modules)).flatten ++ (prodExes.map (·.modules)).flatten ++ shellTransitiveMods)
+  let shellAndExeModSet : Std.HashSet String := shellAndExeMods.foldl (fun s m => s.insert m.raw) {}
+  let testTransitiveMods : List NonEmptyText :=
+    testClosure.foldl (init := []) fun acc n =>
+      let s := n.toString
+      if pureModSet.contains s || metaModSet.contains s || shellAndExeModSet.contains s then acc
+      else match NonEmptyText.parse s with
+        | .ok ne => ne :: acc
+        | .error _ => acc
+  let testMods := dedupNonEmpty ((testLibs.map (·.modules)).flatten ++ testTransitiveMods)
   let authorizedToolMods := shellLibs.foldl (init := []) fun acc l =>
     let candidate := l.name.raw ++ ".ExternalTool"
     match NonEmptyText.parse candidate with
@@ -724,7 +919,11 @@ def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment)
     shellAndExeModules    := shellAndExeMods
     authorizedToolModules := authorizedToolMods
     valuesModulePrefixes  := dedupNonEmpty valuesModPrefixes
-    violations            := seedOverlapViols ++ emptyPureViols ++ importViols }
+    violations            := seedOverlapViols ++ emptyPureViols ++ importViols
+    metaLibs              := metaLibs
+    testLibs              := testLibs
+    metaModules           := metaMods
+    testModules           := testMods }
 
 /-! ### Section 3: Structural Kernel Purity, Escape-Hatch, and Type-Discipline Checks -/
 
@@ -3088,10 +3287,15 @@ def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
     trace escapes, compiler extensions, and structural `!`/`getD`/panic/`pathExists`/`isDir` escape
     hatches) across all shell libraries and production executables in `O(V + E)` time. -/
 def checkProdSafety (env : Environment) (sysrootModules : Std.HashSet Name)
-    (shellAndExeMods : List NonEmptyText) (authorizedToolMods : List NonEmptyText) :
+    (shellAndExeMods : List NonEmptyText) (authorizedToolMods : List NonEmptyText)
+    (allowCompilerExtMods : List NonEmptyText := []) :
     List ViolationKind :=
   let targetSet : Std.HashSet String := shellAndExeMods.foldl (fun s m => s.insert m.raw) {}
   let authSet : Std.HashSet String := authorizedToolMods.foldl (fun s m => s.insert m.raw) {}
+  let allowExtSet : Std.HashSet String := allowCompilerExtMods.foldl (fun s m => s.insert m.raw) {}
+  let compilerExtTargetSet : Std.HashSet String :=
+    shellAndExeMods.foldl (init := {}) fun s m =>
+      if allowExtSet.contains m.raw then s else s.insert m.raw
   let step (acc : List Name × List Name × List ViolationKind) (nm : Name) (ci : ConstantInfo) :
       (List Name × List Name × List ViolationKind) :=
     if !isInModuleSet env targetSet nm then acc
@@ -3137,7 +3341,7 @@ def checkProdSafety (env : Environment) (sysrootModules : Std.HashSet Name)
   let (thmRoots, defRoots, viols) := foldConstants env ([], [], []) step
   viols ++
     csimpInModulesViolations env targetSet "production shell/exe" ++
-    compilerExtViolationsInModules env targetSet "production shell/exe" ++
+    compilerExtViolationsInModules env compilerExtTargetSet "production shell/exe" ++
     checkReachableAxiomsBatch env thmRoots ++
     checkReachableAxiomsBatch env defRoots sysrootModules
 

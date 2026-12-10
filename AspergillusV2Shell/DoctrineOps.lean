@@ -437,6 +437,9 @@ private def verifyModulesFreshAndOptions (ops : DoctrineOps)
 private structure DecodedExophialSection where
   inspectionLib    : PackageName
   shellLib         : PackageName
+  metaLib          : PackageName
+  testLib          : PackageName
+  emitterLibs      : List NonEmptyText
   chartModule      : OptionalModuleName
   trampolineModule : OptionalModuleName
 
@@ -447,12 +450,18 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
     return {
       inspectionLib    := .unnamed
       shellLib         := .unnamed
+      metaLib          := .unnamed
+      testLib          := .unnamed
+      emitterLibs      := []
       chartModule      := .none
       trampolineModule := .none
     }
   | some (.table _ etbl) =>
     let mut insp : PackageName := .unnamed
     let mut shell : PackageName := .unnamed
+    let mut metaLibName : PackageName := .unnamed
+    let mut testLibName : PackageName := .unnamed
+    let mut emitters : List NonEmptyText := []
     let mut chartMod : OptionalModuleName := .none
     let mut trampMod : OptionalModuleName := .none
     for (k, v) in etbl.items do
@@ -463,6 +472,18 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
       | "shellLib", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
         shell := .named ne
+      | "metaLib", .string _ s =>
+        let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
+        metaLibName := .named ne
+      | "testLib", .string _ s =>
+        let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
+        testLibName := .named ne
+      | "emitterLibs", .array _ items =>
+        let parsed ← items.toList.mapM fun
+          | .string _ s => liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
+          | _ => throw (mkRefusal "build-graph: "
+              "every entry in [exophial].emitterLibs must be a non-empty string" remedy)
+        emitters := dedupNonEmpty parsed
       | "chartModule", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
         chartMod := .some ne
@@ -476,6 +497,9 @@ private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText
     return {
       inspectionLib    := insp
       shellLib         := shell
+      metaLib          := metaLibName
+      testLib          := testLibName
+      emitterLibs      := emitters
       chartModule      := chartMod
       trampolineModule := trampMod
     }
@@ -897,15 +921,17 @@ private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (root : System.FilePat
         inspectPkg rem' false dep none none
   inspectPkg 32 true root (some rootTbl) (some rootPkgsDir)
 
-/-- Extract `[exophial].shellLib` and `[aspergillus].shellLib` names declared in a dependency's
-    `lakefile.toml` (`INV-ARCH-01`, `W5c`). -/
+/-- Extract `[exophial]` / `[aspergillus]` non-pure lib names (`shellLib`, `metaLib`, `testLib`)
+    declared in a dependency's `lakefile.toml` (`INV-ARCH-01`, `W5c`). -/
 private def decodeDepShellLibNames (tbl : Lake.Toml.Table) : List String :=
+  let fromKey (stbl : Lake.Toml.Table) (key : Lean.Name) : List String :=
+    match stbl.find? key with
+    | some (.string _ s) => match trimNonEmpty? s with | some t => [t] | none => []
+    | _ => []
   let fromSec (secName : Lean.Name) : List String :=
     match tbl.find? secName with
     | some (.table _ stbl) =>
-      match stbl.find? `shellLib with
-      | some (.string _ s) => match trimNonEmpty? s with | some t => [t] | none => []
-      | _ => []
+      fromKey stbl `shellLib ++ fromKey stbl `metaLib ++ fromKey stbl `testLib
     | _ => []
   dedupList (fromSec `exophial ++ fromSec `aspergillus)
 
@@ -1146,6 +1172,9 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
     let exophialSec ← decodeExophialSection tbl lakeRemedy
     let inspectionLib := exophialSec.inspectionLib
     let shellLib := exophialSec.shellLib
+    let metaLib := exophialSec.metaLib
+    let testLib := exophialSec.testLib
+    let emitterLibs := exophialSec.emitterLibs
     let pkgLeanOptions ← liftPure "build-graph: " lakeRemedy (decodeLeanOpts pkgCfg.leanOptions)
     let pkgMoreLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.moreLeanArgs)
     let pkgWeakLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.weakLeanArgs)
@@ -1224,8 +1253,10 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
         extraDepTargets := libExtraDeps
         nativeExtras    := libNativeExtras
       } :: libs
-      checkedMods := checkedMods ++ libModsNE
-      buildTargets := lNameStr :: (libModNames.reverse ++ buildTargets)
+      let isTestLib := match testLib with | .named t => t.raw == lNameStr | .unnamed => false
+      if !isTestLib then
+        checkedMods := checkedMods ++ libModsNE
+        buildTargets := lNameStr :: (libModNames.reverse ++ buildTargets)
 
     let mut exes : List ExeTargetSnapshot := []
     for etbl in (← decodeTomlTableArray tbl `lean_exe lakeRemedy) do
@@ -1302,6 +1333,9 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       externLibs         := externLibs
       chartModule        := exophialSec.chartModule
       trampolineModule   := exophialSec.trampolineModule
+      metaLib            := metaLib
+      testLib            := testLib
+      emitterLibs        := emitterLibs
     }
     return some {
       snapshot       := snap
@@ -1466,7 +1500,7 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   -- Compute the full build-graph transitive closure FIRST so undeclared transitively imported
   -- local/dependency modules are verified for freshness/.setup.json/.trace and kernel-replayed.
   let bg := analyzeBuildGraphFromEnv disc.snapshot env sysrootModules
-  let allLocalMods := dedupNonEmpty (disc.checkedModules ++ bg.pureModules ++ bg.shellAndExeModules)
+  let allLocalMods := dedupNonEmpty (disc.checkedModules ++ bg.pureModules ++ bg.shellAndExeModules ++ bg.metaModules)
   let alreadyChecked : Std.HashSet String := disc.checkedModules.foldl (fun s m => s.insert m.raw) {}
   let extraTransitive := allLocalMods.filter fun m => !alreadyChecked.contains m.raw
   if !extraTransitive.isEmpty then
@@ -1489,7 +1523,8 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
       return .error s!"kernel-replay: the Lean kernel rejected a local declaration of a built .olean: {e}")
 
   let rep := checkEnvironment env sysrootModules bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
-  let shellProcViols := checkShellSubprocessConfinement env sysrootModules bg.shellAndExeModules bg.authorizedToolModules
+  let shellAndMetaMods := dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules)
+  let shellProcViols := checkShellSubprocessConfinement env sysrootModules shellAndMetaMods bg.authorizedToolModules
     bg.pureModules bg.valuesModulePrefixes
   let exeModsList := dedupNonEmpty (bg.prodExes.flatMap (·.modules))
   let exeModSet : Std.HashSet String := exeModsList.foldl (fun s m => s.insert m.raw) {}
@@ -1498,7 +1533,7 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     (bg.pureModules.map (·.raw.toName))
     (shellModsList.map (·.raw.toName))
     (exeModsList.map (·.raw.toName))
-  let prodSafetyViols := checkProdSafety env sysrootModules bg.shellAndExeModules bg.authorizedToolModules
+  let prodSafetyViols := checkProdSafety env sysrootModules shellAndMetaMods bg.authorizedToolModules bg.metaModules
   let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
   -- Inspect EVERY production module's `.lean` source file (pure, shell, and exe) uniformly.
