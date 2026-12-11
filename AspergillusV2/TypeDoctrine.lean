@@ -19,10 +19,17 @@ import AspergillusV2.Types.Domain
        (catching `dbgTrace`, `dbgTraceIfShared`, `dbgSleep`, `dbgStackTrace`, `unsafeIO`,
        `unsafeBaseIO`, and local `@[implemented_by]`/`@[extern]`/`@[csimp]` as a single structural class;
        `@[csimp]` entries are read from the `.olean` module entries, which `loadExts := false` keeps).
-    3. Structural escape-hatch ban across all production libraries & executables: any constant
-       whose last name component contains `!` (`head!`, `get!Internal`, `getElem!`, `panic!`, ...)
-       or equals `getD`, plus `panic`/`panicCore`/`panicWithPos`/`panicWithPosWithDecl`/
-       `outOfBounds`/`List.headD`/`List.getLastD`/`Option.getDM`/`System.FilePath.pathExists`.
+    3. Structural escape-hatch ban across all production libraries & executables:
+       - Unconditional escape hatches (`isUnconditionalEscapeHatch`): any constant whose last name
+         component contains `!` (`head!`, `get!Internal`, `getElem!`, `panic!`, `unreachable!`, ...)
+         plus `panic`/`panicCore`/`panicWithPos`/`panicWithPosWithDecl`/`outOfBounds`/
+         `System.FilePath.pathExists`/`System.FilePath.isDir` — unconditionally forbidden EVERYWHERE.
+       - Benign total-fallback helpers (`isBenignTotalFallback`): any constant whose last name
+         component equals `getD`, plus `List.headD`/`List.getLastD`/`Option.getDM` — forbidden across
+         all unproved pure core, inspection libs, shell, metaLib, and executables; relaxed ONLY on
+         `coreLib` target functions structurally proved by a standard-axiom `CoreObligation`
+         certificate theorem (`StrictDecoderCert`, `ExactLookupCert`, `FailClosedMachineCert`,
+         `SoundCheckerCert`) in the same compiled `Lean.Environment`.
     4. Pure source command allowlist via `Lean.Parser.parseCommand` with structural termination on
        remaining bytes: `Command.in` wrappers are allowlisted recursively, an `eoi` before true end
        of file is refused, and a lexical scan (comment/string aware) refuses every `#…` command and
@@ -1230,14 +1237,14 @@ mutual
     | other => allImportModulesCallsArePluginFree other
 end
 
-/-- Structural escape-hatch / fallback / panic ban across ALL production code:
+/-- Unconditional structural escape hatches / panics / filesystem probes banned EVERYWHERE
+    (pure core, inspection libs, shell, metaLib, executables — NEVER relaxed, even on
+    kernel-proved `CoreObligation` targets):
     - Any constant whose last component contains `!` (`head!`, `get!`, `get!Internal`, `getElem!`,
       `pos!`, `panic!`, `unreachable!`, `assert!`, ...) — one class, not a list of spellings.
-    - Any constant whose last component is `getD` (`Option.getD`, `List.getD`, `Array.getD`, ...)
-      and its siblings `List.headD`, `List.getLastD`, `Option.getDM`.
     - `panic`, `panicCore`, `panicWithPos`, `panicWithPosWithDecl`, `outOfBounds`,
       `System.FilePath.pathExists`, `System.FilePath.isDir`. -/
-private def isForbiddenEscapeHatch (n : Name) : Bool :=
+def isUnconditionalEscapeHatch (n : Name) : Bool :=
   n == ``System.FilePath.pathExists ||
   n == ``System.FilePath.isDir ||
   n == ``panic ||
@@ -1245,12 +1252,104 @@ private def isForbiddenEscapeHatch (n : Name) : Bool :=
   n == ``panicWithPos ||
   n == ``panicWithPosWithDecl ||
   n == `outOfBounds ||
+  match n with
+  | .str _ last => last.toList.contains '!'
+  | _ => false
+
+/-- Benign total-fallback accessors (strictly panic-free default-returning helpers):
+    - Any constant whose last component is `getD` (`Option.getD`, `List.getD`, `Array.getD`,
+      `Std.HashMap.getD`, ...).
+    - `List.headD`, `List.getLastD`, `Option.getDM`.
+    Forbidden across all unproved pure core, inspection libs, shell, metaLib, and executables;
+    relaxed ONLY on `coreLib` target functions kernel-proved by a standard-axiom `CoreObligation`
+    certificate theorem in the same compiled `Lean.Environment`. -/
+def isBenignTotalFallback (n : Name) : Bool :=
   n == `List.headD ||
   n == `List.getLastD ||
   n == `Option.getDM ||
   match n with
-  | .str _ last => last.contains '!' || last == "getD"
+  | .str _ last => last == "getD"
   | _ => false
+
+/-- Structural escape-hatch / fallback / panic ban across ALL unproved production code:
+    disjoint union of `isUnconditionalEscapeHatch` and `isBenignTotalFallback`. -/
+def isForbiddenEscapeHatch (n : Name) : Bool :=
+  isUnconditionalEscapeHatch n || isBenignTotalFallback n
+
+/-- Scoped escape-hatch predicate: when `isProvedCoreTarget = true` (exclusively for
+    kernel-proved `CoreObligation` targets in `coreLib`), ONLY `isBenignTotalFallback` is relaxed;
+    `isUnconditionalEscapeHatch` remains unconditionally forbidden everywhere. -/
+def isForbiddenEscapeHatchFor (isProvedCoreTarget : Bool) (n : Name) : Bool :=
+  if isProvedCoreTarget then isUnconditionalEscapeHatch n else isForbiddenEscapeHatch n
+
+/-- `isUnconditionalEscapeHatch` and `isBenignTotalFallback` are structurally disjoint:
+    no constant can ever belong to both classes. -/
+theorem isUnconditionalEscapeHatch_and_benign_disjoint (n : Name)
+    (h : isUnconditionalEscapeHatch n = true) :
+    isBenignTotalFallback n = false := by
+  cases hB : isBenignTotalFallback n with
+  | false => rfl
+  | true =>
+    exfalso
+    unfold isBenignTotalFallback at hB
+    simp only [Bool.or_eq_true, beq_iff_eq] at hB
+    rcases hB with ((h1 | h2) | h3) | h4
+    · subst h1
+      have hF : isUnconditionalEscapeHatch `List.headD = false := rfl
+      rw [hF] at h; cases h
+    · subst h2
+      have hF : isUnconditionalEscapeHatch `List.getLastD = false := rfl
+      rw [hF] at h; cases h
+    · subst h3
+      have hF : isUnconditionalEscapeHatch `Option.getDM = false := rfl
+      rw [hF] at h; cases h
+    · cases n with
+      | anonymous => cases h4
+      | num _ _ => cases h4
+      | str p last =>
+        have hEq : last = "getD" := eq_of_beq h4
+        subst hEq
+        have hBang : ("getD" : String).toList.contains '!' = false := rfl
+        unfold isUnconditionalEscapeHatch at h
+        simp only [hBang, Bool.or_false, Bool.or_eq_true, beq_iff_eq, Name.str.injEq] at h
+        rcases h with (((((⟨_, hc⟩ | ⟨_, hc⟩) | ⟨_, hc⟩) | ⟨_, hc⟩) | ⟨_, hc⟩) | ⟨_, hc⟩) | ⟨_, hc⟩ <;>
+          exact absurd hc (by decide)
+
+/-- Unconditional escape hatches (`!`, `panic*`, `outOfBounds`, `pathExists`, `isDir`) are NEVER
+    relaxed, even on kernel-proved `CoreObligation` targets. -/
+theorem unconditionalEscapeHatch_never_relaxed (isProved : Bool) (n : Name)
+    (h : isUnconditionalEscapeHatch n = true) :
+    isForbiddenEscapeHatchFor isProved n = true := by
+  cases isProved <;> simp [isForbiddenEscapeHatchFor, isForbiddenEscapeHatch, h]
+
+/-- Benign total-fallback helpers are relaxed strictly when `isProvedCoreTarget = true`. -/
+theorem proved_relaxes_only_benign (n : Name)
+    (h : isBenignTotalFallback n = true) :
+    isForbiddenEscapeHatchFor true n = false := by
+  simp only [isForbiddenEscapeHatchFor, ↓reduceIte]
+  cases hU : isUnconditionalEscapeHatch n with
+  | false => rfl
+  | true =>
+    have hDisj := isUnconditionalEscapeHatch_and_benign_disjoint n hU
+    rw [h] at hDisj
+    cases hDisj
+
+/-- Soundness of scoped relaxation: any constant previously forbidden by `isForbiddenEscapeHatch`
+    that is allowed by `isForbiddenEscapeHatchFor` MUST be on a kernel-proved `coreLib` target
+    (`isProved = true`), MUST be a benign total fallback (`isBenignTotalFallback n = true`), and
+    is NEVER an unconditional escape hatch (`isUnconditionalEscapeHatch n = false`). -/
+theorem relaxed_implies_proved_and_benign (isProved : Bool) (n : Name)
+    (hForb : isForbiddenEscapeHatch n = true)
+    (hAllowed : isForbiddenEscapeHatchFor isProved n = false) :
+    isProved = true ∧ isBenignTotalFallback n = true ∧ isUnconditionalEscapeHatch n = false := by
+  cases isProved with
+  | false =>
+    simp [isForbiddenEscapeHatchFor, hForb] at hAllowed
+  | true =>
+    simp only [isForbiddenEscapeHatchFor, ↓reduceIte] at hAllowed
+    unfold isForbiddenEscapeHatch at hForb
+    rw [hAllowed, Bool.false_or] at hForb
+    exact ⟨rfl, hForb, hAllowed⟩
 
 /-- Lean emits `<f>._unsafe_rec` with `safety = .partial` for every well-founded recursive
     total `def f` (`safety = .safe`). It is a legitimate compiler-generated aux iff its parent
@@ -2792,11 +2891,428 @@ private def compilerExtViolationsInModules (env : Environment) (mods : Std.HashS
   checkInitAttr "@[init]" Lean.regularInitAttr ++
   checkInitAttr "@[builtin_init]" Lean.builtinInitAttr
 
+private def returnTypeOf : Expr → Expr
+  | .mdata _ inner => returnTypeOf inner
+  | .forallE _ _ body _ => returnTypeOf body
+  | e => e
+
+/-- Unfold type aliases (`.defnInfo` with zero or more applied args) at the head of a parameter
+    type, terminating on `m.size - unfolded.length`. -/
+private def unfoldTypeHeadGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
+    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m) (e : Expr) : Expr :=
+  let e' := peelMData e
+  match e'.getAppFn with
+  | .const nm lvls =>
+    match hfind : m[nm]? with
+    | some (.defnInfo dv) =>
+      if hnot : nm ∉ unfolded then
+        have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
+        have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
+        have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
+          match List.mem_cons.mp hn with
+          | .inl h => h ▸ hmem
+          | .inr h => hsub n h
+        let body := dv.value.instantiateLevelParams dv.levelParams lvls
+        let reduced := e'.getAppArgs.foldl (init := body) fun fn arg =>
+          match peelMData fn with
+          | .lam _ _ b _ => b.instantiate1 arg
+          | other => .app other arg
+        unfoldTypeHeadGo m (nm :: unfolded) hnd' hsub' reduced
+      else e'
+    | _ => e'
+  | _ => e'
+termination_by m.size - unfolded.length
+decreasing_by
+  simp_wf
+  exact unfold_measure_lt hnd hsub ‹_› ‹_›
+
+private def unfoldTypeHead (m : Std.HashMap Name ConstantInfo) (e : Expr) : Expr :=
+  unfoldTypeHeadGo m [] List.nodup_nil (fun _ h => nomatch h) e
+
+private def isNumberedSuffixOf (pfx s : String) : Bool :=
+  if s.startsWith pfx then
+    let rest := (s.drop pfx.length).toString
+    !rest.isEmpty && rest.toList.all Char.isDigit
+  else false
+
+private def trampolineAuxExactComponents : List String :=
+  ["eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases", "below", "ibelow",
+   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "ctorIdx",
+   "toCtorIdx", "ctorElim", "ctorElimType", "mutual", "unary", "redArg", "boxed"]
+
+private def isTrampolineAuxComponent (c : String) : Bool :=
+  c.startsWith "_" || c.endsWith "ctorIdx" ||
+  isNumberedSuffixOf "eq_" c || isNumberedSuffixOf "proof_" c || isNumberedSuffixOf "match_" c ||
+  isNumberedSuffixOf "sizeOf_" c || isNumberedSuffixOf "brecOn_" c || isNumberedSuffixOf "below_" c ||
+  isNumberedSuffixOf "binductionOn_" c || isNumberedSuffixOf "ibelow_" c ||
+  trampolineAuxExactComponents.contains c
+
+private def hasTrampolineAuxComponent : Name → Bool
+  | .anonymous => false
+  | .num _ _ => true
+  | .str p s => isTrampolineAuxComponent s || hasTrampolineAuxComponent p
+
+private def isMatchAuxDecl (env : Environment) (nm : Name) : Bool :=
+  match env.getModuleIdxFor? nm with
+  | some modIdx =>
+    (Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).any (·.name == nm)
+  | none => false
+
+/-! #### Structural Kernel-Anchored `CoreObligation` Certificate Verification -/
+
+/-- Closed architectural class of pure-core proof obligation certificate archetypes.
+    Matched structurally across ANY repository/namespace (never hardwired to one repo). -/
+inductive CoreObligationArchetype where
+  | strictDecoder
+  | exactLookup
+  | failClosedMachine
+  | soundChecker
+  deriving Repr, BEq, DecidableEq
+
+private def coreObligationArchetypeOfName? (n : Name) : Option CoreObligationArchetype :=
+  match n with
+  | .str _ last =>
+    if last.endsWith "StrictDecoderCert" then some .strictDecoder
+    else if last.endsWith "ExactLookupCert" then some .exactLookup
+    else if last.endsWith "FailClosedMachineCert" then some .failClosedMachine
+    else if last.endsWith "SoundCheckerCert" then some .soundChecker
+    else none
+  | _ => none
+
+private def isPropReturnType (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
+  match peelMData (unfoldTypeHead constMap (returnTypeOf e)) with
+  | .sort .zero => true
+  | _ => false
+
+private def isFunctionType (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
+  match peelMData (unfoldTypeHead constMap e) with
+  | .forallE _ _ _ _ => true
+  | _ => false
+
+private def isPropPredicateType (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
+  isFunctionType constMap e && isPropReturnType constMap e
+
+private def peelCtorParams (k : Nat) (locals : ValEnv) (domsRev : List (Expr × ValEnv)) (e : Expr) :
+    Option (ValEnv × List (Expr × ValEnv) × Expr) :=
+  match k, peelMData e with
+  | 0, rest => some (locals, domsRev.reverse, rest)
+  | k' + 1, .forallE _ dom body _ =>
+    peelCtorParams k' (.binder dom locals locals) ((dom, locals) :: domsRev) body
+  | _ + 1, _ => none
+
+private def collectNonTrivialPropFields (constMap : Std.HashMap Name ConstantInfo)
+    (idx : Nat) (locals : ValEnv) : Expr → List (Nat × Expr)
+  | .mdata _ inner => collectNonTrivialPropFields constMap idx locals inner
+  | .forallE _ dom body _ =>
+    let rest := collectNonTrivialPropFields constMap (idx + 1) (.binder dom locals locals) body
+    if !isDataFieldTypeInEnv constMap locals dom then
+      let reduced := reducePropExpr constMap dom
+      if !isTrivialProp reduced then (idx, reduced) :: rest else rest
+    else rest
+  | _ => []
+
+private def forallArityAux : Expr → Nat
+  | .mdata _ inner => forallArityAux inner
+  | .forallE _ _ body _ => 1 + forallArityAux body
+  | _ => 0
+
+private def forallArity (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Nat :=
+  forallArityAux (unfoldTypeHead constMap e)
+
+private def applyToFreshBVars (f : Expr) (arity : Nat) : Expr :=
+  let shifted := f.liftLooseBVars 0 arity
+  let rec go (k : Nat) (acc : Expr) : Expr :=
+    match k with
+    | 0 => acc
+    | k' + 1 => go k' (.app acc (.bvar k'))
+  go arity shifted
+
+private def hasUnconstrainedZeroFieldCtor (constMap : Std.HashMap Name ConstantInfo)
+    (indVal : InductiveVal) : Bool :=
+  indVal.numIndices == 0 &&
+  indVal.ctors.any fun ctorName =>
+    match constMap[ctorName]? with
+    | some (.ctorInfo cv) => cv.numFields == 0
+    | _ => false
+
+/-- Reject vacuous `Spec` / `ValidOut` predicates (`fun _ => True`, `AlwaysTrue`, `fun x => x = x`,
+    or unconstrained 0-field `Prop` inductives like `inductive FakeTrue (x : α) : Prop | mk`). -/
+private def isNonTrivialSpecPredicate (constMap : Std.HashMap Name ConstantInfo)
+    (specParamDom specArg : Expr) : Bool :=
+  let arity := forallArity constMap specParamDom
+  if arity == 0 then false
+  else
+    let applied := applyToFreshBVars specArg arity
+    let reduced := reducePropExpr constMap applied
+    if isTrivialProp reduced then false
+    else
+      match (peelMData reduced).getAppFn with
+      | .const nm _ =>
+        match constMap[nm]? with
+        | some (.inductInfo indVal) => !hasUnconstrainedZeroFieldCtor constMap indVal
+        | _ => true
+      | _ => true
+
+/-- Structurally validate that `certName` is a non-recursive, single-constructor `Prop` structure
+    matching one of the four `CoreObligation` archetypes with non-trivial `Prop` proof fields that
+    genuinely reference the target parameter(s) (and `Spec`/`ValidOut` predicate where applicable).
+    Returns `(numParams, targetParamIndices, specParamIdxAndDom?)` on success. -/
+private def validCoreObligationCertStruct (constMap : Std.HashMap Name ConstantInfo)
+    (certName : Name) : Option (Nat × List Nat × Option (Nat × Expr)) :=
+  match coreObligationArchetypeOfName? certName, constMap[certName]? with
+  | some arch, some (.inductInfo indVal) =>
+    if indVal.isRec || indVal.numIndices != 0 || !isPropReturnType constMap indVal.type then
+      none
+    else
+      match indVal.ctors with
+      | [ctorName] =>
+        match constMap[ctorName]? with
+        | some (.ctorInfo ctorVal) =>
+          let nParams := indVal.numParams
+          match peelCtorParams nParams .nil [] ctorVal.type with
+          | none => none
+          | some (paramLocals, paramDoms, fieldExpr) =>
+            let ntFields := collectNonTrivialPropFields constMap 0 paramLocals fieldExpr
+            let paramReferenced (k : Nat) : Bool :=
+              ntFields.any fun (fieldIdx, reducedDom) =>
+                reducedDom.hasLooseBVar ((nParams - 1 - k) + fieldIdx)
+            let paramDomIsDataFn (k : Nat) : Bool :=
+              match paramDoms[k]? with
+              | some (dom, loc) => isDataFieldTypeInEnv constMap loc dom && isFunctionType constMap dom
+              | none => false
+            let paramDomIsData (k : Nat) : Bool :=
+              match paramDoms[k]? with
+              | some (dom, loc) => isDataFieldTypeInEnv constMap loc dom && !isTypeFormerDomainInEnv constMap loc dom
+              | none => false
+            let paramDomPropPred? (k : Nat) : Option Expr :=
+              match paramDoms[k]? with
+              | some (dom, _) => if isPropPredicateType constMap dom then some dom else none
+              | none => none
+            match arch with
+            | .strictDecoder =>
+              if nParams ≥ 3 && ntFields.length ≥ 2 &&
+                 paramDomIsDataFn (nParams - 2) && paramDomIsDataFn (nParams - 1) &&
+                 paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
+                some (nParams, [nParams - 2, nParams - 1], none)
+              else none
+            | .exactLookup =>
+              if nParams ≥ 3 && ntFields.length ≥ 2 &&
+                 paramDomIsDataFn (nParams - 1) &&
+                 paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
+                some (nParams, [nParams - 1], none)
+              else none
+            | .failClosedMachine =>
+              if nParams ≥ 2 && ntFields.length ≥ 1 &&
+                 paramDomIsData (nParams - 2) &&
+                 paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
+                match paramDomPropPred? (nParams - 1) with
+                | some specDom => some (nParams, [nParams - 2], some (nParams - 1, specDom))
+                | none => none
+              else none
+            | .soundChecker =>
+              if nParams ≥ 3 && ntFields.length ≥ 1 &&
+                 paramDomIsDataFn (nParams - 2) &&
+                 paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
+                match paramDomPropPred? (nParams - 1) with
+                | some specDom => some (nParams, [nParams - 2], some (nParams - 1, specDom))
+                | none => none
+              else none
+        | _ => none
+      | _ => none
+  | _, _ => none
+
+/-- Peel leading universally-quantified data binders of a candidate certificate theorem.
+    Refuses any `Prop` hypothesis binder (so conditional lemmas like `(h : False) → Cert ...` or
+    generic constructors like `exactLookupCert_of_nodup` never qualify as completed certificates). -/
+private def peelCertTheoremBinders (constMap : Std.HashMap Name ConstantInfo)
+    (depth : Nat) (locals : ValEnv) : Expr → Option (Nat × Expr)
+  | .mdata _ inner => peelCertTheoremBinders constMap depth locals inner
+  | .forallE _ dom body _ =>
+    if isDataFieldTypeInEnv constMap locals dom then
+      peelCertTheoremBinders constMap (depth + 1) (.binder dom locals locals) body
+    else
+      none
+  | ret => some (depth, ret)
+
+/-- Extract a concrete target function constant `nm` from a certificate argument expression `e`,
+    requiring that every argument applied to `nm` is a distinct universally-quantified binder
+    (`.bvar`). Partial specialization (`f false`) or diagonal specialization (`f x x`) returns
+    `none` so a certificate proved only on one branch cannot exempt the full function. -/
+private def extractDistinctBVarTargetConst? (e : Expr) : Option Name :=
+  let e' := peelMData e
+  match e'.getAppFn with
+  | .const nm _ =>
+    let args := e'.getAppArgs.toList
+    let rec checkArgs (seen : List Nat) : List Expr → Bool
+      | [] => true
+      | a :: rest =>
+        match peelMData a with
+        | .bvar k => !seen.contains k && checkArgs (k :: seen) rest
+        | _ => false
+    if checkArgs [] args then some nm else none
+  | _ => none
+
+private def allBindersUsedInTargets (numBinders : Nat) (targetArgs : List Expr) : Bool :=
+  let rec go : Nat → Bool
+    | 0 => true
+    | k + 1 =>
+      targetArgs.any (·.hasLooseBVar k) && go k
+  go numBinders
+
+/-- Verify that `thmName` (a `.thmInfo`) and every constant transitively reachable from its type
+    and proof term resolves in `env`, is not `unsafe`, and depends ONLY on standard Lean axioms
+    `{propext, Classical.choice, Quot.sound}` (zero `sorryAx`, zero `Lean.ofReduceBool` /
+    `Lean.trustCompiler`, zero custom axioms). Returns `some proofThmCone` (all `.thmInfo` names
+    in `domainSet` reached in the proof) on success, or `none` (fail closed) on any violation. -/
+private def theoremStandardAxiomProofCone? (env : Environment) (domainSet : Std.HashSet String)
+    (thmName : Name) : Option (Std.HashSet Name) :=
+  let fuel := constantCount env + 2
+  let rec go (rem : Nat) (seen : Std.HashSet Name) (thms : Std.HashSet Name) :
+      List Name → Option (Std.HashSet Name)
+    | [] => some thms
+    | cur :: queue =>
+      match rem with
+      | 0 => none
+      | r + 1 =>
+        match env.find? cur with
+        | none => none
+        | some (.axiomInfo _) =>
+          if isStandardAxiom cur then go r seen thms queue
+          else none
+        | some ci =>
+          if ci.isUnsafe then none
+          else
+            let thms' :=
+              match ci with
+              | .thmInfo _ =>
+                if isInModuleSet env domainSet cur then thms.insert cur else thms
+              | _ => thms
+            let next := usedConstants ci
+            let (seen', queue') := next.foldl (init := (seen, queue)) fun (s, q) c =>
+              if s.contains c then (s, q) else (s.insert c, c :: q)
+            go r seen' thms' queue'
+  go fuel (({} : Std.HashSet Name).insert thmName) {} [thmName]
+
+/-- Collect from the compiled `Lean.Environment`:
+    1. `provedCoreTargets`: the set of safe `coreLib` (`domainSet`) `.defnInfo` functions
+       structurally bound by a valid, non-vacuous, standard-axiom `CoreObligation` certificate
+       theorem in `domainSet`.
+    2. `certProofTheorems`: the set of `.thmInfo` declarations in `domainSet` belonging to the
+       standard-axiom proof cones of those valid certificate theorems (so proofs unfolding proved
+       targets can reason about their benign fallbacks without triggering `forbiddenEscapeHatch`).
+    Zero YAML/config allowlists and zero namespace/path heuristics: anchored strictly in the
+    compiled kernel `Environment`. -/
+def collectKernelProvedCoreObligationTargets (env : Environment)
+    (constMap : Std.HashMap Name ConstantInfo) (domainSet : Std.HashSet String) :
+    Std.HashSet Name × Std.HashSet Name :=
+  let step (acc : Std.HashSet Name × Std.HashSet Name) (nm : Name) (ci : ConstantInfo) :
+      Std.HashSet Name × Std.HashSet Name :=
+    if !isInModuleSet env domainSet nm then acc
+    else
+      match ci with
+      | .thmInfo tv =>
+        match peelCertTheoremBinders constMap 0 .nil tv.type with
+        | none => acc
+        | some (numBinders, ret) =>
+          let ret' := peelMData (unfoldTypeHead constMap ret)
+          match ret'.getAppFn with
+          | .const certName _ =>
+            match validCoreObligationCertStruct constMap certName with
+            | none => acc
+            | some (nParams, targetIndices, specInfo?) =>
+              let args := ret'.getAppArgs
+              if args.size != nParams then acc
+              else
+                let specOk :=
+                  match specInfo? with
+                  | none => true
+                  | some (si, specDom) =>
+                    match args[si]? with
+                    | some specArg => isNonTrivialSpecPredicate constMap specDom specArg
+                    | none => false
+                if !specOk then acc
+                else
+                  let targetExprs := targetIndices.filterMap fun ti => args[ti]?
+                  if targetExprs.length != targetIndices.length ||
+                     !allBindersUsedInTargets numBinders targetExprs then acc
+                  else
+                    let candidateTargets : List Name :=
+                      targetExprs.filterMap fun te =>
+                        match extractDistinctBVarTargetConst? te with
+                        | none => none
+                        | some tgt =>
+                          if isInModuleSet env domainSet tgt then
+                            match constMap[tgt]? with
+                            | some (.defnInfo dv) =>
+                              if dv.safety == .safe then some tgt else none
+                            | _ => none
+                          else none
+                    if candidateTargets.isEmpty then acc
+                    else
+                      match theoremStandardAxiomProofCone? env domainSet nm with
+                      | none => acc
+                      | some proofCone =>
+                        let (targetsAcc, thmsAcc) := acc
+                        let targetsAcc' := candidateTargets.foldl (fun s t => s.insert t) targetsAcc
+                        let thmsAcc' := proofCone.fold (fun s t => s.insert t) thmsAcc
+                        (targetsAcc', thmsAcc')
+          | _ => acc
+      | _ => acc
+  foldConstants env ({}, {}) step
+
+private def hasProvedTargetPrefix (provedCoreTargets : Std.HashSet Name) : Name → Bool
+  | .anonymous => false
+  | .num p _ => provedCoreTargets.contains p || hasProvedTargetPrefix provedCoreTargets p
+  | .str p _ => provedCoreTargets.contains p || hasProvedTargetPrefix provedCoreTargets p
+
+private def hasProvedTargetAuxPrefix (provedCoreTargets : Std.HashSet Name) : Name → Bool
+  | .anonymous => false
+  | .num p _ => provedCoreTargets.contains p || hasProvedTargetAuxPrefix provedCoreTargets p
+  | .str p s =>
+    isTrampolineAuxComponent s &&
+    (provedCoreTargets.contains p || hasProvedTargetAuxPrefix provedCoreTargets p)
+
+private def isBenignFallbackEqnAux : Name → Bool
+  | .str p s =>
+    isTrampolineAuxComponent s &&
+    (isBenignTotalFallback p || isBenignFallbackEqnAux p)
+  | _ => false
+
+/-- True iff `root` is eligible for scoped relaxation of `isBenignTotalFallback`
+    (NEVER `isUnconditionalEscapeHatch`!):
+    1. `root` is a kernel-proved `CoreObligation` target function in `coreLib`, OR
+    2. `root` is a compiler-generated auxiliary of a proved target (`_unsafe_rec` with safe parent
+       in `provedCoreTargets`, or a `Match.Extension` matcher under a proved target), OR
+    3. `root` is a `.thmInfo` inside the standard-axiom proof cone of a valid `CoreObligation`
+       certificate theorem, a compiler-generated equational/induction `.thmInfo` of a proved target,
+       or a compiler-materialized equational `.thmInfo` of a benign fallback helper (e.g.
+       `Option.getDM.eq_1` lazily generated by `simp` when proving a `CoreObligation` certificate).
+    Unproved `coreLib` defs, `inspectionLib`, `shellLib`, `metaLib`, and executables ALWAYS
+    return `false`. -/
+private def isScopedBenignFallbackAllowed (env : Environment)
+    (provedCoreTargets : Std.HashSet Name) (certProofTheorems : Std.HashSet Name)
+    (root : Name) (info : ConstantInfo) : Bool :=
+  if provedCoreTargets.contains root then true
+  else if isCompilerSafeRecAux env root then
+    match root with
+    | .str parent "_unsafe_rec" => provedCoreTargets.contains parent
+    | _ => false
+  else if isMatchAuxDecl env root then
+    hasProvedTargetPrefix provedCoreTargets root
+  else
+    match info with
+    | .thmInfo _ =>
+      certProofTheorems.contains root ||
+      hasProvedTargetAuxPrefix provedCoreTargets root ||
+      (!provedCoreTargets.isEmpty && isBenignFallbackEqnAux root)
+    | _ => false
+
 /-- Direct purity checks of one pure declaration: `unsafe`, `partial`/`opaque` (`.opaqueInfo` and
     non-safe `.defnInfo`), `noncomputable` computational `def`, `partial_fixpoint`
     (`Lean.Order.fix` / `fix_eq` / `MonoBind`), `@[extern]`, `@[implemented_by]` and every directly
     used escape-hatch / JSON / IO / `Task` constant. -/
 private def directPurityViolations (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
+    (provedCoreTargets : Std.HashSet Name) (certProofTheorems : Std.HashSet Name)
     (root : Name) (info : ConstantInfo) :
     List ViolationKind :=
   let attrViols :=
@@ -2817,11 +3333,12 @@ private def directPurityViolations (env : Environment) (constMap : Std.HashMap N
     (match Lean.Compiler.getImplementedBy? env root with
      | some impl => [mkViol .unsafeInPureCore root.toString s!"pure declaration uses `@[implemented_by {impl}]`"]
      | none => [])
+  let relaxBenign := isScopedBenignFallbackAllowed env provedCoreTargets certProofTheorems root info
   let usedViols := (usedConstants info).flatMap fun c =>
     (if isPartialFixpointConst c then
       [mkViol .unsafeInPureCore root.toString s!"pure declaration uses partial_fixpoint constant '{c}'"]
      else []) ++
-    (if isForbiddenEscapeHatch c then
+    (if isForbiddenEscapeHatchFor relaxBenign c then
       [mkViol .forbiddenEscapeHatch root.toString s!"uses forbidden escape hatch / partial / fallback '{c}'"]
      else []) ++
     (if isForbiddenJson c then
@@ -2840,8 +3357,10 @@ private def directPurityViolations (env : Environment) (constMap : Std.HashMap N
     (`sysrootModules`). -/
 private def checkTransitivePureSafetyBatch (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
     (sysrootModules : Std.HashSet Name)
+    (provedCoreTargets : Std.HashSet Name) (certProofTheorems : Std.HashSet Name)
     (pureDecls : List (Name × ConstantInfo × Bool)) : List ViolationKind :=
-  let directViols := pureDecls.flatMap fun (root, info, _) => directPurityViolations env constMap root info
+  let directViols := pureDecls.flatMap fun (root, info, _) =>
+    directPurityViolations env constMap provedCoreTargets certProofTheorems root info
   let csimpSources := untrustedCsimpSources env sysrootModules
   let marked := pureDecls.map fun (root, _, allowLean) => (root, (root, allowLean))
   let seeds := pureDecls.flatMap fun (root, info, allowLean) =>
@@ -2936,12 +3455,14 @@ def checkEnvironment (env : Environment) (sysrootModules : Std.HashSet Name)
           | _ => []
         (decls', thms', (nm, ci, allowLean) :: pureDecls, nm :: axiomRoots, axiomViols ++ typeViols ++ viols)
   let (d, t, p, a, v) := foldConstants env ([], [], [], [], []) step
+  let (provedCoreTargets, certProofTheorems) :=
+    collectKernelProvedCoreObligationTargets env constMap domainSet
   { checkedDeclarations := d
     checkedTheorems := t
     violations := v ++
       csimpInModulesViolations env allPureSet "pure" ++
       compilerExtViolationsInModules env allPureSet "pure" ++
-      checkTransitivePureSafetyBatch env constMap sysrootModules p ++
+      checkTransitivePureSafetyBatch env constMap sysrootModules provedCoreTargets certProofTheorems p ++
       checkReachableAxiomsBatch env a }
 
 private def isDirectSpawnOrArgsConst (n : Name) : Bool :=
@@ -2997,39 +3518,6 @@ private def collectParamDomains : Expr → List Expr
   | .mdata _ inner => collectParamDomains inner
   | .forallE _ dom body _ => dom :: collectParamDomains body
   | _ => []
-
-/-- Unfold type aliases (`.defnInfo` with zero or more applied args) at the head of a parameter
-    type, terminating on `m.size - unfolded.length`. -/
-private def unfoldTypeHeadGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m) (e : Expr) : Expr :=
-  let e' := peelMData e
-  match e'.getAppFn with
-  | .const nm lvls =>
-    match hfind : m[nm]? with
-    | some (.defnInfo dv) =>
-      if hnot : nm ∉ unfolded then
-        have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-        have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-        have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
-          match List.mem_cons.mp hn with
-          | .inl h => h ▸ hmem
-          | .inr h => hsub n h
-        let body := dv.value.instantiateLevelParams dv.levelParams lvls
-        let reduced := e'.getAppArgs.foldl (init := body) fun fn arg =>
-          match peelMData fn with
-          | .lam _ _ b _ => b.instantiate1 arg
-          | other => .app other arg
-        unfoldTypeHeadGo m (nm :: unfolded) hnd' hsub' reduced
-      else e'
-    | _ => e'
-  | _ => e'
-termination_by m.size - unfolded.length
-decreasing_by
-  simp_wf
-  exact unfold_measure_lt hnd hsub ‹_› ‹_›
-
-private def unfoldTypeHead (m : Std.HashMap Name ConstantInfo) (e : Expr) : Expr :=
-  unfoldTypeHeadGo m [] List.nodup_nil (fun _ h => nomatch h) e
 
 /-- Closed classification of a parameter type on a subprocess-invoking declaration inside an
     authorized `*.ExternalTool` module (`INV-ARCH-10`). -/
@@ -3192,35 +3680,6 @@ private def lastNameComponent : Name → String
   | .str _ s => s
   | _ => ""
 
-private def isNumberedSuffixOf (pfx s : String) : Bool :=
-  if s.startsWith pfx then
-    let rest := (s.drop pfx.length).toString
-    !rest.isEmpty && rest.toList.all Char.isDigit
-  else false
-
-private def trampolineAuxExactComponents : List String :=
-  ["eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases", "below", "ibelow",
-   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "ctorIdx",
-   "toCtorIdx", "ctorElim", "ctorElimType", "mutual", "unary", "redArg", "boxed"]
-
-private def isTrampolineAuxComponent (c : String) : Bool :=
-  c.startsWith "_" || c.endsWith "ctorIdx" ||
-  isNumberedSuffixOf "eq_" c || isNumberedSuffixOf "proof_" c || isNumberedSuffixOf "match_" c ||
-  isNumberedSuffixOf "sizeOf_" c || isNumberedSuffixOf "brecOn_" c || isNumberedSuffixOf "below_" c ||
-  isNumberedSuffixOf "binductionOn_" c || isNumberedSuffixOf "ibelow_" c ||
-  trampolineAuxExactComponents.contains c
-
-private def hasTrampolineAuxComponent : Name → Bool
-  | .anonymous => false
-  | .num _ _ => true
-  | .str p s => isTrampolineAuxComponent s || hasTrampolineAuxComponent p
-
-private def isMatchAuxDecl (env : Environment) (nm : Name) : Bool :=
-  match env.getModuleIdxFor? nm with
-  | some modIdx =>
-    (Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).any (·.name == nm)
-  | none => false
-
 private def isCompilerAuxDecl (env : Environment) (nm : Name) : Bool :=
   Lean.isPrivateName nm ||
   nm.hasMacroScopes ||
@@ -3229,11 +3688,6 @@ private def isCompilerAuxDecl (env : Environment) (nm : Name) : Bool :=
   isMatchAuxDecl env nm ||
   Lean.isAuxRecursor env nm ||
   isCompilerSafeRecAux env nm
-
-private def returnTypeOf : Expr → Expr
-  | .mdata _ inner => returnTypeOf inner
-  | .forallE _ _ body _ => returnTypeOf body
-  | e => e
 
 private def isIOReturnTypeGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
     (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m) (e : Expr) : Bool :=

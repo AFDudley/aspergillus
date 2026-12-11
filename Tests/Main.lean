@@ -134,9 +134,22 @@ private def sorryOleanProbe (ops : HarnessOps) : IO (List ViolationKind) := do
     let depSrc := dir / "DepSorry.lean"
     let pureSrc := dir / "PureUsesSorry.lean"
     let shellSrc := dir / "ShellUsesSorry.lean"
+    let sorryCertSrc := dir / "SorryCertFallback.lean"
     IO.FS.writeFile depSrc "theorem depSorry : False := sorryAx False false\n"
     IO.FS.writeFile pureSrc "import DepSorry\ntheorem pureViaDep : False := depSorry\n"
     IO.FS.writeFile shellSrc "import DepSorry\ndef shellViaDep : False := depSorry\n"
+    IO.FS.writeFile sorryCertSrc (
+      "import DepSorry\n\n" ++
+      "structure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+      "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+      "def directSorryChecked (o : Option Nat) : List String :=\n" ++
+      "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+      "theorem directSorryCert : SoundCheckerCert (Option Nat) directSorryChecked (fun o => o.getD 0 ≠ 0) :=\n" ++
+      "  sorryAx _ false\n\n" ++
+      "def transitiveSorryChecked (o : Option Nat) : List String :=\n" ++
+      "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+      "theorem transitiveSorryCert : SoundCheckerCert (Option Nat) transitiveSorryChecked (fun o => o.getD 0 ≠ 0) :=\n" ++
+      "  False.elim depSorry\n")
     let compile (src outOlean : System.FilePath) : IO Unit := do
       let out ← ops.runCmd leanBin
         #["-DwarningAsError=false", "-R", dir.toString, "-o", outOlean.toString, src.toString]
@@ -146,18 +159,28 @@ private def sorryOleanProbe (ops : HarnessOps) : IO (List ViolationKind) := do
     compile depSrc (dir / "DepSorry.olean")
     compile pureSrc (dir / "PureUsesSorry.olean")
     compile shellSrc (dir / "ShellUsesSorry.olean")
+    compile sorryCertSrc (dir / "SorryCertFallback.olean")
     Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
-    let env ← Lean.importModules #[{ module := `PureUsesSorry }, { module := `ShellUsesSorry }] {}
+    let env ← Lean.importModules
+      #[{ module := `PureUsesSorry }, { module := `ShellUsesSorry }, { module := `SorryCertFallback }] {}
     let mut sysMods : Std.HashSet Lean.Name := {}
     for mn in env.header.moduleNames do
-      if mn != `DepSorry && mn != `PureUsesSorry && mn != `ShellUsesSorry then
+      if mn != `DepSorry && mn != `PureUsesSorry && mn != `ShellUsesSorry && mn != `SorryCertFallback then
         sysMods := sysMods.insert mn
     let pureRep := checkEnvironment env sysMods [NonEmptyText.ofLiteral "PureUsesSorry"] [] []
     let shellViols := checkProdSafety env sysMods [NonEmptyText.ofLiteral "ShellUsesSorry"] []
+    let sorryCertRep := checkEnvironment env sysMods [NonEmptyText.ofLiteral "SorryCertFallback"] [] []
     if pureRep.violations.isEmpty then
       throw (IO.userError "sorryOleanProbe: transitive pure sorryAx was NOT caught")
     if shellViols.isEmpty then
       throw (IO.userError "sorryOleanProbe: transitive shell sorryAx was NOT caught")
+    let directEscCaught := sorryCertRep.violations.any fun v =>
+      v.tag == .forbiddenEscapeHatch && v.target.raw == "directSorryChecked"
+    let transitiveEscCaught := sorryCertRep.violations.any fun v =>
+      v.tag == .forbiddenEscapeHatch && v.target.raw == "transitiveSorryChecked"
+    let sorryCaught := sorryCertRep.violations.any fun v => v.tag == .sorryInDeclaration
+    if !directEscCaught || !transitiveEscCaught || !sorryCaught then
+      throw (IO.userError s!"sorryOleanProbe: sorryAx certificate improperly relaxed forbiddenEscapeHatch: {repr sorryCertRep.violations}")
     return pureRep.violations ++ shellViols
   finally
     IO.FS.removeDirAll dir
@@ -210,7 +233,16 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
         one "partial_fixpoint in pure core (A8)"
           (.append domainFile "\ndef fixLoop (n : Nat) : Option Nat := fixLoop (n + 1)\npartial_fixpoint\n"),
         one "partial_fixpoint in production exe (A8)"
-          (.append mainFile "\ndef exeFixLoop (n : Nat) : Option Nat := exeFixLoop (n + 1)\npartial_fixpoint\n") ]⟩
+          (.append mainFile "\ndef exeFixLoop (n : Nat) : Option Nat := exeFixLoop (n + 1)\npartial_fixpoint\n"),
+        one "proved CoreObligation target that is noncomputable is still refused (unsafeInPureCore)"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "noncomputable def provedNcCheck (_ : Nat) : List String :=\n" ++
+            "  let _ : Nat := Classical.choose (⟨0, rfl⟩ : ∃ n : Nat, n = 0)\n" ++
+            "  [\"refused\"]\n\n" ++
+            "theorem provedNcCert : SoundCheckerCert Nat provedNcCheck (fun n => n = 0) where\n" ++
+            "  sound _ h := by simp [provedNcCheck] at h\n")) ]⟩
   | .nonStandardAxiom => .binary ⟨
       one "custom axiom in pure core" (.append domainFile "\naxiom customAxiom : False\n"),
       [ one "native_decide (Lean.ofReduceBool) in pure core"
@@ -223,7 +255,16 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
         one "EIO action in inspection lib"
           (.append inspectFile "\ndef eioAction : EIO String Nat := pure 1\n"),
         one "Task.spawn in pure core"
-          (.append domainFile "\ndef spawnTask : Task Nat := Task.spawn (fun _ => 1)\n") ]⟩
+          (.append domainFile "\ndef spawnTask : Task Nat := Task.spawn (fun _ => 1)\n"),
+        one "proved CoreObligation target using Task.spawn is still refused (ioInPureCore)"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def provedTaskCheck (_ : Nat) : List String :=\n" ++
+            "  let _ : Task Nat := Task.spawn (fun _ => 1)\n" ++
+            "  [\"refused\"]\n\n" ++
+            "theorem provedTaskCert : SoundCheckerCert Nat provedTaskCheck (fun n => n = 0) where\n" ++
+            "  sound _ h := by simp [provedTaskCheck] at h\n")) ]⟩
   | .jsonInPureCore => .binary ⟨
       two "Lean.Json constant in inspection lib"
         (.prepend inspectFile "import Lean.Data.Json\n")
@@ -493,7 +534,100 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]")
           (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n")
-          (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaEscape (o : Option Nat) : Nat := o.getD 0\nend FixtureMeta\n") ]⟩
+          (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaEscape (o : Option Nat) : Nat := o.getD 0\nend FixtureMeta\n"),
+        one "unproved sibling coreLib def using Option.getD alongside proved CoreObligation def"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def provedCheck (o : Option Nat) : List String :=\n" ++
+            "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+            "theorem provedCheckCert : SoundCheckerCert (Option Nat) provedCheck (fun o => o.getD 0 ≠ 0) where\n" ++
+            "  sound o h := by\n" ++
+            "    unfold provedCheck at h\n" ++
+            "    split at h\n" ++
+            "    · cases h\n" ++
+            "    · next hne => simpa using hne\n\n" ++
+            "def unprovedSibling (o : Option Nat) : Nat := o.getD 0\n")),
+        one "proved CoreObligation target using unconditional List.head! is still refused"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def provedHeadBang (xs : List Nat) : List String :=\n" ++
+            "  let _ := xs.head!\n" ++
+            "  [\"refused\"]\n\n" ++
+            "theorem provedHeadBangCert : SoundCheckerCert (List Nat) provedHeadBang (fun xs => xs ≠ []) where\n" ++
+            "  sound _ h := by simp [provedHeadBang] at h\n")),
+        one "inspectionLib def using Option.getD with SoundCheckerCert is still refused"
+          (.append inspectFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def inspChecked (o : Option Nat) : List String :=\n" ++
+            "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+            "theorem inspCheckedCert : SoundCheckerCert (Option Nat) inspChecked (fun o => o.getD 0 ≠ 0) where\n" ++
+            "  sound o h := by\n" ++
+            "    unfold inspChecked at h\n" ++
+            "    split at h\n" ++
+            "    · cases h\n" ++
+            "    · next hne => simpa using hne\n")),
+        one "shell/exe def using Option.getD with SoundCheckerCert is still refused"
+          (.append mainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def exeChecked (o : Option Nat) : List String :=\n" ++
+            "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+            "theorem exeCheckedCert : SoundCheckerCert (Option Nat) exeChecked (fun o => o.getD 0 ≠ 0) where\n" ++
+            "  sound o h := by\n" ++
+            "    unfold exeChecked at h\n" ++
+            "    split at h\n" ++
+            "    · cases h\n" ++
+            "    · next hne => simpa using hne\n")),
+        one "bogus CoreObligation cert with Prop hypothesis (h : False) does not relax Option.getD"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def hypChecked (o : Option Nat) : List String :=\n" ++
+            "  let _ := o.getD 0\n" ++
+            "  []\n\n" ++
+            "theorem hypCert (h : False) : SoundCheckerCert (Option Nat) hypChecked (fun o => o.isSome = true) :=\n" ++
+            "  False.elim h\n")),
+        one "bogus CoreObligation cert with vacuous Spec (fun _ => True) does not relax Option.getD"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def vacuousChecked (o : Option Nat) : List String :=\n" ++
+            "  let _ := o.getD 0\n" ++
+            "  []\n\n" ++
+            "theorem vacuousCert : SoundCheckerCert (Option Nat) vacuousChecked (fun _ => True) where\n" ++
+            "  sound _ _ := trivial\n")),
+        one "bogus fake trivial SoundCheckerCert structure does not relax Option.getD"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (_check : α → List String) (_Spec : α → Prop) : Prop where\n" ++
+            "  ok : True\n\n" ++
+            "def fakeStructChecked (o : Option Nat) : List String :=\n" ++
+            "  let _ := o.getD 0\n" ++
+            "  []\n\n" ++
+            "theorem fakeStructCert : SoundCheckerCert (Option Nat) fakeStructChecked (fun o => o.isSome = true) where\n" ++
+            "  ok := trivial\n")),
+        one "bogus partial-specialization cert (fn false) does not relax Option.getD"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def partialChecked (flag : Bool) (o : Option Nat) : List String :=\n" ++
+            "  if flag then\n" ++
+            "    let _ := o.getD 0\n" ++
+            "    []\n" ++
+            "  else [\"refused\"]\n\n" ++
+            "theorem partialBranchCert : SoundCheckerCert (Option Nat) (partialChecked false) (fun o => o.isSome = true) where\n" ++
+            "  sound _ h := by simp [partialChecked] at h\n")),
+        one "bogus unused Empty binder cert does not relax Option.getD"
+          (.append domainFile (
+            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "def emptyBinderChecked (o : Option Nat) : List String :=\n" ++
+            "  let _ := o.getD 0\n" ++
+            "  []\n\n" ++
+            "theorem emptyBinderCert (e : Empty) : SoundCheckerCert (Option Nat) emptyBinderChecked (fun o => o.isSome = true) :=\n" ++
+            "  Empty.elim e\n")) ]⟩
   | .unresolvedConstant => .environmentOnly
       "pure module named by the build graph is absent from the imported Lean.Environment header"
       ghostModuleProbe
@@ -2039,6 +2173,276 @@ def main : IO UInt32 := do
   finally
     let _ ← (IO.FS.removeDirAll base).toBaseIO
 
+/-- Positive E2E: a real Lean 4.35.0 repository with kernel-proved `CoreObligation` targets
+    across all 4 archetypes (`StrictDecoderCert`, `ExactLookupCert`, `FailClosedMachineCert`,
+    `SoundCheckerCert`) in a non-`Exophial5` namespace (`CustomCore.Certs`) using benign
+    total-fallback helpers (`Option.getD`, `List.getD`, `Array.getD`, `ByteArray.getD`,
+    `List.headD`, `List.getLastD`, `Option.getDM`) builds and passes `aspergillus --json check`
+    with `ok = true`, `violationTags = []`, exit 0. -/
+private def runCoreObligationRelaxationPositiveE2E (ops : HarnessOps) (bin scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let base := scratch / "core-obligation-relax-pos"
+  try
+    let writeBase (rel content : String) : IO Unit := do
+      let full := base / rel
+      if let some p := full.parent then IO.FS.createDirAll p
+      IO.FS.writeFile full content
+    writeBase "lean-toolchain" "leanprover/lean4:v4.35.0\n"
+    writeBase ".gitignore" ".lake/\n"
+    writeBase "lakefile.toml" r##"name = "certrelax"
+defaultTargets = ["CustomCore", "CustomShell", "certrelax_app", "certrelax_tests"]
+testDriver = "certrelax_tests"
+enableArtifactCache = true
+restoreAllArtifacts = true
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[exophial]
+shellLib = "CustomShell"
+
+[[lean_lib]]
+name = "CustomCore"
+
+[[lean_lib]]
+name = "CustomShell"
+
+[[lean_exe]]
+name = "certrelax_app"
+root = "Main"
+
+[[lean_exe]]
+name = "certrelax_tests"
+root = "Tests.Main"
+"##
+    writeBase "CustomCore/Types/Values.lean" r##"namespace CustomCore.Types.Values
+
+structure NonEmptyText where
+  private mk ::
+  raw : String
+  nonEmpty : raw ≠ ""
+  deriving Repr, BEq, DecidableEq
+
+def NonEmptyText.ofLiteral (s : String) (h : s ≠ "" := by decide) : NonEmptyText :=
+  ⟨s, h⟩
+
+end CustomCore.Types.Values
+"##
+    writeBase "CustomCore/Certs.lean" r##"import CustomCore.Types.Values
+
+/-! Generic CoreObligation certificate structures in an arbitrary repo namespace. -/
+
+namespace CustomCore.Certs
+
+open CustomCore.Types.Values
+
+structure StrictDecoderCert (α : Type) (encode : α → ByteArray)
+    (decode : ByteArray → Except NonEmptyText α) : Prop where
+  roundtrip          : ∀ v, decode (encode v) = .ok v
+  strictRightInverse : ∀ bs v, decode bs = .ok v → encode v = bs
+
+structure ExactLookupCert (K V : Type) (entries : List (K × V))
+    (lookup : K → Except NonEmptyText V) : Prop where
+  keysNodup : (entries.map Prod.fst).Nodup
+  exactSpec : ∀ k v, lookup k = .ok v ↔ (k, v) ∈ entries
+
+structure MachineStep (Out : Type) where
+  run : Unit → Out
+
+structure FailClosedMachineCert {Out : Type}
+    (m : MachineStep Out) (ValidOut : Out → Prop) : Prop where
+  refusalOrWitness : ValidOut (m.run ())
+
+structure SoundCheckerCert (α : Type) (check : α → List NonEmptyText)
+    (Spec : α → Prop) : Prop where
+  sound : ∀ x, check x = [] → Spec x
+
+end CustomCore.Certs
+"##
+    writeBase "CustomCore.lean" r##"import CustomCore.Types.Values
+import CustomCore.Certs
+
+/-! Pure core with kernel-proved targets across all four CoreObligation archetypes
+    using benign total-fallback helpers (`Option.getD`, `List.getD`, `Array.getD`,
+    `ByteArray.getD`, `List.headD`, `List.getLastD`, `Option.getDM`). -/
+
+namespace CustomCore
+
+open CustomCore.Types.Values
+open CustomCore.Certs
+
+inductive Signal where
+  | low
+  | high
+  deriving Repr, BEq, DecidableEq
+
+/-- Archetype 1 (`StrictDecoderCert`): encoder using `Option.getD` + decoder using `ByteArray.getD`. -/
+def encodeSignal (s : Signal) : ByteArray :=
+  let tag : UInt8 :=
+    match s with
+    | .low  => (some (0 : UInt8)).getD 9
+    | .high => (some (1 : UInt8)).getD 9
+  ByteArray.mk #[tag]
+
+def decodeSignal (bs : ByteArray) : Except NonEmptyText Signal :=
+  if bs.size = 1 then
+    match bs.data.getD 0 99 with
+    | 0 => .ok .low
+    | 1 => .ok .high
+    | _ => .error (NonEmptyText.ofLiteral "unknown signal byte")
+  else
+    .error (NonEmptyText.ofLiteral "signal must be 1 byte")
+
+private theorem byteArray_eq_singleton_of_getD (bs : ByteArray) (b : UInt8)
+    (hsz : bs.size = 1) (h0 : bs.data.getD 0 99 = b) :
+    ByteArray.mk #[b] = bs := by
+  cases bs with
+  | mk arr =>
+    cases arr with
+    | mk xs =>
+      cases xs with
+      | nil => simp [ByteArray.size] at hsz
+      | cons x rest =>
+        cases rest with
+        | nil =>
+          have hx : x = b := by
+            simpa [Array.getD] using h0
+          subst hx
+          rfl
+        | cons _ _ => simp [ByteArray.size] at hsz
+
+theorem signal_strictDecoderCert :
+    StrictDecoderCert Signal encodeSignal decodeSignal where
+  roundtrip v := by
+    cases v <;> rfl
+  strictRightInverse bs v h := by
+    unfold decodeSignal at h
+    split at h
+    · next hsz =>
+      split at h
+      · next heq =>
+        cases h
+        exact byteArray_eq_singleton_of_getD bs 0 hsz heq
+      · next heq =>
+        cases h
+        exact byteArray_eq_singleton_of_getD bs 1 hsz heq
+      · cases h
+    · cases h
+
+/-- Archetype 2 (`ExactLookupCert`): lookup using `List.headD` and `Option.getD`. -/
+def signalTable : List (Signal × Signal) :=
+  [(.low, .high), (.high, .low)]
+
+def lookupSignal (k : Signal) : Except NonEmptyText Signal :=
+  let found := (signalTable.filter (fun p => p.1 == k)).map Prod.snd
+  match found with
+  | [] => .error (NonEmptyText.ofLiteral "missing signal")
+  | _ :: _ =>
+    let picked := (some (found.headD .low)).getD .low
+    .ok picked
+
+theorem signal_exactLookupCert :
+    ExactLookupCert Signal Signal signalTable lookupSignal where
+  keysNodup := by decide
+  exactSpec k v := by
+    cases k <;> cases v <;> constructor <;> intro h
+    · cases h
+    · simp [signalTable] at h
+    · simp [signalTable]
+    · rfl
+    · simp [signalTable]
+    · rfl
+    · cases h
+    · simp [signalTable] at h
+
+/-- Archetype 3 (`FailClosedMachineCert`, universally parameterized by `mode : Signal`):
+    machine using `Array.getD` and `List.getLastD`. -/
+def signalMachine (mode : Signal) : MachineStep Signal :=
+  { run := fun _ =>
+      let arr : Array Signal := #[.low, .high]
+      let xs : List Signal := [mode]
+      match mode with
+      | .low  => arr.getD 0 (xs.getLastD .high)
+      | .high => arr.getD 1 (xs.getLastD .low) }
+
+def ValidSignalOut (out : Signal) : Prop :=
+  out = .low ∨ out = .high
+
+theorem signal_failClosedMachineCert (mode : Signal) :
+    FailClosedMachineCert (signalMachine mode) ValidSignalOut where
+  refusalOrWitness := by
+    cases mode <;> simp [signalMachine, ValidSignalOut]
+
+/-- Archetype 4 (`SoundCheckerCert`): checker using `List.getD` and `Option.getDM`, proved via a
+    private helper lemma in the certificate's proof cone. -/
+def checkSignalList (xs : List Signal) : List NonEmptyText :=
+  let first := Id.run ((xs[0]?).getDM (pure (xs.getD 0 .low)))
+  match xs with
+  | [] => [NonEmptyText.ofLiteral "empty signal list"]
+  | s :: _ =>
+    if s == first && s == .high then []
+    else [NonEmptyText.ofLiteral "leading signal must be high"]
+
+def StartsWithHigh (xs : List Signal) : Prop :=
+  match xs with
+  | .high :: _ => True
+  | _ => False
+
+private theorem checkSignalList_empty_implies_high (xs : List Signal)
+    (h : checkSignalList xs = []) : StartsWithHigh xs := by
+  unfold checkSignalList at h
+  cases xs with
+  | nil => cases h
+  | cons s rest =>
+    cases s with
+    | low =>
+      simp [Id.run, Option.getDM, Pure.pure] at h
+      exact absurd h.2 (by decide)
+    | high => trivial
+
+theorem signal_soundCheckerCert :
+    SoundCheckerCert (List Signal) checkSignalList StartsWithHigh where
+  sound xs h := checkSignalList_empty_implies_high xs h
+
+end CustomCore
+"##
+    writeBase "CustomShell.lean" "import CustomCore\nimport CustomShell.ExternalTool\n"
+    writeBase "CustomShell/ExternalTool.lean" r##"namespace CustomShell.ExternalTool
+
+def runTrue : IO UInt32 := do
+  let out ← IO.Process.output { cmd := "true" }
+  pure out.exitCode
+
+end CustomShell.ExternalTool
+"##
+    writeBase "Main.lean" r##"import CustomShell
+
+def main : IO UInt32 := do
+  let _ := CustomCore.encodeSignal .low
+  let _ := CustomCore.decodeSignal (CustomCore.encodeSignal .high)
+  let _ := CustomCore.lookupSignal .low
+  let _ := (CustomCore.signalMachine .high).run ()
+  let _ := CustomCore.checkSignalList [.high]
+  pure 0
+"##
+    writeBase "Tests/Main.lean" r##"import CustomShell.ExternalTool
+
+def main : IO UInt32 := CustomShell.ExternalTool.runTrue
+"##
+    mustSucceed "cert-relax git init" (← runIn ops base "git" #["init", "-q", "."])
+    mustSucceed "cert-relax git add" (← runIn ops base "git" #["add", "-A"])
+    mustSucceed "cert-relax git commit"
+      (← runIn ops base "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init"])
+    mustSucceed "cert-relax lake build" (← runIn ops base "lake" #["build"] lakeEnv)
+    match ← runCheck ops bin base lakeEnv with
+    | .error e => return .error s!"positive core-obligation relaxation case: {e}"
+    | .ok v => return expectClean v
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll base).toBaseIO
+
 /-- Real runtime boundary check exercising every constructor of
     `AspergillusV2.Types.Domain.ExternalTool` and `AspergillusV2Shell.ExternalTool.ExitPolicy`. -/
 private def runExternalToolBoundaryCheck : IO (Except String Unit) := do
@@ -2187,6 +2591,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runRegionConfinementPositiveE2E ops bin scratch lakeEnv),
     ("meta-test-emitter-surface / metaLib + testLib + emitterLibs + hygienic elab + proved emitter + anchored surfaces positive pass",
       runMetaAndTestLibPositiveE2E ops bin scratch lakeEnv),
+    ("core-obligation-relax / kernel-proved CoreObligation targets across all 4 archetypes pass with benign getD/headD/getLastD/getDM",
+      runCoreObligationRelaxationPositiveE2E ops bin scratch lakeEnv),
     ("external-tool / ExternalTool & ExitPolicy boundary exhaustiveness",
       runExternalToolBoundaryCheck)]
   let maxWorkers ← resolveMaxWorkers
