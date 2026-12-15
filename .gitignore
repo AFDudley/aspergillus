@@ -17,9 +17,8 @@ typescript/cli/*.tsbuildinfo
 # npm
 node_modules/
 
-# Pebbles runtime state (config is tracked, db is not)
+# Pebbles runtime state (config and events.jsonl are tracked, db is not)
 .pebbles/pebbles.db
-.pebbles/events.jsonl
 
 # exophial runtime state (config.yaml stays committed)
 .exophial/*

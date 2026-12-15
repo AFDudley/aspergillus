@@ -1,0 +1,10 @@
+name = "aspergillus_lean"
+defaultTargets = ["AspergillusLean", "aspergillus_lean_lint"]
+
+[[lean_lib]]
+name = "AspergillusLean"
+
+[[lean_exe]]
+name = "aspergillus_lean_lint"
+root = "Main"
+supportInterpreter = true
