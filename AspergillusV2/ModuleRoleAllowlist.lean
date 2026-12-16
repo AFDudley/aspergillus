@@ -282,10 +282,8 @@ def moduleRoleMap (snap : BuildGraphSnapshot) (bg : BuildGraphReport) :
     | .some tm =>
       if m5.contains tm.raw then m5 else m5.insert tm.raw .trampoline
     | .none => m5
-  let m7 := bg.shellLibs.foldl (init := m6) fun acc lib =>
+  bg.shellLibs.foldl (init := m6) fun acc lib =>
     lib.modules.foldl (fun a m => if a.contains m.raw then a else a.insert m.raw .shell) acc
-  bg.shellAndExeModules.foldl (init := m7) fun acc m =>
-    if acc.contains m.raw then acc else acc.insert m.raw .shell
 
 /-! ### Section 4: `loadExts := false`-Safe `.olean` Helpers & Type-Alias Classification -/
 

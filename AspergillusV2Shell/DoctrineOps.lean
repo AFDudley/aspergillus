@@ -1550,7 +1550,9 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     (AspergillusV2.ModuleRoleAllowlist.filterSubsumedRoleFindings specificViolations roleAllowlistFindings).map
       (·.toViolationWithTag .disallowedFormForModuleRole)
 
-  let prodLedgerMods := dedupNonEmpty (bg.pureModules ++ bg.shellAndExeModules ++ bg.metaModules)
+  let localShellMods := bg.shellLibs.flatMap (·.modules)
+  let localExeMods := bg.prodExes.flatMap (·.modules)
+  let prodLedgerMods := dedupNonEmpty (bg.pureModules ++ localShellMods ++ localExeMods ++ bg.metaModules)
   let invariantsMdPath := repoRoot / "docs" / "invariants.md"
   let (ledgerViols, ledgerAnchoredDecls) ← do
     match ← probePathM "ledger: " envRemedy invariantsMdPath with
