@@ -403,4 +403,12 @@ theorem contraction_terminates (oracle : SourceBytes → Bool) (src : SourceByte
   | nil => exact absurd hAcc hNe
   | cons _ _ => exact hStrict (by simp [hAcc])
 
+/-- Exact summary of a verified file contraction run (zero raw primitives). -/
+structure ContractionReport where
+  beforeBytes   : ByteOffset
+  afterBytes    : ByteOffset
+  acceptedEdits : List SpanEdit
+  rejectedEdits : List SpanEdit
+  deriving Repr, BEq
+
 end AspergillusV2.Contraction

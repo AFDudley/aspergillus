@@ -16,13 +16,7 @@ open AspergillusV2Shell.ExternalTool
 /-- Primary monad transformer stack for shell operations against a `TargetRepo`. -/
 abbrev ShellM := ReaderT TargetRepo (ExceptT Refusal IO)
 
-/-- Construct a closed `Refusal` without any silent fallback. -/
-def mkRefusal (tag msg : String) (remedy : NonEmptyText) (h : tag ≠ "" := by decide) : Refusal :=
-  let reason :=
-    match NonEmptyText.parse msg with
-    | .ok t => t
-    | .error _ => NonEmptyText.prependLiteral tag msg h
-  { reason := reason, remedy := remedy }
+export AspergillusV2.Types.Domain (mkRefusal)
 
 /-- Lift a pure `Except String α` into `ExceptT Refusal IO α` with a typed `Refusal`. -/
 def liftExcept {α : Type} (tag : String) (remedy : NonEmptyText) (res : Except String α)

@@ -32,6 +32,15 @@ inductive ExitCode where
   | parseError
   deriving Repr, DecidableEq
 
+namespace ExitCode
+
+def toUInt32 : ExitCode → UInt32
+  | .ok         => 0
+  | .refusal    => 1
+  | .parseError => 2
+
+end ExitCode
+
 inductive EffectTag where
   | resolveRepoPath
   | runDoctrineCheck

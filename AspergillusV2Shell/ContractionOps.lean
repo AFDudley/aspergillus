@@ -2,6 +2,7 @@ import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
+import AspergillusV2.ShellSupport
 
 /-!
   `ExternalTool`-free Lean 4 CST harvesting and verified file contraction shell
@@ -23,140 +24,9 @@ namespace AspergillusV2Shell.ContractionOps
 open AspergillusV2.Types.Values
 open AspergillusV2.Contraction
 open AspergillusV2.ExprCompression
+open AspergillusV2.ShellSupport
 
-/-- Exact summary of a verified file contraction run. -/
-structure ContractionReport where
-  beforeBytes   : Nat
-  afterBytes    : Nat
-  acceptedEdits : List SpanEdit
-  rejectedEdits : List SpanEdit
-  deriving Repr, BEq
-
-private def isRemovableTopLevelKind (k : Lean.SyntaxNodeKind) : Bool :=
-  k == ``Lean.Parser.Command.declaration ||
-  k == ``Lean.Parser.Command.in ||
-  k == ``Lean.Parser.Command.mutual ||
-  k == ``Lean.Parser.Command.open
-
-private def isRemovableNestedKind (k : Lean.SyntaxNodeKind) : Bool :=
-  k == `Lean.Parser.Tactic.tacticHave__ ||
-  k == `Lean.Parser.Tactic.tacticHave_
-
-private def decodeStr? : Lean.Expr → Option String
-  | .mdata _ e => decodeStr? e
-  | .lit (.strVal s) => some s
-  | _ => none
-
-private def decodeBool? : Lean.Expr → Option Bool
-  | .mdata _ e => decodeBool? e
-  | .const nm _ =>
-    if nm == ``Bool.true then some true
-    else if nm == ``Bool.false then some false
-    else none
-  | _ => none
-
-private def decodeNat? : Lean.Expr → Option Nat
-  | .mdata _ e => decodeNat? e
-  | .lit (.natVal n) => some n
-  | .const nm _ =>
-    if nm == ``Nat.zero then some 0
-    else if nm == ``Lean.Parser.maxPrec then some Lean.Parser.maxPrec
-    else if nm == ``Lean.Parser.argPrec then some Lean.Parser.argPrec
-    else if nm == ``Lean.Parser.leadPrec then some Lean.Parser.leadPrec
-    else none
-  | .app (.app (.app (.const nm _) _) (.lit (.natVal n))) _ =>
-    if nm == ``OfNat.ofNat then some n else none
-  | .app (.const nm _) x =>
-    if nm == ``Nat.succ then (decodeNat? x).map (· + 1) else none
-  | _ => none
-
-private def decodeName? : Lean.Expr → Option Lean.Name
-  | .mdata _ e => decodeName? e
-  | .const nm _ => if nm == ``Lean.Name.anonymous then some .anonymous else none
-  | .app (.const nm _) a =>
-    if nm == ``Lean.Name.mkStr1 then (decodeStr? a).map (Lean.Name.str .anonymous) else none
-  | .app (.app (.const nm _) a) b =>
-    if nm == ``Lean.Name.str then do return Lean.Name.str (← decodeName? a) (← decodeStr? b)
-    else if nm == ``Lean.Name.num then do return Lean.Name.num (← decodeName? a) (← decodeNat? b)
-    else if nm == ``Lean.Name.mkStr2 then do return Lean.Name.mkStr2 (← decodeStr? a) (← decodeStr? b)
-    else none
-  | .app (.app (.app (.const nm _) a) b) c =>
-    if nm == ``Lean.Name.mkStr3 then do
-      return Lean.Name.mkStr3 (← decodeStr? a) (← decodeStr? b) (← decodeStr? c)
-    else none
-  | .app (.app (.app (.app (.const nm _) a) b) c) d =>
-    if nm == ``Lean.Name.mkStr4 then do
-      return Lean.Name.mkStr4 (← decodeStr? a) (← decodeStr? b) (← decodeStr? c) (← decodeStr? d)
-    else none
-  | .app (.app (.app (.app (.app (.const nm _) a) b) c) d) e =>
-    if nm == ``Lean.Name.mkStr5 then do
-      return Lean.Name.mkStr5 (← decodeStr? a) (← decodeStr? b) (← decodeStr? c) (← decodeStr? d) (← decodeStr? e)
-    else none
-  | .app (.app (.app (.app (.app (.app (.const nm _) a) b) c) d) e) f =>
-    if nm == ``Lean.Name.mkStr6 then do
-      return Lean.Name.mkStr6 (← decodeStr? a) (← decodeStr? b) (← decodeStr? c)
-        (← decodeStr? d) (← decodeStr? e) (← decodeStr? f)
-    else none
-  | _ => none
-
-/-- Structurally decode a literal `Lean.ParserDescr` / `Lean.TrailingParserDescr` `Expr` stored
-    in `.olean` without `env.evalConst` or `enableInitializersExecution` (zero fuel, zero `unsafe`).
-    References to previously decoded `ParserDescr` constants (such as `optConfig` inside `omega`)
-    resolve in `O(1)` from `known` built in topological module/declaration order. -/
-private def decodeParserDescr? (known : Std.HashMap Lean.Name Lean.ParserDescr) :
-    Lean.Expr → Option Lean.ParserDescr
-  | .mdata _ inner => decodeParserDescr? known inner
-  | .const nm _ => known[nm]?
-  | .app (.const nm _) a =>
-    if nm == ``Lean.ParserDescr.const then (decodeName? a).map .const
-    else if nm == ``Lean.ParserDescr.symbol then (decodeStr? a).map .symbol
-    else if nm == ``Lean.ParserDescr.parser then (decodeName? a).bind (known[·]?)
-    else none
-  | .app (.app (.const nm _) a) b =>
-    if nm == ``Lean.ParserDescr.nonReservedSymbol then do
-      return .nonReservedSymbol (← decodeStr? a) (← decodeBool? b)
-    else if nm == ``Lean.ParserDescr.cat then do
-      return .cat (← decodeName? a) (← decodeNat? b)
-    else if nm == ``Lean.ParserDescr.unary then do
-      return .unary (← decodeName? a) (← decodeParserDescr? known b)
-    else none
-  | .app (.app (.app (.const nm _) a) b) c =>
-    if nm == ``Lean.ParserDescr.unicodeSymbol then do
-      return .unicodeSymbol (← decodeStr? a) (← decodeStr? b) (← decodeBool? c)
-    else if nm == ``Lean.ParserDescr.binary then do
-      return .binary (← decodeName? a) (← decodeParserDescr? known b) (← decodeParserDescr? known c)
-    else if nm == ``Lean.ParserDescr.node then do
-      return .node (← decodeName? a) (← decodeNat? b) (← decodeParserDescr? known c)
-    else if nm == ``Lean.ParserDescr.nodeWithAntiquot then do
-      return .nodeWithAntiquot (← decodeStr? a) (← decodeName? b) (← decodeParserDescr? known c)
-    else none
-  | .app (.app (.app (.app (.const nm _) a) b) c) d =>
-    if nm == ``Lean.ParserDescr.trailingNode then do
-      return .trailingNode (← decodeName? a) (← decodeNat? b) (← decodeNat? c) (← decodeParserDescr? known d)
-    else if nm == ``Lean.ParserDescr.sepBy then do
-      return .sepBy (← decodeParserDescr? known a) (← decodeStr? b) (← decodeParserDescr? known c) (← decodeBool? d)
-    else if nm == ``Lean.ParserDescr.sepBy1 then do
-      return .sepBy1 (← decodeParserDescr? known a) (← decodeStr? b) (← decodeParserDescr? known c) (← decodeBool? d)
-    else none
-  | _ => none
-
-/-- Fixpoint-resolve all static `ParserDescr` / `TrailingParserDescr` constants regardless of
-    module/declaration order (e.g. `posConfigItem → configItem → optConfig → omega`).
-    Terminates strictly on `pending.length` (zero fuel, zero `partial`). -/
-private def resolveDescrs (known : Std.HashMap Lean.Name Lean.ParserDescr)
-    (pending : List (Lean.Name × Lean.Expr)) : Std.HashMap Lean.Name Lean.ParserDescr :=
-  let (known', stillPending) :=
-    pending.foldl (init := (known, ([] : List (Lean.Name × Lean.Expr)))) fun (k, rem) (nm, val) =>
-      match decodeParserDescr? k val with
-      | some d => (k.insert nm d, rem)
-      | none   => (k, (nm, val) :: rem)
-  if _h : stillPending.length < pending.length then
-    resolveDescrs known' stillPending.reverse
-  else
-    known'
-termination_by pending.length
-decreasing_by
-  simpa [List.length_reverse] using _h
+export AspergillusV2.Contraction (ContractionReport)
 
 /-- Hydrate `Lean.Parser.parserExtension` directly from `.olean` module entries of `env` by
     decoding static `ParserDescr` / `TrailingParserDescr` expressions and compiling them via
@@ -232,109 +102,6 @@ private def loadParserEnv : IO Lean.Environment := do
   | .ok env0 => hydrateParsers env0
   | .error _ => Lean.mkEmptyEnvironment
 
-/-- Walk backwards across ASCII horizontal indentation spaces/tabs on the current line. -/
-private def walkBackIndent (bs : ByteArray) : Nat → Nat
-  | 0 => 0
-  | i + 1 =>
-    match bs[i]? with
-    | some b =>
-      if b == ' '.toUInt8 || b == '\t'.toUInt8 then walkBackIndent bs i else i + 1
-    | none => i + 1
-
-private theorem walkBackIndent_le (bs : ByteArray) : ∀ i : Nat, walkBackIndent bs i ≤ i
-  | 0 => Nat.le_refl 0
-  | i + 1 => by
-    unfold walkBackIndent
-    cases bs[i]? with
-    | none => exact Nat.le_refl _
-    | some b =>
-      dsimp only
-      split
-      · exact Nat.le_trans (walkBackIndent_le bs i) (Nat.le_succ i)
-      · exact Nat.le_refl _
-
-/-- Expand `[rawStart, rawEnd)` cleanly to full-line boundaries when `rawStart` is preceded only by
-    line-leading horizontal whitespace and `rawEnd` is immediately followed by `'\n'`. Preserves
-    UTF-8 boundaries and `start ≤ end ≤ bs.size`. -/
-private def snapLineBounds (bs : ByteArray) (rawStart rawEnd : Nat) : Nat × Nat :=
-  let lineStart :=
-    let p := walkBackIndent bs rawStart
-    if p == 0 then 0
-    else if bs[p - 1]? == some '\n'.toUInt8 then p
-    else rawStart
-  let lineEnd :=
-    if rawEnd < bs.size && bs[rawEnd]? == some '\n'.toUInt8 then rawEnd + 1 else rawEnd
-  (lineStart, lineEnd)
-
-private theorem snapLineBounds_le (bs : ByteArray) (rawStart rawEnd : Nat)
-    (hOrd : rawStart ≤ rawEnd) (hBound : rawEnd ≤ bs.size) :
-    (snapLineBounds bs rawStart rawEnd).1 ≤ (snapLineBounds bs rawStart rawEnd).2 ∧
-    (snapLineBounds bs rawStart rawEnd).2 ≤ bs.size := by
-  unfold snapLineBounds
-  have hwb := walkBackIndent_le bs rawStart
-  dsimp only
-  have hStartLe :
-      (if walkBackIndent bs rawStart == 0 then 0
-       else if bs[walkBackIndent bs rawStart - 1]? == some '\n'.toUInt8 then walkBackIndent bs rawStart
-       else rawStart) ≤ rawStart := by
-    split
-    · exact Nat.zero_le _
-    · split
-      · exact hwb
-      · exact Nat.le_refl _
-  have hEndBounds :
-      rawEnd ≤ (if rawEnd < bs.size && bs[rawEnd]? == some '\n'.toUInt8 then rawEnd + 1 else rawEnd) ∧
-      (if rawEnd < bs.size && bs[rawEnd]? == some '\n'.toUInt8 then rawEnd + 1 else rawEnd) ≤ bs.size := by
-    split
-    · rename_i hCond
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
-      exact ⟨Nat.le_succ _, hCond.1⟩
-    · exact ⟨Nat.le_refl _, hBound⟩
-  exact ⟨Nat.le_trans hStartLe (Nat.le_trans hOrd hEndBounds.1), hEndBounds.2⟩
-
-/-- Build a verified `SubtreeAnchor` from raw syntax offsets inside `src` (`INV-LIFT-04`). -/
-private def mkAnchor? (src : SourceBytes) (kind : Lean.SyntaxNodeKind) (stx : Lean.Syntax) :
-    Option SubtreeAnchor :=
-  match stx.getPos?, stx.getTailPos? with
-  | some p, some q =>
-    let rawStart := p.byteIdx
-    let rawEnd := q.byteIdx
-    if hBounds : rawStart ≤ rawEnd ∧ rawEnd ≤ src.raw.size then
-      let snapped := snapLineBounds src.raw rawStart rawEnd
-      have hSnapped := snapLineBounds_le src.raw rawStart rawEnd hBounds.1 hBounds.2
-      have hEndMax : snapped.2 ≤ maxFileBytes := Nat.le_trans hSnapped.2 src.valid
-      have hStartMax : snapped.1 ≤ maxFileBytes := Nat.le_trans hSnapped.1 hEndMax
-      let startOff := ByteOffset.ofProof snapped.1 hStartMax
-      let endOff := ByteOffset.ofProof snapped.2 hEndMax
-      let span := ByteSpan.ofProof startOff endOff hSnapped.1
-      match NonEmptyText.parse kind.toString with
-      | .ok ne => some { nodeKind := ne, span := span }
-      | .error _ => none
-    else none
-  | _, _ => none
-
-/-- Structurally walk a parsed syntax tree to collect removable nested subtrees (e.g. `have`
-    blocks inside tactic proofs), terminating strictly on `sizeOf stx`. -/
-private def collectNestedAnchors (src : SourceBytes) (stx : Lean.Syntax) : List SubtreeAnchor :=
-  match stx with
-  | .node _ kind args =>
-    let here := if isRemovableNestedKind kind then (mkAnchor? src kind stx).toList else []
-    let children := (args.attach.toList.map fun ⟨a, _⟩ => collectNestedAnchors src a).flatten
-    here ++ children
-  | _ => []
-termination_by sizeOf stx
-decreasing_by
-  have := Array.sizeOf_lt_of_mem ‹_›
-  simp_wf
-  omega
-
-/-- Deduplicate candidate anchors with identical `[startByte, endByte)` byte intervals. -/
-private def dedupAnchorsBySpan (anchors : List SubtreeAnchor) : List SubtreeAnchor :=
-  (anchors.foldl (init := (({} : Std.HashSet (Nat × Nat)), ([] : List SubtreeAnchor))) fun (seen, acc) a =>
-    let key := (a.span.startByte.val, a.span.endByte.val)
-    if seen.contains key then (seen, acc)
-    else (seen.insert key, a :: acc)).2.reverse
-
 /-- Parse a `.lean` source buffer using `env` + `Lean.Parser.parseHeader` +
     `Lean.Parser.parseCommand` and harvest verified `SubtreeAnchor`s (`INV-LIFT-04`). -/
 def harvestSubtreeAnchorsWithEnv (env : Lean.Environment) (filePath : System.FilePath)
@@ -346,33 +113,7 @@ def harvestSubtreeAnchorsWithEnv (env : Lean.Environment) (filePath : System.Fil
     match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
     | .ok r => pure r
     | .error e => return .error s!"Lean.Parser.parseHeader failed on '{filePath}': {e}"
-  let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
-  let totalBytes := src.raw.size
-  let rec go (st : Lean.Parser.ModuleParserState) (acc : List SubtreeAnchor) : List SubtreeAnchor :=
-    if _hlt : st.pos.byteIdx < totalBytes then
-      let (cmd, st', msgs) := Lean.Parser.parseCommand inputCtx pmctx st {}
-      if cmd.getKind == ``Lean.Parser.Command.eoi then
-        acc
-      else
-        let harvested :=
-          if msgs.hasErrors || cmd.hasMissing then []
-          else
-            let top :=
-              if isRemovableTopLevelKind cmd.getKind then
-                (mkAnchor? src cmd.getKind cmd).toList
-              else []
-            let nested := collectNestedAnchors src cmd
-            top ++ nested
-        let acc' := harvested.reverse ++ acc
-        if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
-          go st' acc'
-        else
-          acc'
-    else
-      acc
-  termination_by totalBytes - st.pos.byteIdx
-  decreasing_by omega
-  return .ok (dedupAnchorsBySpan (go initSt []).reverse)
+  return .ok (harvestSubtreeAnchorsPure env inputCtx src initSt)
 
 /-- Harvest verified `SubtreeAnchor`s from `src` using an `Init`-hydrated Lean parser environment. -/
 def harvestSubtreeAnchors (filePath : System.FilePath) (src : SourceBytes) :
@@ -407,13 +148,13 @@ private def writeFileBytes (filePath : System.FilePath) (bs : ByteArray) : IO (E
     - On a rejected shrink (`verify = false`), restores the previous bytes immediately and advances
       to the next candidate (`rem.length` strictly decreases). -/
 private def contractLoop (env : Lean.Environment) (verify : System.FilePath → IO Bool)
-    (filePath : System.FilePath) (initialBytes : Nat) (cur : SourceBytes) (rem : List SpanEdit)
+    (filePath : System.FilePath) (initialBytes : ByteOffset) (cur : SourceBytes) (rem : List SpanEdit)
     (accepted rejected : List SpanEdit) : IO (Except String ContractionReport) := do
   match rem with
   | [] =>
     return .ok {
       beforeBytes   := initialBytes
-      afterBytes    := cur.size
+      afterBytes    := ByteOffset.ofProof cur.size cur.valid
       acceptedEdits := accepted.reverse
       rejectedEdits := rejected.reverse
     }
@@ -466,7 +207,8 @@ def contractLeanFileWith (verify : System.FilePath → IO Bool) (filePath : Syst
     match ← harvestCandidateEditsWithEnv env filePath initSrc with
     | .ok cs => pure cs
     | .error e => return .error e
-  contractLoop env verify filePath initSrc.size initSrc initCandidates [] []
+  let initOffset := ByteOffset.ofProof initSrc.size initSrc.valid
+  contractLoop env verify filePath initOffset initSrc initCandidates [] []
 
 /-- Load the compiled `.olean` modules listed in `targetModules` from `searchPath` (with an empty
     plugin array `#[]`, zero `ExternalTool` / `IO.Process` calls) and compute their deterministic

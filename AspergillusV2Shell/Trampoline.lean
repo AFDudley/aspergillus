@@ -39,11 +39,6 @@ private def resolveRepoPath (selection : RepoSelection) : IO Event := do
     | .error e => pure (.repoPathRefused (mkRefusal "repo path: " e remedy))
     | .ok path => pure (.repoPathResolved ⟨path⟩)
 
-private def cleanReportOf (summary : CleanSummary) : Except String CleanReport := do
-  let decls ← FiniteCount.parse summary.checkedDecls
-  let thms ← FiniteCount.parse summary.checkedTheorems
-  pure ⟨summary.packageName, decls, thms⟩
-
 private def runDoctrine (repo : TargetRepo) : IO Event := do
   let remedy := NonEmptyText.ofLiteral "inspect the repository build graph and rerun"
   match ← (runDoctrineCheck.run repo).run with
@@ -51,10 +46,7 @@ private def runDoctrine (repo : TargetRepo) : IO Event := do
   | .ok (.violations []) =>
     pure (.doctrineRefused (mkRefusal "doctrine: " "violations outcome carried no violations" remedy))
   | .ok (.violations (v :: vs)) => pure (.doctrineViolations ⟨v, vs⟩)
-  | .ok (.clean summary) =>
-    match cleanReportOf summary with
-    | .ok report => pure (.doctrineClean report)
-    | .error e => pure (.doctrineRefused (mkRefusal "doctrine: " e remedy))
+  | .ok (.clean summary) => pure (.doctrineClean summary.toCleanReport)
 
 private def executeEffect : Effect → IO Event
   | .resolveRepoPath selection => resolveRepoPath selection
@@ -70,10 +62,6 @@ def drive (exec : Effect → IO Event) (s : State) (ev : Event) : IO (OutputMode
     drive exec next ev'
 termination_by s.rank
 decreasing_by exact step_emit_rank_lt (by assumption)
-
-private def packageNameText : PackageName → String
-  | .unnamed   => ""
-  | .named n   => n.raw
 
 private def violationJson (v : ViolationKind) : Json :=
   Json.mkObj [
@@ -93,7 +81,7 @@ private def outcomeJson : TerminalOutcome → Json
   | .checkClean report =>
     Json.mkObj [
       ("ok", Json.bool true),
-      ("packageName", Json.str (packageNameText report.packageName)),
+      ("packageName", Json.str report.packageName.rawOrEmpty),
       ("checkedDecls", Json.num report.checkedDecls.val),
       ("checkedTheorems", Json.num report.checkedTheorems.val),
       ("violationTags", Json.arr #[]),
@@ -117,7 +105,7 @@ private def renderText : TerminalOutcome → IO Unit
   | .help => IO.println helpText
   | .parseError e => IO.eprintln s!"error: {e.render}\n{helpText}"
   | .checkClean report =>
-    IO.println s!"clean: {packageNameText report.packageName} ({report.checkedDecls.val} decls, {report.checkedTheorems.val} theorems)"
+    IO.println s!"clean: {report.packageName.rawOrEmpty} ({report.checkedDecls.val} decls, {report.checkedTheorems.val} theorems)"
   | .checkViolations items => do
     IO.eprintln s!"TypeDoctrine found {items.length} violation(s):"
     for v in items.toList do
@@ -129,15 +117,10 @@ private def render (mode : OutputMode) (out : TerminalOutcome) : IO Unit :=
   | .text => renderText out
   | .json => IO.println (outcomeJson out).compress
 
-private def exitStatus : ExitCode → UInt32
-  | .ok         => 0
-  | .refusal    => 1
-  | .parseError => 2
-
 /-- Run one CLI invocation end to end and return the process exit status. -/
 def run (args : List String) : IO UInt32 := do
   let (mode, out) ← drive executeEffect .awaitingArgs (.argsReceived (args.map CliArg.ofString))
   render mode out
-  pure (exitStatus out.exitCode)
+  pure out.exitCode.toUInt32
 
 end AspergillusV2Shell.Trampoline

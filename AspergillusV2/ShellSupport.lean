@@ -1,0 +1,411 @@
+import Lean
+import AspergillusV2.Types.Values
+import AspergillusV2.Types.Values.Count
+import AspergillusV2.Types.Domain
+import AspergillusV2.TypeDoctrine
+import AspergillusV2.Contraction
+import AspergillusV2.Machine.Slice0
+
+/-!
+  Pure supporting domain records and helper functions shared by the thin `AspergillusV2Shell`
+  adapters (`AspergillusV2.ShellSupport`).
+  - Zero `IO`, zero `Lean.Json`, zero `partial`, zero `sorry`, zero `unsafe`, zero arbitrary fuel.
+  - Zero raw primitives (`String`, `Nat`, `Bool`, `Option`, `ByteArray`, ...) in any `structure`
+    or `inductive` field.
+-/
+
+namespace AspergillusV2.ShellSupport
+
+open AspergillusV2.Types.Values
+open AspergillusV2.Types.Domain
+open AspergillusV2.TypeDoctrine
+open AspergillusV2.Contraction
+open AspergillusV2.Machine.Slice0
+
+/-! ### Section 1: Closed Doctrine Check Summary & Outcome Records -/
+
+/-- Validated summary of a clean doctrine inspection (zero raw primitives). -/
+structure CleanSummary where
+  packageName     : PackageName
+  concepts        : List ConceptBinding
+  checkedDecls    : FiniteCount
+  checkedTheorems : FiniteCount
+  deriving Repr, BEq
+
+namespace CleanSummary
+
+def toCleanReport (s : CleanSummary) : CleanReport :=
+  ⟨s.packageName, s.checkedDecls, s.checkedTheorems⟩
+
+end CleanSummary
+
+/-- Closed outcome of a doctrine check (zero raw primitives). -/
+inductive CheckOutcome where
+  | clean      (summary : CleanSummary)
+  | violations (items : List ViolationKind)
+  deriving Repr, BEq
+
+/-! ### Section 2: Pure Doctrine Path, Option & Module-Claim Helpers -/
+
+def dedupList {α : Type} [BEq α] [Hashable α] (xs : List α) : List α :=
+  (xs.foldl (init := (({} : Std.HashSet α), ([] : List α))) fun (seen, acc) x =>
+    if seen.contains x then (seen, acc) else (seen.insert x, x :: acc)).2.reverse
+
+def trimNonEmpty? (s : String) : Option String :=
+  let t := s.trimAscii.toString
+  if t.isEmpty then none else some t
+
+def optValToString : Lean.LeanOptionValue → String
+  | .ofString s => s
+  | .ofBool b   => toString b
+  | .ofNat n    => toString n
+
+def decodeLeanOpts (opts : Array Lean.LeanOption) : Except String (List DecodedLeanOption) :=
+  opts.toList.mapM fun o => do
+    let k ← NonEmptyText.parse o.name.toString
+    let v ← NonEmptyText.parse (optValToString o.value)
+    pure { key := k, value := v }
+
+def parseNonEmptyList (xs : Array String) : Except String (List NonEmptyText) :=
+  xs.toList.mapM NonEmptyText.parse
+
+def joinNormRelDir (a b : String) : String :=
+  if a.isEmpty then b
+  else if b.isEmpty then a
+  else a ++ "/" ++ b
+
+def moduleSlashed (modName : String) : String :=
+  String.intercalate "/" (modName.splitOn ".")
+
+def moduleRelPathIn (srcDirNorm : String) (modName : String) : String :=
+  joinNormRelDir srcDirNorm (moduleSlashed modName ++ ".lean")
+
+def moduleDirPrefixIn (srcDirNorm : String) (modName : String) : String :=
+  joinNormRelDir srcDirNorm (moduleSlashed modName ++ "/")
+
+def relPathToModuleName (srcDirNorm : String) (relPath : String) : String :=
+  let stripped :=
+    if !srcDirNorm.isEmpty && relPath.startsWith (srcDirNorm ++ "/") then
+      (relPath.drop (srcDirNorm.length + 1)).toString
+    else relPath
+  let noExt := if stripped.endsWith ".lean" then (stripped.dropEnd 5).toString else stripped
+  String.intercalate "." ((noExt.splitOn "/").filter (fun s => !s.isEmpty))
+
+def claimTargetModules (effSrcNorm : String) (matchedRelPaths extraModNames : List String)
+    (claimedRel : Std.HashSet String) (modToRel : Std.HashMap String String) :
+    List String × Std.HashSet String × Std.HashMap String String :=
+  let (modsRev, seen, claimed, m2r) := matchedRelPaths.foldl
+    (init := ([], ({} : Std.HashSet String), claimedRel, modToRel)) fun (acc, seen, cl, mp) rel =>
+      let cl' := cl.insert rel
+      let mn := relPathToModuleName effSrcNorm rel
+      if !mn.isEmpty && !seen.contains mn then (mn :: acc, seen.insert mn, cl', mp.insert mn rel)
+      else (acc, seen, cl', mp)
+  let (modsRev', _, claimed', m2r') := extraModNames.foldl
+    (init := (modsRev, seen, claimed, m2r)) fun (acc, s, cl, mp) gm =>
+      let rel := moduleRelPathIn effSrcNorm gm
+      let cl' := cl.insert rel
+      if !gm.isEmpty && !s.contains gm then (gm :: acc, s.insert gm, cl', mp.insert gm rel)
+      else (acc, s, cl', mp)
+  (modsRev'.reverse, claimed', m2r')
+
+/-! ### Section 3: Pure External-Tool Environment Scrub Tables -/
+
+def gitIsolatedConfigEnv : Array (String × Option String) := #[
+  ("GIT_CONFIG_GLOBAL", some "/dev/null"),
+  ("GIT_CONFIG_SYSTEM", some "/dev/null"),
+  ("GIT_CONFIG_NOSYSTEM", some "1"),
+  ("GIT_TERMINAL_PROMPT", some "0")
+]
+
+def gitSafeArgs : Array String := #[
+  "-c", "core.fsmonitor=false",
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.excludesFile=/dev/null",
+  "-c", "core.attributesFile=/dev/null"
+]
+
+def gitScrubEnv : Array (String × Option String) := #[
+  ("GIT_DIR", none),
+  ("GIT_WORK_TREE", none),
+  ("GIT_INDEX_FILE", none),
+  ("GIT_COMMON_DIR", none),
+  ("GIT_OBJECT_DIRECTORY", none),
+  ("GIT_ALTERNATE_OBJECT_DIRECTORIES", none)
+]
+
+def lakeStaticScrubEnv : Array (String × Option String) := #[
+  ("LEAN_PATH", none),
+  ("LEAN_SYSROOT", none),
+  ("LEAN_SRC_PATH", none),
+  ("LEAN_AR", none),
+  ("LEAN_CC", none),
+  ("LAKE", none),
+  ("LAKE_HOME", none),
+  ("LAKE_CACHE_DIR", none),
+  ("LAKE_OVERRIDE_LEAN", none),
+  ("LAKE_PKG_URL_MAP", none),
+  ("ELAN_HOME", none),
+  ("ELAN_TOOLCHAIN", none)
+]
+
+/-! ### Section 4: Pure Lean 4 `ParserDescr` Decoding & CST Anchor Harvesting -/
+
+def isRemovableTopLevelKind (k : Lean.SyntaxNodeKind) : Bool :=
+  k == ``Lean.Parser.Command.declaration ||
+  k == ``Lean.Parser.Command.in ||
+  k == ``Lean.Parser.Command.mutual ||
+  k == ``Lean.Parser.Command.open
+
+def isRemovableNestedKind (k : Lean.SyntaxNodeKind) : Bool :=
+  k == `Lean.Parser.Tactic.tacticHave__ ||
+  k == `Lean.Parser.Tactic.tacticHave_
+
+private def decodeStr? : Lean.Expr → Option String
+  | .mdata _ e => decodeStr? e
+  | .lit (.strVal s) => some s
+  | _ => none
+
+private def decodeBool? : Lean.Expr → Option Bool
+  | .mdata _ e => decodeBool? e
+  | .const nm _ =>
+    if nm == ``Bool.true then some true
+    else if nm == ``Bool.false then some false
+    else none
+  | _ => none
+
+private def decodeNat? : Lean.Expr → Option Nat
+  | .mdata _ e => decodeNat? e
+  | .lit (.natVal n) => some n
+  | .const nm _ =>
+    if nm == ``Nat.zero then some 0
+    else if nm == ``Lean.Parser.maxPrec then some Lean.Parser.maxPrec
+    else if nm == ``Lean.Parser.argPrec then some Lean.Parser.argPrec
+    else if nm == ``Lean.Parser.leadPrec then some Lean.Parser.leadPrec
+    else none
+  | .app (.app (.app (.const nm _) _) (.lit (.natVal n))) _ =>
+    if nm == ``OfNat.ofNat then some n else none
+  | .app (.const nm _) x =>
+    if nm == ``Nat.succ then (decodeNat? x).map (· + 1) else none
+  | _ => none
+
+private def decodeName? : Lean.Expr → Option Lean.Name
+  | .mdata _ e => decodeName? e
+  | .const nm _ => if nm == ``Lean.Name.anonymous then some .anonymous else none
+  | .app (.const nm _) a =>
+    if nm == ``Lean.Name.mkStr1 then (decodeStr? a).map (Lean.Name.str .anonymous) else none
+  | .app (.app (.const nm _) a) b =>
+    if nm == ``Lean.Name.str then do return Lean.Name.str (← decodeName? a) (← decodeStr? b)
+    else if nm == ``Lean.Name.num then do return Lean.Name.num (← decodeName? a) (← decodeNat? b)
+    else if nm == ``Lean.Name.mkStr2 then do return Lean.Name.mkStr2 (← decodeStr? a) (← decodeStr? b)
+    else none
+  | .app (.app (.app (.const nm _) a) b) c =>
+    if nm == ``Lean.Name.mkStr3 then do
+      return Lean.Name.mkStr3 (← decodeStr? a) (← decodeStr? b) (← decodeStr? c)
+    else none
+  | .app (.app (.app (.app (.const nm _) a) b) c) d =>
+    if nm == ``Lean.Name.mkStr4 then do
+      return Lean.Name.mkStr4 (← decodeStr? a) (← decodeStr? b) (← decodeStr? c) (← decodeStr? d)
+    else none
+  | .app (.app (.app (.app (.app (.const nm _) a) b) c) d) e =>
+    if nm == ``Lean.Name.mkStr5 then do
+      return Lean.Name.mkStr5 (← decodeStr? a) (← decodeStr? b) (← decodeStr? c) (← decodeStr? d) (← decodeStr? e)
+    else none
+  | .app (.app (.app (.app (.app (.app (.const nm _) a) b) c) d) e) f =>
+    if nm == ``Lean.Name.mkStr6 then do
+      return Lean.Name.mkStr6 (← decodeStr? a) (← decodeStr? b) (← decodeStr? c)
+        (← decodeStr? d) (← decodeStr? e) (← decodeStr? f)
+    else none
+  | _ => none
+
+/-- Structurally decode a literal `Lean.ParserDescr` / `Lean.TrailingParserDescr` `Expr` stored
+    in `.olean` without `env.evalConst` or `enableInitializersExecution` (zero fuel, zero `unsafe`). -/
+def decodeParserDescr? (known : Std.HashMap Lean.Name Lean.ParserDescr) :
+    Lean.Expr → Option Lean.ParserDescr
+  | .mdata _ inner => decodeParserDescr? known inner
+  | .const nm _ => known[nm]?
+  | .app (.const nm _) a =>
+    if nm == ``Lean.ParserDescr.const then (decodeName? a).map .const
+    else if nm == ``Lean.ParserDescr.symbol then (decodeStr? a).map .symbol
+    else if nm == ``Lean.ParserDescr.parser then (decodeName? a).bind (known[·]?)
+    else none
+  | .app (.app (.const nm _) a) b =>
+    if nm == ``Lean.ParserDescr.nonReservedSymbol then do
+      return .nonReservedSymbol (← decodeStr? a) (← decodeBool? b)
+    else if nm == ``Lean.ParserDescr.cat then do
+      return .cat (← decodeName? a) (← decodeNat? b)
+    else if nm == ``Lean.ParserDescr.unary then do
+      return .unary (← decodeName? a) (← decodeParserDescr? known b)
+    else none
+  | .app (.app (.app (.const nm _) a) b) c =>
+    if nm == ``Lean.ParserDescr.unicodeSymbol then do
+      return .unicodeSymbol (← decodeStr? a) (← decodeStr? b) (← decodeBool? c)
+    else if nm == ``Lean.ParserDescr.binary then do
+      return .binary (← decodeName? a) (← decodeParserDescr? known b) (← decodeParserDescr? known c)
+    else if nm == ``Lean.ParserDescr.node then do
+      return .node (← decodeName? a) (← decodeNat? b) (← decodeParserDescr? known c)
+    else if nm == ``Lean.ParserDescr.nodeWithAntiquot then do
+      return .nodeWithAntiquot (← decodeStr? a) (← decodeName? b) (← decodeParserDescr? known c)
+    else none
+  | .app (.app (.app (.app (.const nm _) a) b) c) d =>
+    if nm == ``Lean.ParserDescr.trailingNode then do
+      return .trailingNode (← decodeName? a) (← decodeNat? b) (← decodeNat? c) (← decodeParserDescr? known d)
+    else if nm == ``Lean.ParserDescr.sepBy then do
+      return .sepBy (← decodeParserDescr? known a) (← decodeStr? b) (← decodeParserDescr? known c) (← decodeBool? d)
+    else if nm == ``Lean.ParserDescr.sepBy1 then do
+      return .sepBy1 (← decodeParserDescr? known a) (← decodeStr? b) (← decodeParserDescr? known c) (← decodeBool? d)
+    else none
+  | _ => none
+
+/-- Fixpoint-resolve all static `ParserDescr` / `TrailingParserDescr` constants regardless of
+    module/declaration order. Terminates strictly on `pending.length` (zero fuel, zero `partial`). -/
+def resolveDescrs (known : Std.HashMap Lean.Name Lean.ParserDescr)
+    (pending : List (Lean.Name × Lean.Expr)) : Std.HashMap Lean.Name Lean.ParserDescr :=
+  let (known', stillPending) :=
+    pending.foldl (init := (known, ([] : List (Lean.Name × Lean.Expr)))) fun (k, rem) (nm, val) =>
+      match decodeParserDescr? k val with
+      | some d => (k.insert nm d, rem)
+      | none   => (k, (nm, val) :: rem)
+  if _h : stillPending.length < pending.length then
+    resolveDescrs known' stillPending.reverse
+  else
+    known'
+termination_by pending.length
+decreasing_by
+  simpa [List.length_reverse] using _h
+
+/-- Walk backwards across ASCII horizontal indentation spaces/tabs on the current line. -/
+private def walkBackIndent (bs : ByteArray) : Nat → Nat
+  | 0 => 0
+  | i + 1 =>
+    match bs[i]? with
+    | some b =>
+      if b == ' '.toUInt8 || b == '\t'.toUInt8 then walkBackIndent bs i else i + 1
+    | none => i + 1
+
+private theorem walkBackIndent_le (bs : ByteArray) : ∀ i : Nat, walkBackIndent bs i ≤ i
+  | 0 => Nat.le_refl 0
+  | i + 1 => by
+    unfold walkBackIndent
+    cases bs[i]? with
+    | none => exact Nat.le_refl _
+    | some b =>
+      dsimp only
+      split
+      · exact Nat.le_trans (walkBackIndent_le bs i) (Nat.le_succ i)
+      · exact Nat.le_refl _
+
+/-- Expand `[rawStart, rawEnd)` cleanly to full-line boundaries when `rawStart` is preceded only by
+    line-leading horizontal whitespace and `rawEnd` is immediately followed by `'\n'`. Preserves
+    UTF-8 boundaries and `start ≤ end ≤ bs.size`. -/
+private def snapLineBounds (bs : ByteArray) (rawStart rawEnd : Nat) : Nat × Nat :=
+  let lineStart :=
+    let p := walkBackIndent bs rawStart
+    if p == 0 then 0
+    else if bs[p - 1]? == some '\n'.toUInt8 then p
+    else rawStart
+  let lineEnd :=
+    if rawEnd < bs.size && bs[rawEnd]? == some '\n'.toUInt8 then rawEnd + 1 else rawEnd
+  (lineStart, lineEnd)
+
+private theorem snapLineBounds_le (bs : ByteArray) (rawStart rawEnd : Nat)
+    (hOrd : rawStart ≤ rawEnd) (hBound : rawEnd ≤ bs.size) :
+    (snapLineBounds bs rawStart rawEnd).1 ≤ (snapLineBounds bs rawStart rawEnd).2 ∧
+    (snapLineBounds bs rawStart rawEnd).2 ≤ bs.size := by
+  unfold snapLineBounds
+  have hwb := walkBackIndent_le bs rawStart
+  dsimp only
+  have hStartLe :
+      (if walkBackIndent bs rawStart == 0 then 0
+       else if bs[walkBackIndent bs rawStart - 1]? == some '\n'.toUInt8 then walkBackIndent bs rawStart
+       else rawStart) ≤ rawStart := by
+    split
+    · exact Nat.zero_le _
+    · split
+      · exact hwb
+      · exact Nat.le_refl _
+  have hEndBounds :
+      rawEnd ≤ (if rawEnd < bs.size && bs[rawEnd]? == some '\n'.toUInt8 then rawEnd + 1 else rawEnd) ∧
+      (if rawEnd < bs.size && bs[rawEnd]? == some '\n'.toUInt8 then rawEnd + 1 else rawEnd) ≤ bs.size := by
+    split
+    · rename_i hCond
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+      exact ⟨Nat.le_succ _, hCond.1⟩
+    · exact ⟨Nat.le_refl _, hBound⟩
+  exact ⟨Nat.le_trans hStartLe (Nat.le_trans hOrd hEndBounds.1), hEndBounds.2⟩
+
+/-- Build a verified `SubtreeAnchor` from raw syntax offsets inside `src` (`INV-LIFT-04`). -/
+def mkAnchor? (src : SourceBytes) (kind : Lean.SyntaxNodeKind) (stx : Lean.Syntax) :
+    Option SubtreeAnchor :=
+  match stx.getPos?, stx.getTailPos? with
+  | some p, some q =>
+    let rawStart := p.byteIdx
+    let rawEnd := q.byteIdx
+    if hBounds : rawStart ≤ rawEnd ∧ rawEnd ≤ src.raw.size then
+      let snapped := snapLineBounds src.raw rawStart rawEnd
+      have hSnapped := snapLineBounds_le src.raw rawStart rawEnd hBounds.1 hBounds.2
+      have hEndMax : snapped.2 ≤ maxFileBytes := Nat.le_trans hSnapped.2 src.valid
+      have hStartMax : snapped.1 ≤ maxFileBytes := Nat.le_trans hSnapped.1 hEndMax
+      let startOff := ByteOffset.ofProof snapped.1 hStartMax
+      let endOff := ByteOffset.ofProof snapped.2 hEndMax
+      let span := ByteSpan.ofProof startOff endOff hSnapped.1
+      match NonEmptyText.parse kind.toString with
+      | .ok ne => some { nodeKind := ne, span := span }
+      | .error _ => none
+    else none
+  | _, _ => none
+
+/-- Structurally walk a parsed syntax tree to collect removable nested subtrees (e.g. `have`
+    blocks inside tactic proofs), terminating strictly on `sizeOf stx`. -/
+def collectNestedAnchors (src : SourceBytes) (stx : Lean.Syntax) : List SubtreeAnchor :=
+  match stx with
+  | .node _ kind args =>
+    let here := if isRemovableNestedKind kind then (mkAnchor? src kind stx).toList else []
+    let children := (args.attach.toList.map fun ⟨a, _⟩ => collectNestedAnchors src a).flatten
+    here ++ children
+  | _ => []
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Deduplicate candidate anchors with identical `[startByte, endByte)` byte intervals. -/
+def dedupAnchorsBySpan (anchors : List SubtreeAnchor) : List SubtreeAnchor :=
+  (anchors.foldl (init := (({} : Std.HashSet (Nat × Nat)), ([] : List SubtreeAnchor))) fun (seen, acc) a =>
+    let key := (a.span.startByte.val, a.span.endByte.val)
+    if seen.contains key then (seen, acc)
+    else (seen.insert key, a :: acc)).2.reverse
+
+/-- Pure command-harvesting loop over `Lean.Parser.parseCommand`, terminating strictly on
+    remaining bytes `src.raw.size - st.pos.byteIdx` (zero `IO`, zero fuel, zero `partial`). -/
+def harvestSubtreeAnchorsPure (env : Lean.Environment) (inputCtx : Lean.Parser.InputContext)
+    (src : SourceBytes) (initSt : Lean.Parser.ModuleParserState) : List SubtreeAnchor :=
+  let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
+  let totalBytes := src.raw.size
+  let rec go (st : Lean.Parser.ModuleParserState) (acc : List SubtreeAnchor) : List SubtreeAnchor :=
+    if _hlt : st.pos.byteIdx < totalBytes then
+      let (cmd, st', msgs) := Lean.Parser.parseCommand inputCtx pmctx st {}
+      if cmd.getKind == ``Lean.Parser.Command.eoi then
+        acc
+      else
+        let harvested :=
+          if msgs.hasErrors || cmd.hasMissing then []
+          else
+            let top :=
+              if isRemovableTopLevelKind cmd.getKind then
+                (mkAnchor? src cmd.getKind cmd).toList
+              else []
+            let nested := collectNestedAnchors src cmd
+            top ++ nested
+        let acc' := harvested.reverse ++ acc
+        if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
+          go st' acc'
+        else
+          acc'
+    else
+      acc
+  termination_by totalBytes - st.pos.byteIdx
+  decreasing_by omega
+  dedupAnchorsBySpan (go initSt []).reverse
+
+end AspergillusV2.ShellSupport

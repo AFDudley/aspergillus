@@ -84,6 +84,8 @@ inductive ViolationTag where
   | duplicateViolationWitness
   | subsumedByKernelProof
   | untestedBoundaryConstructor
+  -- Prescriptive module-role declaration/form allowlist (`AspergillusV2.ModuleRoleAllowlist`).
+  | disallowedFormForModuleRole
   deriving Repr, BEq, DecidableEq
 
 namespace ViolationTag
@@ -122,6 +124,7 @@ def code : ViolationTag → String
   | .duplicateViolationWitness       => "duplicateViolationWitness"
   | .subsumedByKernelProof           => "subsumedByKernelProof"
   | .untestedBoundaryConstructor     => "untestedBoundaryConstructor"
+  | .disallowedFormForModuleRole     => "disallowedFormForModuleRole"
 
 def all : List ViolationTag := [
   .sorryInDeclaration,
@@ -156,7 +159,8 @@ def all : List ViolationTag := [
   .pureLogicInRuntimeTest,
   .duplicateViolationWitness,
   .subsumedByKernelProof,
-  .untestedBoundaryConstructor
+  .untestedBoundaryConstructor,
+  .disallowedFormForModuleRole
 ]
 
 theorem mem_all (t : ViolationTag) : t ∈ all := by cases t <;> simp [all]
@@ -216,6 +220,28 @@ inductive OptionalModuleName where
   | some (modName : NonEmptyText)
   deriving Repr, BEq, DecidableEq
 
+/-- Closed bundle of C compiler and linker flags decoded from a Lake `LeanConfig`
+    (package, library, or executable target; zero raw primitives). -/
+structure NativeBuildFlags where
+  moreLeancArgs : List NonEmptyText := []
+  weakLeancArgs : List NonEmptyText := []
+  moreLinkArgs  : List NonEmptyText := []
+  weakLinkArgs  : List NonEmptyText := []
+  deriving Repr, BEq
+
+namespace NativeBuildFlags
+
+def empty : NativeBuildFlags := {}
+
+def allFlags (flags : NativeBuildFlags) : List NonEmptyText :=
+  flags.moreLeancArgs ++ flags.weakLeancArgs ++ flags.moreLinkArgs ++ flags.weakLinkArgs
+
+def isEmpty (flags : NativeBuildFlags) : Bool :=
+  flags.moreLeancArgs.isEmpty && flags.weakLeancArgs.isEmpty &&
+  flags.moreLinkArgs.isEmpty && flags.weakLinkArgs.isEmpty
+
+end NativeBuildFlags
+
 /-- One decoded `[[lean_lib]]` target from Lake's TOML config + resolved modules under `srcDir`. -/
 structure LibTargetSnapshot where
   name            : NonEmptyText
@@ -224,10 +250,7 @@ structure LibTargetSnapshot where
   leanOptions     : List DecodedLeanOption
   moreLeanArgs    : List NonEmptyText
   weakLeanArgs    : List NonEmptyText
-  moreLeancArgs   : List NonEmptyText := []
-  weakLeancArgs   : List NonEmptyText := []
-  moreLinkArgs    : List NonEmptyText := []
-  weakLinkArgs    : List NonEmptyText := []
+  nativeFlags     : NativeBuildFlags := {}
   precompileMode  : PrecompileMode := .disabled
   extraDepTargets : List NonEmptyText := []
   nativeExtras    : List NonEmptyText := []
@@ -241,6 +264,7 @@ structure ExeTargetSnapshot where
   leanOptions    : List DecodedLeanOption
   moreLeanArgs   : List NonEmptyText
   weakLeanArgs   : List NonEmptyText
+  nativeFlags    : NativeBuildFlags := {}
   precompileMode : PrecompileMode := .disabled
   nativeExtras   : List NonEmptyText := []
   deriving Repr, BEq
@@ -260,10 +284,7 @@ structure BuildGraphSnapshot where
   orphanLeanFiles    : List NonEmptyText := []
   depShellRoots      : List NonEmptyText := []
   depShellModules    : List NonEmptyText := []
-  pkgMoreLeancArgs   : List NonEmptyText := []
-  pkgWeakLeancArgs   : List NonEmptyText := []
-  pkgMoreLinkArgs    : List NonEmptyText := []
-  pkgWeakLinkArgs    : List NonEmptyText := []
+  nativeFlags        : NativeBuildFlags := {}
   pkgPrecompileMode  : PrecompileMode := .disabled
   pkgExtraDepTargets : List NonEmptyText := []
   pkgNativeExtras    : List NonEmptyText := []
@@ -377,6 +398,145 @@ private def checkForbiddenNativeFlagList (scope : String) (fieldName : String)
     mkViol .weakBuildOption scope
       s!"forbidden C/native build configuration `{fieldName}` entry '{item.raw}' (INV-ARCH-02/08)"
 
+private def checkForbiddenNativeBuildFlags (scope : String) (flags : NativeBuildFlags) :
+    List ViolationKind :=
+  checkForbiddenNativeFlagList scope "moreLeancArgs" flags.moreLeancArgs ++
+  checkForbiddenNativeFlagList scope "weakLeancArgs" flags.weakLeancArgs ++
+  checkForbiddenNativeFlagList scope "moreLinkArgs" flags.moreLinkArgs ++
+  checkForbiddenNativeFlagList scope "weakLinkArgs" flags.weakLinkArgs
+
+private def hostLocalPathPrefixes : List String :=
+  ["/usr/", "/home/", "/Users/", "/Volumes/"]
+
+private def isAsciiSpace (c : Char) : Bool :=
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+
+private def trimAsciiChars (s : String) : List Char :=
+  ((s.toList.dropWhile isAsciiSpace).reverse.dropWhile isAsciiSpace).reverse
+
+private def isHostLocalChars (cs : List Char) : Bool :=
+  hostLocalPathPrefixes.any fun pfx => pfx.toList.isPrefixOf cs
+
+private def isSingleTokenSmuggledNativeFlag (flag : NonEmptyText) : Bool :=
+  let cs := trimAsciiChars flag.raw
+  "-include".toList.isPrefixOf cs ||
+  "--include".toList.isPrefixOf cs ||
+  "-idirafter".toList.isPrefixOf cs ||
+  "-isystem".toList.isPrefixOf cs ||
+  ("-I".toList.isPrefixOf cs && isHostLocalChars (cs.drop 2)) ||
+  ("-L".toList.isPrefixOf cs && isHostLocalChars (cs.drop 2))
+
+private def isTwoTokenHostPathFlag (flag next : NonEmptyText) : Bool :=
+  let cs := trimAsciiChars flag.raw
+  (cs == "-I".toList || cs == "-L".toList) && isHostLocalChars (trimAsciiChars next.raw)
+
+private def isAsciiShimChar (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_' || c == '-'
+
+/-- Closed allowlist for `[[lean_exe]]` `moreLinkArgs` entries when `[exophial].shellLib` is declared:
+    only `-l<shim>` library flags whose name consists of ASCII alphanumeric, `'_'`, or `'-'`
+    characters are permitted (zero path separators, zero `-L`, zero `-include`/`-idirafter`/`-isystem`). -/
+def isSafeExeShimLinkFlag (flag : NonEmptyText) : Bool :=
+  let cs := trimAsciiChars flag.raw
+  if "-l".toList.isPrefixOf cs then
+    let rest := cs.drop 2
+    !rest.isEmpty && rest.all isAsciiShimChar
+  else false
+
+private def checkNativeFlagListWith (scope fieldName : String)
+    (onNonSmuggled : NonEmptyText → Option ViolationKind) :
+    List NonEmptyText → List ViolationKind
+  | [] => []
+  | [flag] =>
+    if isSingleTokenSmuggledNativeFlag flag then
+      [mkViol .weakBuildOption scope
+        s!"forbidden compiler/linker flag in `{fieldName}`: '{flag.raw}' (INV-ARCH-24)"]
+    else
+      (onNonSmuggled flag).toList
+  | flag :: next :: rest =>
+    if isTwoTokenHostPathFlag flag next then
+      mkViol .weakBuildOption scope
+        s!"forbidden compiler/linker flag in `{fieldName}`: '{flag.raw} {next.raw}' (INV-ARCH-24)" ::
+        checkNativeFlagListWith scope fieldName onNonSmuggled rest
+    else if isSingleTokenSmuggledNativeFlag flag then
+      mkViol .weakBuildOption scope
+        s!"forbidden compiler/linker flag in `{fieldName}`: '{flag.raw}' (INV-ARCH-24)" ::
+        checkNativeFlagListWith scope fieldName onNonSmuggled (next :: rest)
+    else
+      (onNonSmuggled flag).toList ++
+        checkNativeFlagListWith scope fieldName onNonSmuggled (next :: rest)
+
+/-- Refuse smuggled C compiler/linker flags (`INV-ARCH-24`): forced includes (`-include`,
+    `--include`), hidden include search directories (`-idirafter`, `-isystem`), and host-local
+    `-I`/`-L` paths (`/usr/`, `/home/`, `/Users/`, `/Volumes/`, both single-token and two-token). -/
+def checkSmuggledNativeFlagList (scope fieldName : String) (flags : List NonEmptyText) :
+    List ViolationKind :=
+  checkNativeFlagListWith scope fieldName (fun _ => none) flags
+
+/-- Apply `checkSmuggledNativeFlagList` across all four fields of a `NativeBuildFlags` bundle. -/
+def checkSmuggledNativeBuildFlags (scope : String) (flags : NativeBuildFlags) :
+    List ViolationKind :=
+  checkSmuggledNativeFlagList scope "moreLeancArgs" flags.moreLeancArgs ++
+  checkSmuggledNativeFlagList scope "weakLeancArgs" flags.weakLeancArgs ++
+  checkSmuggledNativeFlagList scope "moreLinkArgs" flags.moreLinkArgs ++
+  checkSmuggledNativeFlagList scope "weakLinkArgs" flags.weakLinkArgs
+
+/-- Check `[[lean_exe]]` `moreLinkArgs` when `[exophial].shellLib` is declared: refuse smuggled
+    compiler/linker flags (`INV-ARCH-24`) and any non-smuggled entry outside `isSafeExeShimLinkFlag`. -/
+def checkExeShimMoreLinkArgs (scope : String) (flags : List NonEmptyText) :
+    List ViolationKind :=
+  checkNativeFlagListWith scope "moreLinkArgs" (fun item =>
+    if isSafeExeShimLinkFlag item then none
+    else some (mkViol .weakBuildOption scope
+      s!"forbidden executable `moreLinkArgs` entry '{item.raw}' (only `-l<shim>` library flags are permitted when [exophial].shellLib is declared; INV-ARCH-24)")) flags
+
+@[simp] theorem checkSmuggledNativeBuildFlags_empty (scope : String) :
+    checkSmuggledNativeBuildFlags scope NativeBuildFlags.empty = [] := rfl
+
+theorem checkSmuggledNativeBuildFlags_include_rejected (scope : String)
+    (rest : List NonEmptyText) :
+    ∃ v ∈ checkSmuggledNativeBuildFlags scope
+        { moreLeancArgs := NonEmptyText.ofLiteral "-include" :: rest },
+      v.tag = .weakBuildOption := by
+  have hSmug : isSingleTokenSmuggledNativeFlag (NonEmptyText.ofLiteral "-include") = true := by decide
+  have hNotI : (trimAsciiChars (NonEmptyText.ofLiteral "-include").raw == "-I".toList ||
+      trimAsciiChars (NonEmptyText.ofLiteral "-include").raw == "-L".toList) = false := by decide
+  cases rest with
+  | nil =>
+    refine ⟨mkViol .weakBuildOption scope
+      "forbidden compiler/linker flag in `moreLeancArgs`: '-include' (INV-ARCH-24)", ?_, rfl⟩
+    simp only [checkSmuggledNativeBuildFlags, checkSmuggledNativeFlagList, checkNativeFlagListWith,
+      hSmug, ↓reduceIte, List.append_nil, List.mem_singleton]
+    rfl
+  | cons next tail =>
+    have hTwo : isTwoTokenHostPathFlag (NonEmptyText.ofLiteral "-include") next = false := by
+      unfold isTwoTokenHostPathFlag
+      simp only [hNotI, Bool.false_and]
+    refine ⟨mkViol .weakBuildOption scope
+      "forbidden compiler/linker flag in `moreLeancArgs`: '-include' (INV-ARCH-24)", ?_, rfl⟩
+    simp only [checkSmuggledNativeBuildFlags, checkSmuggledNativeFlagList, checkNativeFlagListWith,
+      hTwo, Bool.false_eq_true, ↓reduceIte, hSmug, List.append_nil, List.mem_cons]
+    left; rfl
+
+theorem checkSmuggledNativeBuildFlags_twoToken_hostInclude_rejected (scope : String)
+    (rest : List NonEmptyText) :
+    ∃ v ∈ checkSmuggledNativeBuildFlags scope
+        { moreLeancArgs := NonEmptyText.ofLiteral "-I" :: NonEmptyText.ofLiteral "/usr/include" :: rest },
+      v.tag = .weakBuildOption := by
+  have hTwo : isTwoTokenHostPathFlag (NonEmptyText.ofLiteral "-I") (NonEmptyText.ofLiteral "/usr/include") = true := by
+    decide
+  refine ⟨mkViol .weakBuildOption scope
+    "forbidden compiler/linker flag in `moreLeancArgs`: '-I /usr/include' (INV-ARCH-24)", ?_, rfl⟩
+  simp only [checkSmuggledNativeBuildFlags, checkSmuggledNativeFlagList, checkNativeFlagListWith,
+    hTwo, ↓reduceIte, List.append_nil, List.mem_cons]
+  left; rfl
+
+theorem checkExeShimMoreLinkArgs_exophialSys_clean (scope : String) :
+    checkExeShimMoreLinkArgs scope [NonEmptyText.ofLiteral "-lexophial_sys"] = [] := by
+  have hSmug : isSingleTokenSmuggledNativeFlag (NonEmptyText.ofLiteral "-lexophial_sys") = false := by decide
+  have hSafe : isSafeExeShimLinkFlag (NonEmptyText.ofLiteral "-lexophial_sys") = true := by decide
+  simp [checkExeShimMoreLinkArgs, checkNativeFlagListWith, hSmug, hSafe]
+
 private def checkForbiddenPrecompile (scope : String) (mode : PrecompileMode) : List ViolationKind :=
   match mode with
   | .disabled => []
@@ -416,10 +576,7 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
     checkRequiredPkgOption snap.pkgLeanOptions "warningAsError" "true" ++
     checkTargetOptionsWeakening "lakefile.toml [package]" snap.pkgLeanOptions ++
     checkLeanArgsWeakening "lakefile.toml [package]" (snap.pkgMoreLeanArgs ++ snap.pkgWeakLeanArgs) ++
-    checkForbiddenNativeFlagList "lakefile.toml [package]" "moreLeancArgs" snap.pkgMoreLeancArgs ++
-    checkForbiddenNativeFlagList "lakefile.toml [package]" "weakLeancArgs" snap.pkgWeakLeancArgs ++
-    checkForbiddenNativeFlagList "lakefile.toml [package]" "moreLinkArgs" snap.pkgMoreLinkArgs ++
-    checkForbiddenNativeFlagList "lakefile.toml [package]" "weakLinkArgs" snap.pkgWeakLinkArgs ++
+    checkForbiddenNativeBuildFlags "lakefile.toml [package]" snap.nativeFlags ++
     checkForbiddenPrecompile "lakefile.toml [package]" snap.pkgPrecompileMode ++
     checkForbiddenNativeFlagList "lakefile.toml [package]" "extraDepTargets" snap.pkgExtraDepTargets ++
     checkForbiddenNativeFlagList "lakefile.toml [package]" "native/plugin/dynlib" snap.pkgNativeExtras
@@ -432,21 +589,28 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
     let nativeViols :=
       if isShellLib l then
         -- Shell libraries may link controlled C shims (`moreLeancArgs` / `moreLinkArgs` / `extern_lib`),
-        -- while compiler plugins remain forbidden everywhere.
+        -- while smuggled compiler/linker flags (INV-ARCH-24) and compiler plugins remain forbidden.
+        checkSmuggledNativeBuildFlags scope l.nativeFlags ++
         (l.nativeExtras.filter fun x => x.raw.startsWith "plugins:").map fun item =>
           mkViol .weakBuildOption scope s!"forbidden compiler plugin '{item.raw}' on shell library (INV-ARCH-08)"
       else
-        checkForbiddenNativeFlagList scope "moreLeancArgs" l.moreLeancArgs ++
-        checkForbiddenNativeFlagList scope "weakLeancArgs" l.weakLeancArgs ++
-        checkForbiddenNativeFlagList scope "moreLinkArgs" l.moreLinkArgs ++
-        checkForbiddenNativeFlagList scope "weakLinkArgs" l.weakLinkArgs ++
+        checkForbiddenNativeBuildFlags scope l.nativeFlags ++
         checkForbiddenNativeFlagList scope "extraDepTargets" l.extraDepTargets ++
         checkForbiddenNativeFlagList scope "native/plugin/dynlib" l.nativeExtras
     acc ++ baseViols ++ nativeViols
   let exeOptViols := snap.exes.foldl (init := []) fun acc e =>
     let scope := s!"[[lean_exe]] {e.name.raw}"
+    let exeNativeViols :=
+      match snap.shellLib with
+      | .unnamed => checkForbiddenNativeBuildFlags scope e.nativeFlags
+      | .named _ =>
+        checkForbiddenNativeFlagList scope "moreLeancArgs" e.nativeFlags.moreLeancArgs ++
+        checkForbiddenNativeFlagList scope "weakLeancArgs" e.nativeFlags.weakLeancArgs ++
+        checkExeShimMoreLinkArgs scope e.nativeFlags.moreLinkArgs ++
+        checkForbiddenNativeFlagList scope "weakLinkArgs" e.nativeFlags.weakLinkArgs
     acc ++ checkTargetOptionsWeakening scope e.leanOptions
         ++ checkLeanArgsWeakening scope (e.moreLeanArgs ++ e.weakLeanArgs)
+        ++ exeNativeViols
         ++ checkForbiddenPrecompile scope e.precompileMode
         ++ checkForbiddenNativeFlagList scope "native/plugin/dynlib" e.nativeExtras
   let externLibViols :=

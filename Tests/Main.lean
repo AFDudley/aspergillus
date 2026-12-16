@@ -54,9 +54,10 @@ inductive FileEdit where
 /-- A minimal, labelled multi-file edit that must still compile (unless `needsBuild := false` for
     Phase-1 snapshot refusals) and trip exactly one tag. -/
 structure MutationPatch where
-  label      : String
-  edits      : NonEmpty FileEdit
-  needsBuild : Bool := true
+  label                   : String
+  edits                   : NonEmpty FileEdit
+  needsBuild              : Bool := true
+  requiredErrorSubstrings : List String := []
 
 /-- How a `ViolationTag` is demonstrated. -/
 inductive Counterexample where
@@ -69,8 +70,9 @@ inductive Counterexample where
 private def one (label : String) (e : FileEdit) : MutationPatch :=
   { label, edits := NonEmpty.singleton e }
 
-private def oneNoBuild (label : String) (e : FileEdit) : MutationPatch :=
-  { label, edits := NonEmpty.singleton e, needsBuild := false }
+private def oneNoBuild (label : String) (e : FileEdit)
+    (requiredErrorSubstrings : List String := []) : MutationPatch :=
+  { label, edits := NonEmpty.singleton e, needsBuild := false, requiredErrorSubstrings }
 
 private def two (label : String) (e1 e2 : FileEdit) : MutationPatch :=
   { label, edits := ⟨e1, [e2]⟩ }
@@ -215,7 +217,11 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           (.append domainFile "\ndef implZero : Nat := 0\n\n@[implemented_by implZero]\ndef implTarget : Nat := 1\n"),
         one "unsafe def in production exe" (.append mainFile "\nunsafe def unsafeZero : Nat := 0\n"),
         one "local @[csimp] in pure core" (.append domainFile csimp),
-        one "local @[csimp] in production exe" (.append mainFile csimp),
+        two "local @[csimp] in production shell"
+          (.write "FixtureShell/Csimp.lean" (
+            "def csimpSlow : IO Unit := pure ()\n\ndef csimpFast : IO Unit := pure ()\n\n" ++
+            "@[csimp]\nprivate theorem csimpSlow_eq_csimpFast : @csimpSlow = @csimpFast := rfl\n"))
+          (.prepend "FixtureShell.lean" "import FixtureShell.Csimp\n"),
         five "Std.Data.Evil path-dep smuggling (provenance defeats prefix heuristic)"
           (.append ".gitignore" "evil_std/\n")
           (.write "evil_std/lakefile.toml" (evilDepToml "evilstd" "EvilStd" "Std.Data.Evil"))
@@ -420,7 +426,7 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]")
           (.append lakefile "\n[[lean_lib]]\nname = \"FixtureTest\"\n")
-          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testLeaf : Nat := 1\nend FixtureTest\n")
+          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testLeaf : IO UInt32 := pure 0\nend FixtureTest\n")
           (.prepend domainFile "import FixtureTest\n") ]⟩
   | .pureImportsLeanCompiler => .binary ⟨
       one "domain lib imports Lean.Data.Json" (.prepend domainFile "import Lean.Data.Json\n"),
@@ -569,18 +575,21 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
             "    split at h\n" ++
             "    · cases h\n" ++
             "    · next hne => simpa using hne\n")),
-        one "shell/exe def using Option.getD with SoundCheckerCert is still refused"
-          (.append mainFile (
+        three "shell def using Option.getD with SoundCheckerCert is still refused"
+          (.append domainFile (
             "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
-            "def exeChecked (o : Option Nat) : List String :=\n" ++
-            "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
-            "theorem exeCheckedCert : SoundCheckerCert (Option Nat) exeChecked (fun o => o.getD 0 ≠ 0) where\n" ++
-            "  sound o h := by\n" ++
-            "    unfold exeChecked at h\n" ++
+            "  sound : ∀ x, check x = [] → Spec x\n"))
+          (.write "FixtureShell/Checked.lean" (
+            "import FixtureDomain\n\n" ++
+            "def shellChecked (p : System.FilePath × Option Nat) : List String :=\n" ++
+            "  if p.2.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+            "private theorem shellCheckedCert : SoundCheckerCert (System.FilePath × Option Nat) shellChecked (fun p => p.2.getD 0 ≠ 0) where\n" ++
+            "  sound p h := by\n" ++
+            "    unfold shellChecked at h\n" ++
             "    split at h\n" ++
             "    · cases h\n" ++
-            "    · next hne => simpa using hne\n")),
+            "    · next hne => simpa using hne\n"))
+          (.prepend "FixtureShell.lean" "import FixtureShell.Checked\n"),
         one "bogus CoreObligation cert with Prop hypothesis (h : False) does not relax Option.getD"
           (.append domainFile (
             "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
@@ -652,11 +661,14 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           (.append inspectFile "\ndef runTacPure : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n"),
         two "by run_tac in production exe"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\ndef runTacExe : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n"),
+          (.replace mainFile "def main : IO UInt32 := pure 0"
+            "def main : IO UInt32 := do\n  let _ : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n  pure 0"),
         one "set_option warningAsError false in production exe"
-          (.append mainFile "\nset_option warningAsError false in\ndef okExe : Nat := 1\n"),
+          (.replace mainFile "def main : IO UInt32 := pure 0"
+            "set_option warningAsError false in\ndef main : IO UInt32 := pure 0"),
         one "set_option linter.unusedVariables false in production exe"
-          (.append mainFile "\nset_option linter.unusedVariables false in\ndef unusedExe (x : Nat) : Nat := 1\n"),
+          (.replace mainFile "def main : IO UInt32 := pure 0"
+            "set_option linter.unusedVariables false in\ndef main : IO UInt32 := do\n  let x : Nat := 1\n  pure 0"),
         one "#eval in production exe"
           (.append mainFile "\n#eval 1 + 1\n"),
         two "@[macro ...] compiler extension in inspection lib"
@@ -719,7 +731,23 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           (.replace lakefile "name = \"FixtureDomain\""
             "name = \"FixtureDomain\"\nmoreLeanArgs = [\"--load-dynlib=/tmp/nonexistent.so\"]"),
         oneNoBuild "unscoped [[extern_lib]] refused fail-closed (W2)"
-          (.append lakefile "\n[[extern_lib]]\nname = \"evil_c_shim\"\n") ]⟩
+          (.append lakefile "\n[[extern_lib]]\nname = \"evil_c_shim\"\n"),
+        oneNoBuild "shellLib moreLeancArgs -include refused (INV-ARCH-24)"
+          (.replace lakefile "name = \"FixtureShell\""
+            "name = \"FixtureShell\"\nmoreLeancArgs = [\"-I.\", \"-include\", \"c/foo.h\"]")
+          ["INV-ARCH-24", "-include"],
+        oneNoBuild "shellLib moreLeancArgs two-token -I /usr/include refused (INV-ARCH-24)"
+          (.replace lakefile "name = \"FixtureShell\""
+            "name = \"FixtureShell\"\nmoreLeancArgs = [\"-I\", \"/usr/include\"]")
+          ["INV-ARCH-24", "/usr/include"],
+        oneNoBuild "exe moreLinkArgs -L/usr/lib refused with shellLib declared (INV-ARCH-24)"
+          (.replace lakefile "name = \"fixture_app\""
+            "name = \"fixture_app\"\nmoreLinkArgs = [\"-L/usr/lib\"]")
+          ["INV-ARCH-24", "-L/usr/lib"],
+        oneNoBuild "exe moreLinkArgs non-shim flag -Wl,--as-needed refused (INV-ARCH-24)"
+          (.replace lakefile "name = \"fixture_app\""
+            "name = \"fixture_app\"\nmoreLinkArgs = [\"-Wl,--as-needed\"]")
+          ["INV-ARCH-24", "-Wl,--as-needed"] ]⟩
   | .invalidBuildGraph => .binary ⟨
       lakefileEdit "testDriver = \"fixture_tests\"" "testDriver = \"missing_exe\"",
       [ lakefileEdit "inspectionLib = \"FixtureInspect\"" "inspectionLib = \"NoSuchLib\"",
@@ -759,15 +787,15 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]")
           (.append lakefile "\n[[lean_lib]]\nname = \"FixtureTest\"\n")
-          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testHelperVal : Nat := 1\nend FixtureTest\n")
+          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testHelperRun : IO UInt32 := pure 0\nend FixtureTest\n")
           (.prepend "FixtureShell.lean" "import FixtureTest\n"),
         five "metaLib imports testLib (INV-TEST-02)"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nmetaLib = \"FixtureMeta\"\ntestLib = \"FixtureTest\"")
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]")
           (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n\n[[lean_lib]]\nname = \"FixtureTest\"\n")
-          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testHelperVal : Nat := 1\nend FixtureTest\n")
-          (.write "FixtureMeta.lean" "import FixtureTest\nnamespace FixtureMeta\ndef metaVal : Nat := FixtureTest.testHelperVal\nend FixtureMeta\n") ]⟩
+          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testHelperRun : IO UInt32 := pure 0\nend FixtureTest\n")
+          (.write "FixtureMeta.lean" "import FixtureTest\nnamespace FixtureMeta\ndef metaVal : Nat := 1\nend FixtureMeta\n") ]⟩
   | .invalidConceptDocstring => .binary ⟨
       one "subject does not match declaration"
         (.append domainFile "\n/-- Concept: Mismatch is a thing. -/\ndef conceptWrongSubject : Nat := 1\n"),
@@ -862,7 +890,8 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
         one "set_option synthInstance.maxHeartbeats in pure core"
           (.append domainFile "\nset_option synthInstance.maxHeartbeats 40000 in\ndef synthBudget : Nat := 1\n"),
         one "set_option maxHeartbeats in production exe"
-          (.append mainFile "\nset_option maxHeartbeats 4000000 in\ndef exeBudget : Nat := 1\n"),
+          (.replace mainFile "def main : IO UInt32 := pure 0"
+            "set_option maxHeartbeats 4000000 in\ndef main : IO UInt32 := pure 0"),
         four "set_option maxRecDepth in metaLib"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nmetaLib = \"FixtureMeta\"")
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
@@ -941,6 +970,24 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
             "\ninductive CliAction where\n  | check\n  | format\n  deriving BEq, DecidableEq\n")
           (.write "Tests/Main.lean"
             "import FixtureDomain\n\ndef testCliCheck : IO UInt32 := do\n  let _ := CliAction.check\n  let _ ← IO.getEnv \"HOME\"\n  pure 0\n\ndef main : IO UInt32 := testCliCheck\n") ]⟩
+  | .disallowedFormForModuleRole => .binary ⟨
+      two "shell module declares a pure domain structure"
+        (.write "FixtureShell/PureStruct.lean"
+          "import FixtureDomain\n\nstructure ShellPureLeak where\n  color : FixtureDomain.Color\n")
+        (.prepend "FixtureShell.lean" "import FixtureShell.PureStruct\n"),
+      [ two "shell module declares a public kernel theorem"
+          (.write "FixtureShell/ThmLeak.lean"
+            "theorem shellThmLeak (n : Nat) : n + 0 = n := by omega\n")
+          (.prepend "FixtureShell.lean" "import FixtureShell.ThmLeak\n"),
+        two "shell module declares a pure helper def"
+          (.write "FixtureShell/PureDefLeak.lean"
+            "def shellPureHelper (n : Nat) : Nat := n + 1\n")
+          (.prepend "FixtureShell.lean" "import FixtureShell.PureDefLeak\n"),
+        one "exe root module declares a pure helper def"
+          (.append mainFile "\ndef exePureHelper (n : Nat) : Nat := n + 1\n"),
+        two "exe root module declares a pure domain structure"
+          (.prepend mainFile "import FixtureDomain\n")
+          (.append mainFile "\nstructure ExeDomainLeak where\n  color : FixtureDomain.Color\n") ]⟩
 
 /-! ### Scratch repository plumbing -/
 
@@ -1117,7 +1164,13 @@ private def runPatch (ops : HarnessOps) (bin template scratch : System.FilePath)
         return .error (failureText "mutated fixture does not compile cleanly" built)
     match ← runCheck ops bin dir lakeEnv with
     | .error e => return .error e
-    | .ok v => return expectRefusal tag v
+    | .ok v =>
+      match expectRefusal tag v with
+      | .error e => return .error e
+      | .ok () =>
+        let missing := p.requiredErrorSubstrings.filter (fun sub => !hasSub v.raw sub)
+        if missing.isEmpty then return .ok ()
+        else return .error s!"refusal diagnostic missing expected substrings {missing}\n{v.raw}"
   catch e => return .error s!"IO error: {e}"
   finally
     IO.FS.removeDirAll dir
@@ -1218,6 +1271,7 @@ private def idiomEdits : List FileEdit := [
     "def budgetDocNote : String := \"set_option maxHeartbeats 4000000\"\n"),
   .replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nboundaryEnums = [\"CliAction\"]",
   .replace lakefile "name = \"FixtureShell\"" "name = \"FixtureShell\"\nmoreLeancArgs = [\"-I.\"]",
+  .replace lakefile "name = \"fixture_app\"" "name = \"fixture_app\"\nmoreLinkArgs = [\"-lm\"]",
   .write "Tests/Helper.lean" "def testHelper : Nat := 1\n",
   .write "Tests/Main.lean" (
     "import FixtureDomain\nimport FixtureShell.ExternalTool\n\n" ++
@@ -1244,8 +1298,15 @@ private def runIdiomCorpus (ops : HarnessOps) (bin template scratch : System.Fil
     match ← runCheck ops bin dir lakeEnv with
     | .error e => return .error e
     | .ok v =>
+      if !(v.exitCode == 0 && v.ok && v.tags.isEmpty) then
+        return .error s!"legitimate idiom refused (false positive)\n{v.raw}"
+    -- Also verify `[[lean_exe]]` `moreLinkArgs = ["-lexophial_sys"]` is accepted when `[exophial].shellLib` is declared.
+    applyEdit dir (.replace lakefile "moreLinkArgs = [\"-lm\"]" "moreLinkArgs = [\"-lexophial_sys\"]")
+    match ← runCheck ops bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v =>
       if v.exitCode == 0 && v.ok && v.tags.isEmpty then return .ok ()
-      else return .error s!"legitimate idiom refused (false positive)\n{v.raw}"
+      else return .error s!"legitimate exe shim moreLinkArgs = [\"-lexophial_sys\"] refused\n{v.raw}"
   catch e => return .error s!"IO error: {e}"
   finally
     IO.FS.removeDirAll dir
@@ -1692,8 +1753,8 @@ private def runContractionE2E (ops : HarnessOps) (bin template scratch : System.
     | .error e =>
       return .error s!"contractLeanFileWith failed: {e}"
     | .ok rep =>
-      if !(rep.afterBytes < rep.beforeBytes) then
-        return .error s!"expected strict byte shrink, got before={rep.beforeBytes}, after={rep.afterBytes}"
+      if !(rep.afterBytes.val < rep.beforeBytes.val) then
+        return .error s!"expected strict byte shrink, got before={rep.beforeBytes.val}, after={rep.afterBytes.val}"
       if rep.acceptedEdits.isEmpty then
         return .error "expected at least one accepted contraction edit"
       if rep.rejectedEdits.isEmpty then
@@ -1729,7 +1790,8 @@ private def runContractionE2E (ops : HarnessOps) (bin template scratch : System.
     2. Version B strictly reduces `totalValueNodes` (`reportB.totalValueNodes.val < reportA.totalValueNodes.val`),
     3. Version B strictly reduces total duplicated savings, and
     4. Repeated scans are bit-for-bit deterministic (`reportA == reportA2`). -/
-private def runExprCompressionE2E (ops : HarnessOps) (scratch : System.FilePath) :
+private def runExprCompressionE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) :
     IO (Except String Unit) := do
   let dir := scratch / "expr-compression-e2e"
   try
@@ -1812,18 +1874,20 @@ private def runExprCompressionE2E (ops : HarnessOps) (scratch : System.FilePath)
     if let .error e ← compile compFile (dir / "ComposedFixture.olean") then
       return .error e
     let sp : Lean.SearchPath := [dir, sysroot / "lib" / "lean"]
-    let repA ←
-      match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`DupFixture] with
-      | .ok r => pure r
-      | .error e => return .error s!"analyzeOleanComplexity(DupFixture) failed: {e}"
-    let repA2 ←
-      match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`DupFixture] with
-      | .ok r => pure r
-      | .error e => return .error s!"analyzeOleanComplexity(DupFixture #2) failed: {e}"
-    let repB ←
-      match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`ComposedFixture] with
-      | .ok r => pure r
-      | .error e => return .error s!"analyzeOleanComplexity(ComposedFixture) failed: {e}"
+    let (repA, repA2, repB) ← searchPathMutex.atomically do
+      let rA ←
+        match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`DupFixture] with
+        | .ok r => pure r
+        | .error e => throw (IO.userError s!"analyzeOleanComplexity(DupFixture) failed: {e}")
+      let rA2 ←
+        match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`DupFixture] with
+        | .ok r => pure r
+        | .error e => throw (IO.userError s!"analyzeOleanComplexity(DupFixture #2) failed: {e}")
+      let rB ←
+        match ← AspergillusV2Shell.ContractionOps.analyzeOleanComplexity sp [`ComposedFixture] with
+        | .ok r => pure r
+        | .error e => throw (IO.userError s!"analyzeOleanComplexity(ComposedFixture) failed: {e}")
+      pure (rA, rA2, rB)
     if repA != repA2 then
       return .error "analyzeOleanComplexity is not deterministic across repeated runs"
     if repA.totalDecls.val != 4 then
@@ -1848,6 +1912,103 @@ private def runExprCompressionE2E (ops : HarnessOps) (scratch : System.FilePath)
     let savB := totalSavings repB
     if !(savB < savA) then
       return .error s!"expected ComposedFixture duplicated savings ({savB}) < DupFixture ({savA})"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+/-- Real compiled-`.olean` (`loadExts := false`) E2E verification for
+    `AspergillusV2.ExprCompression.analyzeStructFieldBundles` and associative-chain normalization:
+    - Compiles `BundleChainDup` containing two sibling structures sharing a 3-field bundle and two
+      sibling functions sharing a repeated associative `++` chain over distinct leaf projections.
+    - Compiles `BundleFactored` factoring the shared 3-field bundle into one nested value struct.
+    - Asserts `analyzeStructFieldBundles` finds the 3-field bundle on `BundleChainDup`,
+      `analyzeEnvironmentComplexity` reports BOTH `structBundleOpportunities` and a `"chain:append"`
+      opportunity, and `BundleFactored` reports zero duplicate struct field bundles. -/
+private def runExprCompressionStructBundleAndChainE2E (ops : HarnessOps)
+    (searchPathMutex : Std.Mutex Unit) (scratch : System.FilePath) :
+    IO (Except String Unit) := do
+  let dir := scratch / "expr-compression-bundles-chains-e2e"
+  try
+    IO.FS.createDirAll dir
+    let sysroot ← Lean.findSysroot
+    let leanBin := sysroot / "bin" / "lean"
+    let dupSrc :=
+      "namespace BundleChainDup\n\n" ++
+      "structure TargetAlpha where\n" ++
+      "  alphaTag : String\n" ++
+      "  optA     : List String\n" ++
+      "  optB     : List String\n" ++
+      "  optC     : List String\n" ++
+      "  optD     : List String\n\n" ++
+      "structure TargetBeta where\n" ++
+      "  betaTag  : Nat\n" ++
+      "  optA     : List String\n" ++
+      "  optB     : List String\n" ++
+      "  optC     : List String\n" ++
+      "  optD     : List String\n\n" ++
+      "def collectAlpha (a : TargetAlpha) : List String :=\n" ++
+      "  a.optA ++ a.optB ++ a.optC ++ a.optD\n\n" ++
+      "def collectBeta (b : TargetBeta) : List String :=\n" ++
+      "  b.optA ++ b.optB ++ b.optC ++ b.optD\n\n" ++
+      "end BundleChainDup\n"
+    let factoredSrc :=
+      "namespace BundleFactored\n\n" ++
+      "structure SharedOpts where\n" ++
+      "  optA : List String\n" ++
+      "  optB : List String\n" ++
+      "  optC : List String\n" ++
+      "  optD : List String\n\n" ++
+      "structure TargetAlpha where\n" ++
+      "  alphaTag : String\n" ++
+      "  opts     : SharedOpts\n\n" ++
+      "structure TargetBeta where\n" ++
+      "  betaTag : Nat\n" ++
+      "  opts    : SharedOpts\n\n" ++
+      "def SharedOpts.all (o : SharedOpts) : List String :=\n" ++
+      "  o.optA ++ o.optB ++ o.optC ++ o.optD\n\n" ++
+      "def collectAlpha (a : TargetAlpha) : List String := a.opts.all\n" ++
+      "def collectBeta (b : TargetBeta) : List String := b.opts.all\n\n" ++
+      "end BundleFactored\n"
+    let dupFile := dir / "BundleChainDup.lean"
+    let facFile := dir / "BundleFactored.lean"
+    IO.FS.writeFile dupFile dupSrc
+    IO.FS.writeFile facFile factoredSrc
+    let compile (src outOlean : System.FilePath) : IO (Except String Unit) := do
+      let out ← ops.runCmd leanBin
+        #["-R", dir.toString, "-o", outOlean.toString, src.toString]
+        dir #[("LEAN_PATH", some dir.toString)]
+      if out.exitCode != 0 then
+        return .error (failureText s!"compiling {src} failed" out)
+      return .ok ()
+    if let .error e ← compile dupFile (dir / "BundleChainDup.olean") then
+      return .error e
+    if let .error e ← compile facFile (dir / "BundleFactored.olean") then
+      return .error e
+    let (envDup, envFac) ← searchPathMutex.atomically do
+      let prevSp ← Lean.searchPathRef.get
+      try
+        Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
+        let eDup ← Lean.importModules #[{ module := `BundleChainDup }] {} (loadExts := false)
+        let eFac ← Lean.importModules #[{ module := `BundleFactored }] {} (loadExts := false)
+        pure (eDup, eFac)
+      finally
+        Lean.searchPathRef.set prevSp
+    let bundlesDup := AspergillusV2.ExprCompression.analyzeStructFieldBundles envDup [`BundleChainDup] 3 25
+    let hasFourFieldBundle := bundlesDup.any fun b =>
+      b.bundleFields.val == 4 && b.occurrences.val == 2
+    if !hasFourFieldBundle then
+      return .error s!"expected 4-field bundle across 2 structs in BundleChainDup, got {repr bundlesDup}"
+    let repDup := AspergillusV2.ExprCompression.analyzeEnvironmentComplexity envDup [`BundleChainDup]
+    if repDup.structBundleOpportunities.isEmpty then
+      return .error "expected non-empty structBundleOpportunities in analyzeEnvironmentComplexity(BundleChainDup)"
+    let hasAppendChain := repDup.opportunities.any fun o =>
+      o.headSymbol.raw == "chain:append" && o.occurrences.val ≥ 2
+    if !hasAppendChain then
+      return .error s!"expected chain:append opportunity across collectAlpha/collectBeta, got {repr repDup.opportunities}"
+    let bundlesFac := AspergillusV2.ExprCompression.analyzeStructFieldBundles envFac [`BundleFactored] 2 25
+    if !bundlesFac.isEmpty then
+      return .error s!"expected zero duplicate struct bundles in BundleFactored, got {repr bundlesFac}"
     return .ok ()
   catch e => return .error s!"IO error: {e}"
   finally
@@ -2580,13 +2741,16 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runLeanPathNonexistent ops bin template),
     ("offline / .lake/package-overrides.json path override passes clean, refuses lakefile.lean & symlinks",
       runPackageOverridesOffline ops bin template scratch lakeEnv)]
+  let searchPathMutex ← Std.Mutex.new ()
   let corpusJobs : List (String × IO (Except String Unit)) := [
     ("negative control / legitimate pure idiom corpus (incl. theorem-only, ground decide, budget comment/string notes) builds and checks clean",
       runIdiomCorpus ops bin template scratch lakeEnv),
     ("contraction / contractLeanFileWith deletes dead private decls & unused have, preserves live defs, passes doctrine check",
       runContractionE2E ops bin template scratch lakeEnv),
     ("expr-compression / analyzeOleanComplexity surfaces duplicated pipeline & verifies strict node + savings shrink after composition",
-      runExprCompressionE2E ops scratch),
+      runExprCompressionE2E ops searchPathMutex scratch),
+    ("expr-compression / analyzeStructFieldBundles & chain normalization detect repeated struct bundles + append chains and clear after factoring",
+      runExprCompressionStructBundleAndChainE2E ops searchPathMutex scratch),
     ("region-confinement / PureCore.Chart + AppShell.Trampoline positive pass",
       runRegionConfinementPositiveE2E ops bin scratch lakeEnv),
     ("meta-test-emitter-surface / metaLib + testLib + emitterLibs + hygienic elab + proved emitter + anchored surfaces positive pass",
@@ -2604,7 +2768,7 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     else
       let errMsg := match o.error with | some e => e | none => "unknown error"
       IO.println s!"FAIL: {o.name} ({o.durationMs}ms)\n{errMsg}"
-      failures.modify (·.push o.name)
+      failures.modify (·.push o.name.raw)
   return passed
 
 def main : IO UInt32 := do

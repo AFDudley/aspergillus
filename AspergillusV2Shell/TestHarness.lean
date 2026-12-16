@@ -1,6 +1,9 @@
 import Std.Sync.Mutex
 import Std.Data.HashMap
 import Std.Data.HashSet
+import AspergillusV2.Types.Values
+import AspergillusV2.Types.Values.Count
+import AspergillusV2.TestHarnessSpec
 
 /-!
   Standalone parallel, template-caching E2E test harness (`AspergillusV2Shell.TestHarness`).
@@ -25,23 +28,13 @@ import Std.Data.HashSet
 
 namespace AspergillusV2Shell.TestHarness
 
-/-! ### Section 1: Closed Declarative Test Schema -/
+open AspergillusV2.Types.Values
+open AspergillusV2.TestHarnessSpec
 
-/-- Classification of an end-to-end test case. -/
-inductive E2ECaseKind where
-  | violationCounterexample
-  | tourTransition
-  | externalBoundary
-  deriving Repr, BEq, DecidableEq
+export AspergillusV2.TestHarnessSpec
+  (E2ECaseKind CaseResult CaseOutcome PlanSummary TemplateFile TemplateRepoSpec)
 
-namespace E2ECaseKind
-
-def label : E2ECaseKind → String
-  | .violationCounterexample => "violationCounterexample"
-  | .tourTransition          => "tourTransition"
-  | .externalBoundary        => "externalBoundary"
-
-end E2ECaseKind
+/-! ### Section 1: Shell-Boundary Capability & Plan Structures -/
 
 /-- Result of an external command executed through `HarnessOps.runCmd`. -/
 structure CmdResult where
@@ -54,13 +47,6 @@ structure CmdResult where
     Arguments to `runCmd`: `(cmd, args, cwd, extraEnv)`. -/
 structure HarnessOps where
   runCmd : System.FilePath → Array String → System.FilePath → Array (String × Option String) → IO CmdResult
-
-/-- Declarative specification of a reusable template repository built once and cloned per case. -/
-structure TemplateRepoSpec where
-  id        : String
-  files     : List (String × String)
-  buildArgs : Array String := #["build"]
-  deriving Repr, BEq
 
 /-- One isolated end-to-end test case seeded from `templateId` with file overlays/removals. -/
 structure E2ECase where
@@ -77,26 +63,7 @@ structure E2EPlan where
   cases      : List E2ECase
   maxWorkers : Nat := 4
 
-/-- Measured execution outcome for a single test job or E2E case. -/
-structure CaseOutcome where
-  name       : String
-  kind       : E2ECaseKind
-  passed     : Bool
-  durationMs : Nat
-  error      : Option String
-  deriving Repr, BEq
-
-/-- Aggregate outcome summary for an `E2EPlan` execution. -/
-structure PlanSummary where
-  passed   : Nat
-  failed   : Nat
-  totalMs  : Nat
-  outcomes : List CaseOutcome
-  deriving Repr, BEq
-
 /-! ### Section 2: Safe Filesystem & Template Cloning Helpers -/
-
-private def maxCloneDepth : Nat := 256
 
 /-- Classify a filesystem path via `lstat` (`symlinkMetadata.toBaseIO`) without `pathExists`/`isDir`.
     Returns `.ok none` strictly on `ENOENT` and fails closed on permission/I/O errors. -/
@@ -105,27 +72,6 @@ private def probePathType (p : System.FilePath) : IO (Except String (Option IO.F
   | .error (.noFileOrDirectory ..) => return .ok none
   | .error e => return .error s!"cannot stat '{p}': {e}"
   | .ok md => return .ok (some md.type)
-
-/-- Validate a template identifier so `<scratch>/templates/<id>` cannot escape or collide. -/
-private def validateTemplateId (tid : String) : Except String Unit := do
-  if tid.isEmpty then
-    throw "template id cannot be empty"
-  if tid == "." || tid == ".." then
-    throw s!"invalid template id '{tid}'"
-  if tid.contains '/' || tid.contains '\\' then
-    throw s!"template id '{tid}' must not contain path separators"
-  return ()
-
-/-- Validate a relative path for template files, overlays, and removals (no absolute paths or `..`). -/
-private def validateRelPath (rel : String) : Except String Unit := do
-  if rel.isEmpty then
-    throw "relative fixture path cannot be empty"
-  if rel.startsWith "/" || rel.startsWith "\\" then
-    throw s!"fixture path '{rel}' must be relative, not absolute"
-  let segs := (rel.replace "\\" "/").splitOn "/"
-  if segs.any fun seg => seg == ".." then
-    throw s!"fixture path '{rel}' must not contain '..' traversal segments"
-  return ()
 
 /-- Remove a file, symlink, or directory if present; fail closed on unexpected I/O errors. -/
 private def removePathIfPresent (p : System.FilePath) : IO (Except String Unit) := do
@@ -163,6 +109,26 @@ private def writeFixtureFile (root : System.FilePath) (relPath content : String)
       | .ok () => return .ok ()
       | .error e => return .error s!"failed writing '{dst}': {e}"
 
+/-- Write a binary file safely (unlinking any existing hardlink first and creating parent dirs). -/
+private def writeFixtureBytes (root : System.FilePath) (relPath : String) (content : ByteArray) :
+    IO (Except String Unit) := do
+  match validateRelPath relPath with
+  | .error e => return .error e
+  | .ok () =>
+    let dst := root / relPath
+    match ← removePathIfPresent dst with
+    | .error e => return .error e
+    | .ok () =>
+      match dst.parent with
+      | some parent =>
+        match ← (IO.FS.createDirAll parent).toBaseIO with
+        | .ok () => pure ()
+        | .error e => return .error s!"failed creating parent directory '{parent}': {e}"
+      | none => pure ()
+      match ← (IO.FS.writeBinFile dst content).toBaseIO with
+      | .ok () => return .ok ()
+      | .error e => return .error s!"failed writing '{dst}': {e}"
+
 /-- Copy raw bytes from `src` to `dst`. -/
 private def copyFileBytes (src dst : System.FilePath) : IO (Except String Unit) := do
   match ← (IO.FS.readBinFile src).toBaseIO with
@@ -178,19 +144,6 @@ private def hardLinkOrCopy (src dst : System.FilePath) : IO (Except String Unit)
   match ← (IO.FS.hardLink src dst).toBaseIO with
   | .ok () => return .ok ()
   | .error _ => copyFileBytes src dst
-
-/-- Compiled artifacts inside `.lake/build` that Lean/Lake replace atomically (new inode) rather
-    than truncating in place, making them safe to hardlink across parallel case workspaces.
-    Mutable metadata files (`.trace`, `.hash`, `.setup.json`, `.rsp`) are copied instead so
-    concurrent rebuilds cannot overwrite shared template inodes via `O_TRUNC`. -/
-private def isHardlinkableBuildArtifact (fileName : String) : Bool :=
-  fileName.endsWith ".olean" ||
-  fileName.endsWith ".olean.server" ||
-  fileName.endsWith ".olean.private" ||
-  fileName.endsWith ".ilean" ||
-  fileName.endsWith ".o" ||
-  fileName.endsWith ".c.o.export" ||
-  fileName.endsWith ".c.o.noexport"
 
 /-- Structural depth-bounded recursive directory cloner (zero `partial`). -/
 private def cloneDirRec (rem : Nat) (parentWasLake inLakeBuild : Bool)
@@ -270,7 +223,7 @@ def applyCaseEdits (caseDir : System.FilePath) (removedFiles : List String)
 /-- Materialize and build a single `TemplateRepoSpec` into `templateDir` via `ops.runCmd`. -/
 private def buildTemplateRepo (ops : HarnessOps) (templateDir : System.FilePath)
     (spec : TemplateRepoSpec) : IO (Except String Unit) := do
-  match validateTemplateId spec.id with
+  match validateTemplateId spec.id.raw with
   | .error e => return .error e
   | .ok () => pure ()
   match ← removePathIfPresent templateDir with
@@ -279,23 +232,23 @@ private def buildTemplateRepo (ops : HarnessOps) (templateDir : System.FilePath)
   match ← (IO.FS.createDirAll templateDir).toBaseIO with
   | .error e => return .error s!"failed creating template directory '{templateDir}': {e}"
   | .ok () => pure ()
-  for (rel, content) in spec.files do
-    match ← writeFixtureFile templateDir rel content with
+  for f in spec.files do
+    match ← writeFixtureBytes templateDir f.relPath.raw f.content.raw with
     | .ok () => pure ()
     | .error e => return .error e
   if !spec.buildArgs.isEmpty then
     let cmdRes ←
       try
-        let r ← ops.runCmd (System.FilePath.mk "lake") spec.buildArgs templateDir #[]
+        let r ← ops.runCmd (System.FilePath.mk "lake") (spec.buildArgs.map (·.raw)).toArray templateDir #[]
         pure (Except.ok r)
       catch e =>
-        pure (Except.error s!"template '{spec.id}' build threw IO error: {e}")
+        pure (Except.error s!"template '{spec.id.raw}' build threw IO error: {e}")
     match cmdRes with
     | .error e => return .error e
     | .ok r =>
       if r.exitCode != 0 then
         let combined := (r.stderr ++ "\n" ++ r.stdout).trimAscii.toString
-        return .error s!"template '{spec.id}' build failed (exit {r.exitCode}): {combined}"
+        return .error s!"template '{spec.id.raw}' build failed (exit {r.exitCode}): {combined}"
   return .ok ()
 
 /-! ### Section 3: Bounded Parallel Task Pool & Plan Runner -/
@@ -313,9 +266,9 @@ private def executeSingleJob (name : String) (kind : E2ECaseKind)
   let durationMs := t1 - t0
   match res with
   | .ok () =>
-    return { name := name, kind := kind, passed := true, durationMs := durationMs, error := none }
+    return CaseOutcome.mkPassed name kind durationMs
   | .error err =>
-    return { name := name, kind := kind, passed := false, durationMs := durationMs, error := some err }
+    return CaseOutcome.mkFailed name kind durationMs err
 
 /-- Execute typed jobs concurrently across a bounded worker pool of size `max 1 maxWorkers`
     using `IO.asTask (prio := .dedicated)` + `IO.wait`, preserving exact input ordering. -/
@@ -373,12 +326,7 @@ def runTypedJobsBounded (maxWorkers : Nat)
     let outcome : CaseOutcome :=
       match slots[i]? with
       | some (some o) => o
-      | _ =>
-        { name := fallbackName
-          kind := fallbackKind
-          passed := false
-          durationMs := 0
-          error := some workerErrDetail }
+      | _ => CaseOutcome.mkFailed fallbackName fallbackKind 0 workerErrDetail
     if outcome.passed then
       passed := passed + 1
     else
@@ -393,20 +341,6 @@ def runJobsBounded (maxWorkers : Nat)
     (jobs : List (String × IO (Except String Unit))) :
     IO (Nat × Nat × List CaseOutcome) :=
   runTypedJobsBounded maxWorkers (jobs.map fun (name, act) => (name, .externalBoundary, act))
-
-/-- Stable descending insertion by `durationMs` (preserves original order on ties). -/
-private def insertSlowestDesc (item : CaseOutcome) : List CaseOutcome → List CaseOutcome
-  | [] => [item]
-  | hd :: tl =>
-    if item.durationMs > hd.durationMs then
-      item :: hd :: tl
-    else
-      hd :: insertSlowestDesc item tl
-
-/-- Return the slowest `k` outcomes in deterministic descending order of `durationMs`. -/
-private def topSlowest (k : Nat) (outcomes : List CaseOutcome) : List CaseOutcome :=
-  let sorted := outcomes.foldl (init := []) fun acc o => insertSlowestDesc o acc
-  sorted.take k
 
 /-- Execute an entire `E2EPlan`:
     1. Builds all unique `TemplateRepoSpec`s once under `<scratchRoot>/templates/<id>` in bounded
@@ -428,41 +362,41 @@ def runE2EPlan (ops : HarnessOps) (scratchRoot : System.FilePath) (plan : E2EPla
   let mut seenIds : Std.HashSet String := {}
   let mut dupIds : Std.HashSet String := {}
   for spec in plan.templates do
-    if seenIds.contains spec.id then
-      dupIds := dupIds.insert spec.id
+    if seenIds.contains spec.id.raw then
+      dupIds := dupIds.insert spec.id.raw
     else
-      seenIds := seenIds.insert spec.id
+      seenIds := seenIds.insert spec.id.raw
 
   let mut uniqueTemplatesRev : List TemplateRepoSpec := []
   let mut emittedIds : Std.HashSet String := {}
   for spec in plan.templates do
-    if !emittedIds.contains spec.id then
-      emittedIds := emittedIds.insert spec.id
+    if !emittedIds.contains spec.id.raw then
+      emittedIds := emittedIds.insert spec.id.raw
       uniqueTemplatesRev := spec :: uniqueTemplatesRev
   let uniqueTemplates := uniqueTemplatesRev.reverse
 
   let templateJobs : List (String × IO (Except String Unit)) :=
     uniqueTemplates.map fun spec =>
       let act : IO (Except String Unit) :=
-        if dupIds.contains spec.id then
-          pure (.error s!"duplicate template id '{spec.id}' in E2EPlan")
+        if dupIds.contains spec.id.raw then
+          pure (.error s!"duplicate template id '{spec.id.raw}' in E2EPlan")
         else
-          buildTemplateRepo ops (templatesRoot / spec.id) spec
-      (spec.id, act)
+          buildTemplateRepo ops (templatesRoot / spec.id.raw) spec
+      (spec.id.raw, act)
 
   let (_, _, templateOutcomes) ← runJobsBounded plan.maxWorkers templateJobs
 
   let mut templateMap : Std.HashMap String (Except String System.FilePath) := {}
   for outcome in templateOutcomes do
     if outcome.passed then
-      templateMap := templateMap.insert outcome.name (.ok (templatesRoot / outcome.name))
+      templateMap := templateMap.insert outcome.name.raw (.ok (templatesRoot / outcome.name.raw))
       IO.println s!"TEMPLATE PASS: {outcome.name} ({outcome.durationMs}ms)"
     else
       let errMsg :=
         match outcome.error with
         | some e => e
         | none => "template build failed"
-      templateMap := templateMap.insert outcome.name (.error errMsg)
+      templateMap := templateMap.insert outcome.name.raw (.error errMsg)
       IO.println s!"TEMPLATE FAIL: {outcome.name} ({outcome.durationMs}ms): {errMsg}"
 
   let indexedCases := plan.cases.zipIdx
@@ -506,6 +440,11 @@ def runE2EPlan (ops : HarnessOps) (scratchRoot : System.FilePath) (plan : E2EPla
   let planEnd ← IO.monoMsNow
   let totalMs := planEnd - planStart
   IO.println s!"Summary: {passed} passed, {failed} failed ({totalMs}ms total)"
-  return { passed := passed, failed := failed, totalMs := totalMs, outcomes := outcomes }
+  return {
+    passed   := FiniteCount.saturate passed
+    failed   := FiniteCount.saturate failed
+    totalMs  := FiniteCount.saturate totalMs
+    outcomes := outcomes
+  }
 
 end AspergillusV2Shell.TestHarness

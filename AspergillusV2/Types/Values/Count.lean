@@ -61,6 +61,7 @@ theorem saturate_le (n : Nat) : (saturate n).val ≤ n := by
 
 instance : BEq FiniteCount := ⟨fun a b => a.val == b.val⟩
 instance : Ord FiniteCount := ⟨fun a b => compare a.val b.val⟩
+instance : ToString FiniteCount := ⟨fun c => toString c.val⟩
 
 end FiniteCount
 

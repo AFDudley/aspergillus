@@ -2,6 +2,7 @@ import Lean
 import Lean.Data.Json
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Domain
+import AspergillusV2.ShellSupport
 
 /-!
   Single authorized subprocess adapter confined strictly to `AspergillusV2Shell.ExternalTool`.
@@ -19,6 +20,7 @@ namespace AspergillusV2Shell.ExternalTool
 open Lean (Json FromJson)
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
+open AspergillusV2.ShellSupport
 
 /-- Classify a filesystem path via `lstat` (`symlinkMetadata.toBaseIO`):
     returns `.ok .absent` strictly on `ENOENT` (`.noFileOrDirectory`), failing closed on
@@ -255,44 +257,6 @@ private def applyExitPolicy (policy : ExitPolicy) (out : IO.Process.Output) : Ex
       .ok (.exitedZero out.stdout out.stderr)
     else
       .ok (.exitedNonZero out.exitCode out.stdout out.stderr)
-
-private def gitIsolatedConfigEnv : Array (String × Option String) := #[
-  ("GIT_CONFIG_GLOBAL", some "/dev/null"),
-  ("GIT_CONFIG_SYSTEM", some "/dev/null"),
-  ("GIT_CONFIG_NOSYSTEM", some "1"),
-  ("GIT_TERMINAL_PROMPT", some "0")
-]
-
-private def gitSafeArgs : Array String := #[
-  "-c", "core.fsmonitor=false",
-  "-c", "core.hooksPath=/dev/null",
-  "-c", "core.excludesFile=/dev/null",
-  "-c", "core.attributesFile=/dev/null"
-]
-
-private def gitScrubEnv : Array (String × Option String) := #[
-  ("GIT_DIR", none),
-  ("GIT_WORK_TREE", none),
-  ("GIT_INDEX_FILE", none),
-  ("GIT_COMMON_DIR", none),
-  ("GIT_OBJECT_DIRECTORY", none),
-  ("GIT_ALTERNATE_OBJECT_DIRECTORIES", none)
-]
-
-private def lakeStaticScrubEnv : Array (String × Option String) := #[
-  ("LEAN_PATH", none),
-  ("LEAN_SYSROOT", none),
-  ("LEAN_SRC_PATH", none),
-  ("LEAN_AR", none),
-  ("LEAN_CC", none),
-  ("LAKE", none),
-  ("LAKE_HOME", none),
-  ("LAKE_CACHE_DIR", none),
-  ("LAKE_OVERRIDE_LEAN", none),
-  ("LAKE_PKG_URL_MAP", none),
-  ("ELAN_HOME", none),
-  ("ELAN_TOOLCHAIN", none)
-]
 
 /-- Enumerate environment variable names currently set in `/proc/self/environ` matching any
     prefix in `prefixes` or exact name in `exact` (fail-closed on read error). -/

@@ -34,11 +34,27 @@ def render (r : Refusal) : String :=
 
 end Refusal
 
+/-- Single authoritative `Refusal` constructor shared across shell adapters. -/
+def mkRefusal (tag msg : String) (remedy : NonEmptyText) (h : tag ≠ "" := by decide) : Refusal :=
+  let reason :=
+    match NonEmptyText.parse msg with
+    | .ok t => t
+    | .error _ => NonEmptyText.prependLiteral tag msg h
+  { reason := reason, remedy := remedy }
+
 /-- Closed optional package or target name (replaces `Option String` in pure records). -/
 inductive PackageName where
   | unnamed
   | named (value : NonEmptyText)
   deriving Repr, BEq, DecidableEq
+
+namespace PackageName
+
+def rawOrEmpty : PackageName → String
+  | .unnamed => ""
+  | .named n => n.raw
+
+end PackageName
 
 /-- Closed filesystem entry classification via `symlinkMetadata` (returns `.absent` strictly on ENOENT,
     never swallowing `EACCES` or broken symlinks like `System.FilePath.pathExists`). -/
