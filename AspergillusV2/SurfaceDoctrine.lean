@@ -2,6 +2,7 @@ import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Domain
+import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 
 /-!
@@ -33,6 +34,7 @@ open Lean
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
+open AspergillusV2.KernelEnv
 open AspergillusV2.TypeDoctrine
 
 /-- Closed classification of surface-doctrine findings (zero raw primitives). -/
@@ -60,68 +62,6 @@ def SurfaceFinding.toViolationWithTags
 
 /-! ### Internal helpers: naming, auxiliary filtering, and type inspection -/
 
-private def toNonEmpty (fallback s : String) (h : fallback ≠ "" := by decide) : NonEmptyText :=
-  match NonEmptyText.parse s with
-  | .ok ne => ne
-  | .error _ => NonEmptyText.prependLiteral fallback s h
-
-private def userName (nm : Name) : Name :=
-  match privateToUserName? nm with
-  | some u => u
-  | none => nm
-
-/-- `s` is `pre` followed by one or more decimal digits / `_` separators (`eq_1`, `match_2`). -/
-private def isNumberedAux (pre s : String) : Bool :=
-  let rest := s.toList.drop pre.length
-  s.startsWith pre && !rest.isEmpty && rest.all fun c => c.isDigit || c == '_'
-
-private def auxExactComponents : List String :=
-  ["eq_def", "eq_unfold", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct",
-   "induct_unfolding", "fun_cases", "fun_cases_unfolding", "below", "ibelow",
-   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "casesAuxOn",
-   "noConfusion", "noConfusionType", "ctorIdx", "toCtorIdx", "ctorElim",
-   "ctorElimType", "mutual", "unary", "redArg", "boxed", "splitter"]
-
-private def isAuxComponent (c : String) : Bool :=
-  c.startsWith "_" || c.endsWith "ctorIdx" ||
-  isNumberedAux "eq_" c || isNumberedAux "proof_" c || isNumberedAux "match_" c ||
-  isNumberedAux "sizeOf_" c || isNumberedAux "brecOn_" c || isNumberedAux "below_" c ||
-  isNumberedAux "binductionOn_" c || isNumberedAux "ibelow_" c ||
-  isNumberedAux "congr_eq_" c || auxExactComponents.contains c
-
-private def hasAuxComponent : Name → Bool
-  | .anonymous => false
-  | .num _ _ => true
-  | .str p s => isAuxComponent s || hasAuxComponent p
-
-/-- Compiler- or deriving-generated auxiliary declaration names (inspected after stripping
-    Lean's `_private.<mod>.0.` wrapper so user-written `private theorem`s remain distinct
-    from compiler-generated `eq_1` / `_proof_1` / `_sunfold` / `_unsafe_rec` helpers). -/
-private def isAuxName (nm : Name) : Bool :=
-  let u := userName nm
-  u.isInternalDetail || u.hasMacroScopes || hasAuxComponent u
-
-private def peelMData : Expr → Expr
-  | .mdata _ inner => peelMData inner
-  | e => e
-
-private def stripLams : Expr → Expr
-  | .lam _ _ b _ => stripLams b
-  | .mdata _ b => stripLams b
-  | e => e
-
-private def resultType : Expr → Expr
-  | .forallE _ _ b _ => resultType b
-  | .mdata _ b => resultType b
-  | e => e
-
-private def peelForallParams (e : Expr) : List Expr × Expr :=
-  let rec go (acc : List Expr) : Expr → List Expr × Expr
-    | .forallE _ dom body _ => go (dom :: acc) body
-    | .mdata _ inner => go acc inner
-    | ret => (acc.reverse, ret)
-  go [] e
-
 private def isPropSort : Expr → Bool
   | .sort .zero => true
   | .mdata _ b => isPropSort b
@@ -133,36 +73,8 @@ private def isFieldProjection (val : Expr) : Bool :=
   | .proj _ _ (.bvar _) => true
   | _ => false
 
-/-- Common standard typeclass heads that never denote a domain surface emitter. -/
-private def standardTypeclassHeads : List Name :=
-  [``Repr, ``ToString, ``BEq, ``DecidableEq, ``Inhabited, ``Hashable,
-   ``Ord, ``LT, ``LE, ``Append, ``EmptyCollection, ``LawfulBEq]
-
-private def hasTypeclassReturnHead (ret : Expr) : Bool :=
-  match (peelMData ret).getAppFn with
-  | .const nm _ => standardTypeclassHeads.contains nm
-  | _ => false
-
-/-- Collect every typeclass instance name registered in the `.olean` module entries of modules
-    belonging to `modSet` (works under `loadExts := false`, where `getState` is empty). -/
-private def instanceNamesInModules (env : Environment) (modSet : Std.HashSet String) :
-    Std.HashSet Name :=
-  env.header.moduleNames.toList.zipIdx.foldl (init := {}) fun acc (mn, idx) =>
-    if modSet.contains mn.toString then
-      (Lean.Meta.instanceExtension.ext.getModuleEntries env idx).foldl (init := acc) fun s se =>
-        let entry := match se with | .global e => e | .scoped _ e => e
-        match entry.globalName? with
-        | some nm => s.insert nm
-        | none => s
-    else acc
-
-private def hasInstancePrefix (instSet : Std.HashSet Name) : Name → Bool
-  | .anonymous => false
-  | nm@(.str p _) => instSet.contains nm || hasInstancePrefix instSet p
-  | nm@(.num p _) => instSet.contains nm || hasInstancePrefix instSet p
-
 private def isInstanceDecl (instSet : Std.HashSet Name) (nm : Name) (ret : Expr) : Bool :=
-  hasInstancePrefix instSet nm || hasTypeclassReturnHead ret
+  hasNamePrefixIn instSet nm || hasTypeclassReturnHead ret
 
 private def isRawSurfaceAtom (e : Expr) : Bool :=
   match peelMData e with
@@ -185,11 +97,6 @@ private def moduleSetOf (mods : List NonEmptyText) : Std.HashSet String :=
 private def unionModuleSets (a b : Std.HashSet String) : Std.HashSet String :=
   b.fold (fun s m => s.insert m) a
 
-private def inModuleSet (env : Environment) (mods : Std.HashSet String) (nm : Name) : Bool :=
-  match moduleNameOf env nm with
-  | some mn => mods.contains mn.toString
-  | none => false
-
 /-! ### Local inductive classification: recursive AST/IR types and sum types -/
 
 private def isPropConstHead (env : Environment) (nm : Name) : Bool :=
@@ -199,11 +106,11 @@ private def isPropConstHead (env : Environment) (nm : Name) : Bool :=
     true
   else
     match env.find? nm with
-    | some ci => isPropSort (resultType ci.type)
+    | some ci => isPropSort (returnTypeOf ci.type)
     | none => false
 
 private def isPropFieldDomain (env : Environment) (dom : Expr) : Bool :=
-  let res := peelMData (resultType dom)
+  let res := peelMData (returnTypeOf dom)
   match res.getAppFn with
   | .const nm _ => isPropConstHead env nm
   | .sort .zero => true
@@ -229,11 +136,11 @@ private def ctorDataFieldDomains (env : Environment) (numParams : Nat) (ctorTy :
 private def localTypeInductives (env : Environment) (localSet : Std.HashSet String) :
     Std.HashMap Name InductiveVal :=
   foldConstants env {} fun acc nm ci =>
-    if !inModuleSet env localSet nm || isAuxName nm then acc
+    if !isInModuleSet env localSet nm || isStructuralAuxDecl env nm then acc
     else
       match ci with
       | .inductInfo iv =>
-        if isPropSort (resultType iv.type) then acc
+        if isPropSort (returnTypeOf iv.type) then acc
         else acc.insert nm iv
       | _ => acc
 
@@ -287,36 +194,23 @@ private def firstMatchingParamHead (params : List Expr) (pred : Name → Bool) :
     |seeds| + 1` (exact upper bound, zero `partial`). -/
 private def theoremAnchoredConstants (env : Environment) (localSet : Std.HashSet String) :
     Std.HashSet Name :=
-  let (seeds, localDefCount) :=
-    foldConstants env (({} : Std.HashSet Name), (0 : Nat)) fun (s, cnt) nm ci =>
-      if !inModuleSet env localSet nm then (s, cnt)
+  let seeds :=
+    foldConstants env ({} : Std.HashSet Name) fun s nm ci =>
+      if !isInModuleSet env localSet nm then s
       else
         match ci with
         | .thmInfo tv =>
-          if isAuxName nm then (s, cnt)
+          if isStructuralAuxDecl env nm then s
           else
-            let s' := tv.type.getUsedConstants.foldl (init := s) fun acc c =>
-              if inModuleSet env localSet c then acc.insert c else acc
-            (s', cnt)
-        | .defnInfo _ => (s, cnt + 1)
-        | _ => (s, cnt)
-  let seedList := seeds.toList
-  let rec bfs (rem : Nat) (visited : Std.HashSet Name) : List Name → Std.HashSet Name
-    | [] => visited
-    | cur :: queue =>
-      match rem with
-      | 0 => visited
-      | r + 1 =>
-        match env.find? cur with
-        | some (.defnInfo dv) =>
-          let (visited', queue') :=
-            dv.value.getUsedConstants.foldl (init := (visited, queue)) fun (vis, q) c =>
-              if !vis.contains c && inModuleSet env localSet c then
-                (vis.insert c, c :: q)
-              else (vis, q)
-          bfs r visited' queue'
-        | _ => bfs r visited queue
-  bfs (localDefCount + seedList.length + 1) seeds seedList
+            tv.type.getUsedConstants.foldl (init := s) fun acc c =>
+              if isInModuleSet env localSet c then acc.insert c else acc
+        | _ => s
+  collectReachable (envConstMap env)
+    (fun _ ci =>
+      match ci with
+      | .defnInfo dv => dv.value.getUsedConstants.toList.filter (isInModuleSet env localSet)
+      | _ => [])
+    seeds.toList
 
 /-! ### Reference collection (Detector 2) -/
 
@@ -329,16 +223,16 @@ private def theoremAnchoredConstants (env : Environment) (localSet : Std.HashSet
 private def externallyReferencedConstants (env : Environment) (scanSet : Std.HashSet String) :
     Std.HashSet Name :=
   foldConstants env {} fun refs caller ci =>
-    if !inModuleSet env scanSet caller then refs
+    if !isInModuleSet env scanSet caller then refs
     else
       match ci with
       | .thmInfo _ =>
-        if isAuxName caller then refs
+        if isStructuralAuxDecl env caller then refs
         else
           ci.getUsedConstantsAsSet.foldl (init := refs) fun acc c =>
             if c == caller then acc else acc.insert c
       | .defnInfo dv =>
-        if !isAuxName caller then
+        if !isStructuralAuxDecl env caller then
           ci.getUsedConstantsAsSet.foldl (init := refs) fun acc c =>
             if c == caller then acc else acc.insert c
         else
@@ -347,7 +241,7 @@ private def externallyReferencedConstants (env : Environment) (scanSet : Std.Has
             if c == caller || (userName c).isPrefixOf callerU then acc
             else acc.insert c
       | .opaqueInfo _ | .axiomInfo _ | .inductInfo _ | .ctorInfo _ =>
-        if isAuxName caller then refs
+        if isStructuralAuxDecl env caller then refs
         else
           ci.getUsedConstantsAsSet.foldl (init := refs) fun acc c =>
             if c == caller then acc else acc.insert c
@@ -364,6 +258,37 @@ private def findingLess (a b : SurfaceFinding) : Bool :=
   (a.declName.raw == b.declName.raw &&
     (a.astTypeName.raw < b.astTypeName.raw ||
       (a.astTypeName.raw == b.astTypeName.raw && findingKindRank a.kind < findingKindRank b.kind)))
+
+private def collectSurfaceFindings
+    (env : Environment)
+    (targetSet : Std.HashSet String)
+    (paramTypes : Std.HashSet Name)
+    (skipDecls : Std.HashSet Name)
+    (kind : SurfaceFindingKind)
+    (detailFallback : String)
+    (mkDetail : Name → String)
+    (hFallback : detailFallback ≠ "" := by decide) : List SurfaceFinding :=
+  let instSet := collectInstanceSet env targetSet
+  let findings := foldConstants env ([] : List SurfaceFinding) fun acc nm ci =>
+    if !isInModuleSet env targetSet nm || isPrivateName nm || isStructuralAuxDecl env nm then acc
+    else
+      match ci with
+      | .defnInfo dv =>
+        let (params, ret) := peelForallParams dv.type
+        if isPropSort ret || isInstanceDecl instSet nm ret || isFieldProjection dv.value then acc
+        else if !isSurfaceReturnType ret then acc
+        else
+          match firstMatchingParamHead params (paramTypes.contains ·) with
+          | none => acc
+          | some ty =>
+            if skipDecls.contains nm then acc
+            else
+              { kind        := kind
+                declName    := NonEmptyText.ofOr "<decl>:" nm.toString
+                astTypeName := NonEmptyText.ofOr "<type>:" ty.toString
+                detail      := NonEmptyText.ofOr detailFallback (mkDetail ty) hFallback } :: acc
+      | _ => acc
+  (findings.toArray.qsort findingLess).toList
 
 /-! ### Public Detectors -/
 
@@ -390,35 +315,11 @@ def checkUnanchoredEmitters
   if targetSet.isEmpty then []
   else
   let localSet := unionModuleSets (moduleSetOf allLocalModules) domainSet
-  let localInds := localTypeInductives env localSet
-  let depGraph := localInductiveDepGraph env localInds
-  let astTypes := recursiveAstTypeSet depGraph
-  let instSet := instanceNamesInModules env targetSet
+  let astTypes := recursiveAstTypeSet (localInductiveDepGraph env (localTypeInductives env localSet))
   let anchored := theoremAnchoredConstants env localSet
-  let findings := foldConstants env ([] : List SurfaceFinding) fun acc nm ci =>
-    if !inModuleSet env targetSet nm || isPrivateName nm || isAuxName nm then acc
-    else
-      match ci with
-      | .defnInfo dv =>
-        let (params, ret) := peelForallParams dv.type
-        if isPropSort ret || isInstanceDecl instSet nm ret || isFieldProjection dv.value then acc
-        else if !isSurfaceReturnType ret then acc
-        else
-          match firstMatchingParamHead params (astTypes.contains ·) with
-          | none => acc
-          | some astTy =>
-            if anchored.contains nm then acc
-            else
-              let finding : SurfaceFinding := {
-                kind        := .unanchoredEmitter
-                declName    := toNonEmpty "<decl>:" nm.toString
-                astTypeName := toNonEmpty "<type>:" astTy.toString
-                detail      := toNonEmpty "unanchored emitter: "
-                  s!"surface emitter over recursive AST/IR type '{astTy}' has no anchoring kernel theorem in local modules (prove a property mentioning it or a wrapper, or declare its module in anchoredEmitterModules)"
-              }
-              finding :: acc
-      | _ => acc
-  (findings.toArray.qsort findingLess).toList
+  collectSurfaceFindings env targetSet astTypes anchored .unanchoredEmitter "unanchored emitter: "
+    fun astTy =>
+      s!"surface emitter over recursive AST/IR type '{astTy}' has no anchoring kernel theorem in local modules (prove a property mentioning it or a wrapper, or declare its module in anchoredEmitterModules)"
 
 /-- **Detector 2 (`deadParallelSurface`):**
     Flags any non-private, non-instance, non-auxiliary `defnInfo` declaration `d` in
@@ -438,34 +339,12 @@ def checkDeadParallelSurfaces
   let domainSet := moduleSetOf domainPureModules
   let localSet := unionModuleSets (moduleSetOf allLocalModules) domainSet
   let scanSet := unionModuleSets localSet (moduleSetOf entryAndProofModules)
-  let localInds := localTypeInductives env localSet
-  let sumTypes : Std.HashSet Name := localInds.fold (init := {}) fun s nm iv =>
-    if iv.ctors.length ≥ 2 then s.insert nm else s
-  let instSet := instanceNamesInModules env domainSet
+  let sumTypes : Std.HashSet Name :=
+    (localTypeInductives env localSet).fold (init := {}) fun s nm iv =>
+      if iv.ctors.length ≥ 2 then s.insert nm else s
   let referenced := externallyReferencedConstants env scanSet
-  let findings := foldConstants env ([] : List SurfaceFinding) fun acc nm ci =>
-    if !inModuleSet env domainSet nm || isPrivateName nm || isAuxName nm then acc
-    else
-      match ci with
-      | .defnInfo dv =>
-        let (params, ret) := peelForallParams dv.type
-        if isPropSort ret || isInstanceDecl instSet nm ret || isFieldProjection dv.value then acc
-        else if !isSurfaceReturnType ret then acc
-        else
-          match firstMatchingParamHead params (sumTypes.contains ·) with
-          | none => acc
-          | some sumTy =>
-            if referenced.contains nm then acc
-            else
-              let finding : SurfaceFinding := {
-                kind        := .deadParallelSurface
-                declName    := toNonEmpty "<decl>:" nm.toString
-                astTypeName := toNonEmpty "<type>:" sumTy.toString
-                detail      := toNonEmpty "dead parallel surface: "
-                  s!"surface table over multi-constructor inductive '{sumTy}' has zero callers or theorem references anywhere in local, shell, executable, or test modules"
-              }
-              finding :: acc
-      | _ => acc
-  (findings.toArray.qsort findingLess).toList
+  collectSurfaceFindings env domainSet sumTypes referenced .deadParallelSurface "dead parallel surface: "
+    fun sumTy =>
+      s!"surface table over multi-constructor inductive '{sumTy}' has zero callers or theorem references anywhere in local, shell, executable, or test modules"
 
 end AspergillusV2.SurfaceDoctrine

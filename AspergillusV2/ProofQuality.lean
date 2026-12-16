@@ -1,5 +1,6 @@
 import Lean
 import AspergillusV2.Types.Values
+import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 
 /-!
@@ -28,59 +29,24 @@ namespace AspergillusV2.ProofQuality
 
 open Lean
 open AspergillusV2.Types.Values
+open AspergillusV2.KernelEnv
 open AspergillusV2.TypeDoctrine
 
 /-! ### Naming, module attribution, and auxiliary-declaration filtering -/
 
-private def userName (nm : Name) : Name :=
-  match privateToUserName? nm with
-  | some u => u
-  | none => nm
-
 private def mkViolation (tag : ViolationTag) (nm : Name) (detail : String) : ViolationKind :=
   mkViol tag (userName nm).toString detail
 
-/-- `s` is `pre` followed by decimal digits and `_` separators (`eq_1`, `match_2`, `match_1_1`, `proof_3`). -/
-private def isNumberedAux (pre s : String) : Bool :=
-  let rest := s.toList.drop pre.length
-  s.startsWith pre && !rest.isEmpty && rest.all fun c => c.isDigit || c == '_'
-
-private def auxExactComponents : List String :=
-  ["eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases", "below", "ibelow",
-   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "ctorIdx",
-   "toCtorIdx", "ctorElim", "ctorElimType", "mutual", "unary", "redArg", "boxed"]
-
-private def auxComponent (c : String) : Bool :=
-  c.startsWith "_" || c.endsWith "ctorIdx" || isNumberedAux "eq_" c || isNumberedAux "proof_" c || isNumberedAux "match_" c ||
-  isNumberedAux "sizeOf_" c || isNumberedAux "brecOn_" c || isNumberedAux "below_" c ||
-  isNumberedAux "binductionOn_" c || isNumberedAux "ibelow_" c || auxExactComponents.contains c
-
-private def hasAuxComponent : Name → Bool
-  | .anonymous => false
-  | .num _ _ => true
-  | .str p s => auxComponent s || hasAuxComponent p
-
-/-- Compiler- or deriving-generated declaration names (after private-prefix removal). -/
-private def isAuxName (nm : Name) : Bool :=
-  let u := userName nm
-  u.hasMacroScopes || hasAuxComponent u
-
-private def lastComponent : Name → String
-  | .str _ s => s
-  | _ => ""
-
-/-- One inspected declaration together with its defining module. -/
-private structure Candidate where
+/-- Shared declaration identity header (name and defining module). -/
+private structure DeclHeader where
   name   : Name
-  info   : ConstantInfo
   module : Name
 
-/-! ### Structural `Expr` helpers -/
+/-- One inspected declaration together with its defining module. -/
+private structure Candidate extends DeclHeader where
+  info : ConstantInfo
 
-private def stripLams : Expr → Expr
-  | .lam _ _ b _ => stripLams b
-  | .mdata _ b => stripLams b
-  | e => e
+/-! ### Structural `Expr` helpers -/
 
 private def appArgsOf (nm : Name) (e : Expr) : Option (List Expr) :=
   match e.getAppFn with
@@ -188,7 +154,7 @@ private def reexportViolations (env : Environment) (d : Candidate) : List Violat
     match (peelProofWrappers (stripLams tv.value)).getAppFn with
     | .const c _ =>
       -- `True.intro`/`trivial` prove the unit proposition: restating `True` is not a re-export.
-      if c == d.name || isAuxName c || c == ``True.intro || c == ``trivial then []
+      if c == d.name || isStructuralAuxDecl env c || c == ``True.intro || c == ``trivial then []
       else
         match env.find? c with
         | some (.thmInfo other) =>
@@ -241,7 +207,7 @@ private def eliminationAlternatives (env : Environment) (e : Expr) : List Expr :
     | some info =>
       (args.drop (info.numParams + 1 + info.numDiscrs)).take info.numAlts
     | none =>
-      if isCasesOnRecursor env nm || lastComponent nm == "casesOn" || lastComponent nm == "casesAuxOn" then
+      if isCasesOnRecursor env nm || lastNameComponent nm == "casesOn" || lastNameComponent nm == "casesAuxOn" then
         match env.find? nm.getPrefix with
         | some (.inductInfo iv) =>
           (args.drop (iv.numParams + 1 + iv.numIndices + 1)).take iv.ctors.length
@@ -337,7 +303,7 @@ private def appliedFunctionConditions (env : Environment) (concl : Expr) : List 
   (appNodes concl).flatMap fun app =>
     match app.getAppFn with
     | .const c lvls =>
-      if isAuxName c then []
+      if isStructuralAuxDecl env c then []
       else
         match env.find? c with
         | some (.defnInfo dv) =>
@@ -375,13 +341,13 @@ private def negationViolations (env : Environment) (d : Candidate) : List Violat
 /-! ### Class 5: `rawScalarIfChain` (`docs/writing-proofs.md` §1.3) -/
 
 private def isInstanceName (nm : Name) : Bool :=
-  (lastComponent (userName nm)).startsWith "inst"
+  (lastNameComponent (userName nm)).startsWith "inst"
 
 /-- The value of `dv` plus the values of its compiler-generated recursion helpers (`name._f`,
     `name._unary`, ...), where structural and well-founded recursion keep the user-written body. -/
 private def definitionBodies (env : Environment) (nm : Name) (dv : DefinitionVal) : List Expr :=
   dv.value :: (dv.value.getUsedConstants.toList.filterMap fun c =>
-    if c.getPrefix == nm && isAuxName c then
+    if c.getPrefix == nm && isStructuralAuxDecl env c then
       match env.find? c with
       | some (.defnInfo hv) => if hv.safety == .safe then some hv.value else none
       | _ => none
@@ -401,19 +367,14 @@ private def scalarChainViolations (env : Environment) (d : Candidate) : List Vio
 
 /-! ### Class 6: `anonymousNestedConjProp` (`docs/writing-proofs.md` §1.4) -/
 
-private def resultType : Expr → Expr
-  | .forallE _ _ b _ => resultType b
-  | .mdata _ b => resultType b
-  | e => e
-
 private def isRecursorConst (nm : Name) : Bool :=
-  let l := lastComponent nm
+  let l := lastNameComponent nm
   l == "brecOn" || l == "binductionOn" || l == "rec" || nm == ``WellFounded.fix
 
 private def conjViolations (env : Environment) (d : Candidate) : List ViolationKind :=
   match d.info with
   | .defnInfo dv =>
-    let isProp := match resultType dv.type with
+    let isProp := match returnTypeOf dv.type with
       | .sort .zero => true
       | _ => false
     let bodies := definitionBodies env d.name dv
@@ -481,13 +442,8 @@ private def isMatcherOrElimConst (env : Environment) (c : Name) : Bool :=
   isRecursorConst c ||
   (matcherInfoOf env c).isSome ||
   isCasesOnRecursor env c ||
-  lastComponent c == "casesOn" ||
-  lastComponent c == "casesAuxOn"
-
-private def hasForallBinder : Expr → Bool
-  | .forallE .. => true
-  | .mdata _ b => hasForallBinder b
-  | _ => false
+  lastNameComponent c == "casesOn" ||
+  lastNameComponent c == "casesAuxOn"
 
 /-- `d` is a public, non-instance, computational (`¬ Prop`) `def` taking at least one argument
     whose elaborated body uses recursion or inductive pattern-matching. -/
@@ -496,7 +452,7 @@ private def isRecOrMatchCompDef (env : Environment) (d : Candidate) : Bool :=
   else
     match d.info with
     | .defnInfo dv =>
-      let isProp := match resultType dv.type with
+      let isProp := match returnTypeOf dv.type with
         | .sort .zero => true
         | _ => false
       if isProp || !hasForallBinder dv.type then false
@@ -542,10 +498,8 @@ private def missingApiViolations (env : Environment) (ds : List Candidate) : Lis
 
 /-! ### Class 4: `duplicatedPrivateHelperLemma` (`docs/writing-proofs.md` §3.4) -/
 
-private structure PrivateTheorem where
-  name   : Name
-  module : Name
-  type   : Expr
+private structure PrivateTheorem extends DeclHeader where
+  type : Expr
 
 private def normalizePrivateNames (e : Expr) : Expr :=
   e.replace fun
@@ -577,7 +531,10 @@ private def inspectedCandidates (env : Environment) (pureMods : List NonEmptyTex
   let modSet : Std.HashSet String := pureMods.foldl (fun s m => s.insert m.raw) {}
   let step (acc : List Candidate) (nm : Name) (ci : ConstantInfo) : List Candidate :=
     match moduleNameOf env nm with
-    | some mn => if modSet.contains mn.toString && !isAuxName nm then ⟨nm, ci, mn⟩ :: acc else acc
+    | some mn =>
+      if modSet.contains mn.toString && !isStructuralAuxDecl env nm then
+        { name := nm, module := mn, info := ci } :: acc
+      else acc
     | none => acc
   foldConstants env [] step
 

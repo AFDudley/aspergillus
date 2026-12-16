@@ -67,24 +67,13 @@ inductive Counterexample where
       demonstrated on a real `Lean.Environment` against the pure checker instead. -/
   | environmentOnly (why : String) (probe : IO (List ViolationKind))
 
-private def one (label : String) (e : FileEdit) : MutationPatch :=
-  { label, edits := NonEmpty.singleton e }
+private def patch (label : String) (e : FileEdit) (rest : List FileEdit := [])
+    (needsBuild : Bool := true) (requiredErrorSubstrings : List String := []) : MutationPatch :=
+  { label, edits := ⟨e, rest⟩, needsBuild, requiredErrorSubstrings }
 
-private def oneNoBuild (label : String) (e : FileEdit)
+private def patchNoBuild (label : String) (e : FileEdit)
     (requiredErrorSubstrings : List String := []) : MutationPatch :=
-  { label, edits := NonEmpty.singleton e, needsBuild := false, requiredErrorSubstrings }
-
-private def two (label : String) (e1 e2 : FileEdit) : MutationPatch :=
-  { label, edits := ⟨e1, [e2]⟩ }
-
-private def three (label : String) (e1 e2 e3 : FileEdit) : MutationPatch :=
-  { label, edits := ⟨e1, [e2, e3]⟩ }
-
-private def four (label : String) (e1 e2 e3 e4 : FileEdit) : MutationPatch :=
-  { label, edits := ⟨e1, [e2, e3, e4]⟩ }
-
-private def five (label : String) (e1 e2 e3 e4 e5 : FileEdit) : MutationPatch :=
-  { label, edits := ⟨e1, [e2, e3, e4, e5]⟩ }
+  patch label e [] false requiredErrorSubstrings
 
 private def domainFile : String := "FixtureDomain.lean"
 private def inspectFile : String := "FixtureInspect.lean"
@@ -92,9 +81,49 @@ private def mainFile : String := "FixtureMain.lean"
 private def lakefile : String := "lakefile.toml"
 private def valuesFile : String := "FixtureDomain/Types/Values.lean"
 
+private def soundCheckerCertSrc : String :=
+  "structure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
+  "  sound : ∀ x, check x = [] → Spec x\n\n"
+
+private def externalToolRunTrueSrc (ns : String) : String :=
+  s!"namespace {ns}\n\n" ++
+  "def runTrue : IO UInt32 := do\n" ++
+  "  let out ← IO.Process.output { cmd := \"true\" }\n" ++
+  "  pure out.exitCode\n\n" ++
+  s!"end {ns}\n"
+
+private def mkStrictLakefile (pkgName : String) (defaultTargets : List String)
+    (testDriver : String) (exophialEntries : List (String × String))
+    (libs : List String) (exes : List (String × String)) : String :=
+  let quoted (xs : List String) := ", ".intercalate (xs.map fun s => s!"\"{s}\"")
+  let exoLines := exophialEntries.map fun (k, v) => s!"{k} = {v}"
+  let libBlocks := libs.map fun l => s!"[[lean_lib]]\nname = \"{l}\""
+  let exeBlocks := exes.map fun (n, r) => s!"[[lean_exe]]\nname = \"{n}\"\nroot = \"{r}\""
+  String.intercalate "\n\n" ([
+    s!"name = \"{pkgName}\"\ndefaultTargets = [{quoted defaultTargets}]\ntestDriver = \"{testDriver}\"\nenableArtifactCache = true\nrestoreAllArtifacts = true",
+    "[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\nwarningAsError = true",
+    "[exophial]\n" ++ String.intercalate "\n" exoLines
+  ] ++ libBlocks ++ exeBlocks) ++ "\n"
+
 private def lakefileEdit (needle replacement : String) : MutationPatch :=
-  one s!"lakefile.toml: {needle.replace "\n" "\\n"} → {replacement.replace "\n" "\\n"}"
+  patch s!"lakefile.toml: {needle.replace "\n" "\\n"} → {replacement.replace "\n" "\\n"}"
     (.replace lakefile needle replacement)
+
+private def compileLeanFiles (ops : HarnessOps) (dir : System.FilePath)
+    (files : List (String × String)) (extraLeanArgs : Array String := #[]) :
+    IO (Except String System.FilePath) := do
+  let sysroot ← Lean.findSysroot
+  let leanBin := sysroot / "bin" / "lean"
+  for (modName, src) in files do
+    let srcPath := dir / s!"{modName}.lean"
+    let oleanPath := dir / s!"{modName}.olean"
+    IO.FS.writeFile srcPath src
+    let out ← ops.runCmd leanBin
+      (extraLeanArgs ++ #["-R", dir.toString, "-o", oleanPath.toString, srcPath.toString])
+      dir #[("LEAN_PATH", some dir.toString)]
+    if out.exitCode != 0 then
+      return .error s!"compiling {srcPath} failed (exit {out.exitCode})\nstdout: {out.stdout}\nstderr: {out.stderr}"
+  return .ok sysroot
 
 /-- `unresolvedConstant` fires only when a pure module named by the build graph is absent from the
     imported `Lean.Environment` header, or an environment walk exhausts its
@@ -109,14 +138,12 @@ private def ghostModuleProbe : IO (List ViolationKind) := do
   let strict (k v : String) (hk : k ≠ "" := by decide) (hv : v ≠ "" := by decide) : DecodedLeanOption :=
     { key := NonEmptyText.ofLiteral k hk, value := NonEmptyText.ofLiteral v hv }
   let lib : LibTargetSnapshot :=
-    { name := NonEmptyText.ofLiteral "Ghost", roots := [ghost], modules := [ghost]
-      leanOptions := [], moreLeanArgs := [], weakLeanArgs := [] }
+    { name := NonEmptyText.ofLiteral "Ghost", roots := [ghost], modules := [ghost] }
   let snap : BuildGraphSnapshot :=
     { packageName := .unnamed, defaultTargets := [], testDriver := .unnamed
-      inspectionLib := .unnamed, shellLib := .unnamed
-      pkgLeanOptions := [strict "autoImplicit" "false", strict "relaxedAutoImplicit" "false",
-                         strict "warningAsError" "true"]
-      pkgMoreLeanArgs := [], pkgWeakLeanArgs := [], libs := [lib], exes := [] }
+      buildConfig := { leanOptions := [strict "autoImplicit" "false", strict "relaxedAutoImplicit" "false",
+                                       strict "warningAsError" "true"] }
+      libs := [lib], exes := [] }
   pure (analyzeBuildGraphFromEnv snap env {}).violations
 
 /-- With `warningAsError = true` and `-Dwarn.sorry=false` / `set_option warn.sorry false` both
@@ -131,37 +158,23 @@ private def sorryOleanProbe (ops : HarnessOps) : IO (List ViolationKind) := do
   let dir : System.FilePath := s!"/tmp/aspergillus-sorry-probe-{nonce}"
   IO.FS.createDirAll dir
   try
-    let sysroot ← Lean.findSysroot
-    let leanBin := sysroot / "bin" / "lean"
-    let depSrc := dir / "DepSorry.lean"
-    let pureSrc := dir / "PureUsesSorry.lean"
-    let shellSrc := dir / "ShellUsesSorry.lean"
-    let sorryCertSrc := dir / "SorryCertFallback.lean"
-    IO.FS.writeFile depSrc "theorem depSorry : False := sorryAx False false\n"
-    IO.FS.writeFile pureSrc "import DepSorry\ntheorem pureViaDep : False := depSorry\n"
-    IO.FS.writeFile shellSrc "import DepSorry\ndef shellViaDep : False := depSorry\n"
-    IO.FS.writeFile sorryCertSrc (
-      "import DepSorry\n\n" ++
-      "structure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-      "  sound : ∀ x, check x = [] → Spec x\n\n" ++
-      "def directSorryChecked (o : Option Nat) : List String :=\n" ++
-      "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
-      "theorem directSorryCert : SoundCheckerCert (Option Nat) directSorryChecked (fun o => o.getD 0 ≠ 0) :=\n" ++
-      "  sorryAx _ false\n\n" ++
-      "def transitiveSorryChecked (o : Option Nat) : List String :=\n" ++
-      "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
-      "theorem transitiveSorryCert : SoundCheckerCert (Option Nat) transitiveSorryChecked (fun o => o.getD 0 ≠ 0) :=\n" ++
-      "  False.elim depSorry\n")
-    let compile (src outOlean : System.FilePath) : IO Unit := do
-      let out ← ops.runCmd leanBin
-        #["-DwarningAsError=false", "-R", dir.toString, "-o", outOlean.toString, src.toString]
-        dir #[("LEAN_PATH", some dir.toString)]
-      if out.exitCode != 0 then
-        throw (IO.userError s!"sorryOleanProbe compile failed: {out.stderr}\n{out.stdout}")
-    compile depSrc (dir / "DepSorry.olean")
-    compile pureSrc (dir / "PureUsesSorry.olean")
-    compile shellSrc (dir / "ShellUsesSorry.olean")
-    compile sorryCertSrc (dir / "SorryCertFallback.olean")
+    let files : List (String × String) := [
+      ("DepSorry", "theorem depSorry : False := sorryAx False false\n"),
+      ("PureUsesSorry", "import DepSorry\ntheorem pureViaDep : False := depSorry\n"),
+      ("ShellUsesSorry", "import DepSorry\ndef shellViaDep : False := depSorry\n"),
+      ("SorryCertFallback",
+        "import DepSorry\n\n" ++ soundCheckerCertSrc ++
+        "def directSorryChecked (o : Option Nat) : List String :=\n" ++
+        "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+        "theorem directSorryCert : SoundCheckerCert (Option Nat) directSorryChecked (fun o => o.getD 0 ≠ 0) :=\n" ++
+        "  sorryAx _ false\n\n" ++
+        "def transitiveSorryChecked (o : Option Nat) : List String :=\n" ++
+        "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+        "theorem transitiveSorryCert : SoundCheckerCert (Option Nat) transitiveSorryChecked (fun o => o.getD 0 ≠ 0) :=\n" ++
+        "  False.elim depSorry\n")]
+    let sysroot ← match ← compileLeanFiles ops dir files #["-DwarningAsError=false"] with
+      | .ok s => pure s
+      | .error e => throw (IO.userError s!"sorryOleanProbe: {e}")
     Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
     let env ← Lean.importModules
       #[{ module := `PureUsesSorry }, { module := `ShellUsesSorry }, { module := `SorryCertFallback }] {}
@@ -200,158 +213,158 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
     let evilDepToml (pkgName libName rootMod : String) : String :=
       s!"name = \"{pkgName}\"\n\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\nwarningAsError = true\n\n[[lean_lib]]\nname = \"{libName}\"\nroots = [\"{rootMod}\"]\n"
     .binary ⟨
-      one "unsafe def" (.append domainFile "\nunsafe def unsafeZero : Nat := 0\n"),
-      [ one "partial def in pure core"
+      patch "unsafe def" (.append domainFile "\nunsafe def unsafeZero : Nat := 0\n"),
+      [ patch "partial def in pure core"
           (.append domainFile "\npartial def loopNat (n : Nat) : Nat := loopNat n\n"),
-        one "private partial def in pure core"
+        patch "private partial def in pure core"
           (.append domainFile "\nprivate partial def privLoop (n : Nat) : Nat := privLoop n\n"),
-        one "bodyless opaque stub in pure core"
+        patch "bodyless opaque stub in pure core"
           (.append domainFile "\nopaque opaqueStub : Nat\n"),
-        one "partial def in production exe"
+        patch "partial def in production exe"
           (.append mainFile "\npartial def exeLoop (n : Nat) : Nat := exeLoop n\n"),
-        one "unauthorized opaque in production exe"
+        patch "unauthorized opaque in production exe"
           (.append mainFile "\nopaque exeOpaque : Nat\n"),
-        one "@[extern]"
+        patch "@[extern]"
           (.append domainFile "\n@[extern \"lean_nat_add\"]\ndef externAdd (a b : Nat) : Nat := a + b\n"),
-        one "@[implemented_by]"
+        patch "@[implemented_by]"
           (.append domainFile "\ndef implZero : Nat := 0\n\n@[implemented_by implZero]\ndef implTarget : Nat := 1\n"),
-        one "unsafe def in production exe" (.append mainFile "\nunsafe def unsafeZero : Nat := 0\n"),
-        one "local @[csimp] in pure core" (.append domainFile csimp),
-        two "local @[csimp] in production shell"
+        patch "unsafe def in production exe" (.append mainFile "\nunsafe def unsafeZero : Nat := 0\n"),
+        patch "local @[csimp] in pure core" (.append domainFile csimp),
+        patch "local @[csimp] in production shell"
           (.write "FixtureShell/Csimp.lean" (
             "def csimpSlow : IO Unit := pure ()\n\ndef csimpFast : IO Unit := pure ()\n\n" ++
             "@[csimp]\nprivate theorem csimpSlow_eq_csimpFast : @csimpSlow = @csimpFast := rfl\n"))
-          (.prepend "FixtureShell.lean" "import FixtureShell.Csimp\n"),
-        five "Std.Data.Evil path-dep smuggling (provenance defeats prefix heuristic)"
+          [ (.prepend "FixtureShell.lean" "import FixtureShell.Csimp\n") ],
+        patch "Std.Data.Evil path-dep smuggling (provenance defeats prefix heuristic)"
           (.append ".gitignore" "evil_std/\n")
-          (.write "evil_std/lakefile.toml" (evilDepToml "evilstd" "EvilStd" "Std.Data.Evil"))
-          (.write "evil_std/Std/Data/Evil.lean" "unsafe def evilVal : Nat := 0\n")
-          (.append lakefile "\n[[require]]\nname = \"evilstd\"\npath = \"evil_std\"\n")
-          (.prepend domainFile "import Std.Data.Evil\n"),
-        five "Batteries.Evil path-dep smuggling (provenance defeats prefix heuristic)"
+          [ (.write "evil_std/lakefile.toml" (evilDepToml "evilstd" "EvilStd" "Std.Data.Evil")),
+            (.write "evil_std/Std/Data/Evil.lean" "unsafe def evilVal : Nat := 0\n"),
+            (.append lakefile "\n[[require]]\nname = \"evilstd\"\npath = \"evil_std\"\n"),
+            (.prepend domainFile "import Std.Data.Evil\n") ],
+        patch "Batteries.Evil path-dep smuggling (provenance defeats prefix heuristic)"
           (.append ".gitignore" "evil_bat/\n")
-          (.write "evil_bat/lakefile.toml" (evilDepToml "evilbat" "EvilBat" "Batteries.Evil"))
-          (.write "evil_bat/Batteries/Evil.lean" "unsafe def evilVal : Nat := 0\n")
-          (.append lakefile "\n[[require]]\nname = \"evilbat\"\npath = \"evil_bat\"\n")
-          (.prepend domainFile "import Batteries.Evil\n"),
-        one "noncomputable computational def in pure core (A8)"
+          [ (.write "evil_bat/lakefile.toml" (evilDepToml "evilbat" "EvilBat" "Batteries.Evil")),
+            (.write "evil_bat/Batteries/Evil.lean" "unsafe def evilVal : Nat := 0\n"),
+            (.append lakefile "\n[[require]]\nname = \"evilbat\"\npath = \"evil_bat\"\n"),
+            (.prepend domainFile "import Batteries.Evil\n") ],
+        patch "noncomputable computational def in pure core (A8)"
           (.append domainFile "\nnoncomputable def ncNat : Nat := Classical.choose (⟨0, rfl⟩ : ∃ n : Nat, n = 0)\n"),
-        one "partial_fixpoint in pure core (A8)"
+        patch "partial_fixpoint in pure core (A8)"
           (.append domainFile "\ndef fixLoop (n : Nat) : Option Nat := fixLoop (n + 1)\npartial_fixpoint\n"),
-        one "partial_fixpoint in production exe (A8)"
+        patch "partial_fixpoint in production exe (A8)"
           (.append mainFile "\ndef exeFixLoop (n : Nat) : Option Nat := exeFixLoop (n + 1)\npartial_fixpoint\n"),
-        one "proved CoreObligation target that is noncomputable is still refused (unsafeInPureCore)"
+        patch "proved CoreObligation target that is noncomputable is still refused (unsafeInPureCore)"
           (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "noncomputable def provedNcCheck (_ : Nat) : List String :=\n" ++
             "  let _ : Nat := Classical.choose (⟨0, rfl⟩ : ∃ n : Nat, n = 0)\n" ++
             "  [\"refused\"]\n\n" ++
             "theorem provedNcCert : SoundCheckerCert Nat provedNcCheck (fun n => n = 0) where\n" ++
             "  sound _ h := by simp [provedNcCheck] at h\n")) ]⟩
   | .nonStandardAxiom => .binary ⟨
-      one "custom axiom in pure core" (.append domainFile "\naxiom customAxiom : False\n"),
-      [ one "native_decide (Lean.ofReduceBool) in pure core"
+      patch "custom axiom in pure core" (.append domainFile "\naxiom customAxiom : False\n"),
+      [ patch "native_decide (Lean.ofReduceBool) in pure core"
           (.append domainFile "\ntheorem nativeFact : 2 + 2 = 4 := by native_decide\n"),
-        one "custom axiom in production exe" (.append mainFile "\naxiom exeAxiom : False\n") ]⟩
+        patch "custom axiom in production exe" (.append mainFile "\naxiom exeAxiom : False\n") ]⟩
   | .ioInPureCore => .binary ⟨
-      one "IO action" (.append domainFile "\ndef ioAction : IO Unit := pure ()\n"),
-      [ one "BaseIO action"
+      patch "IO action" (.append domainFile "\ndef ioAction : IO Unit := pure ()\n"),
+      [ patch "BaseIO action"
           (.append domainFile "\ndef baseAction : BaseIO Unit := pure ()\n"),
-        one "EIO action in inspection lib"
+        patch "EIO action in inspection lib"
           (.append inspectFile "\ndef eioAction : EIO String Nat := pure 1\n"),
-        one "Task.spawn in pure core"
+        patch "Task.spawn in pure core"
           (.append domainFile "\ndef spawnTask : Task Nat := Task.spawn (fun _ => 1)\n"),
-        one "proved CoreObligation target using Task.spawn is still refused (ioInPureCore)"
+        patch "proved CoreObligation target using Task.spawn is still refused (ioInPureCore)"
           (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "def provedTaskCheck (_ : Nat) : List String :=\n" ++
             "  let _ : Task Nat := Task.spawn (fun _ => 1)\n" ++
             "  [\"refused\"]\n\n" ++
             "theorem provedTaskCert : SoundCheckerCert Nat provedTaskCheck (fun n => n = 0) where\n" ++
             "  sound _ h := by simp [provedTaskCheck] at h\n")) ]⟩
   | .jsonInPureCore => .binary ⟨
-      two "Lean.Json constant in inspection lib"
+      patch "Lean.Json constant in inspection lib"
         (.prepend inspectFile "import Lean.Data.Json\n")
-        (.append inspectFile "\ndef jsonNull : Lean.Json := Lean.Json.null\n"),
-      [ two "Lean.toJson in inspection lib"
+        [ (.append inspectFile "\ndef jsonNull : Lean.Json := Lean.Json.null\n") ],
+      [ patch "Lean.toJson in inspection lib"
           (.prepend inspectFile "import Lean.Data.Json\n")
-          (.append inspectFile "\ndef jsonNum : Lean.Json := Lean.toJson (1 : Nat)\n") ]⟩
+          [ (.append inspectFile "\ndef jsonNum : Lean.Json := Lean.toJson (1 : Nat)\n") ] ]⟩
   | .rawPrimitiveInDomainType => .binary ⟨
-      one "Nat field" (.append domainFile "\nstructure RawNat where\n  n : Nat\n"),
-      [ one "String constructor argument"
+      patch "Nat field" (.append domainFile "\nstructure RawNat where\n  n : Nat\n"),
+      [ patch "String constructor argument"
           (.append domainFile "\ninductive RawStr where\n  | mk (s : String)\n"),
-        one "Option field"
+        patch "Option field"
           (.append domainFile "\nstructure RawOpt where\n  o : Option FixtureDomain.Color\n"),
-        one "Bool field in inspection lib" (.append inspectFile "\nstructure RawBool where\n  b : Bool\n"),
-        one "Float32 field" (.append domainFile "\nstructure RawF32 where\n  f : Float32\n"),
-        one "ByteArray field" (.append domainFile "\nstructure RawBytes where\n  bytes : ByteArray\n"),
-        one "FloatArray field" (.append domainFile "\nstructure RawFloats where\n  xs : FloatArray\n"),
-        one "String.Pos.Raw field" (.append domainFile "\nstructure RawPos where\n  pos : String.Pos.Raw\n"),
-        one "value parameter of a structure" (.append domainFile "\nstructure Indexed (n : Nat) where\n  u : Unit\n"),
-        one "value index of an inductive family"
+        patch "Bool field in inspection lib" (.append inspectFile "\nstructure RawBool where\n  b : Bool\n"),
+        patch "Float32 field" (.append domainFile "\nstructure RawF32 where\n  f : Float32\n"),
+        patch "ByteArray field" (.append domainFile "\nstructure RawBytes where\n  bytes : ByteArray\n"),
+        patch "FloatArray field" (.append domainFile "\nstructure RawFloats where\n  xs : FloatArray\n"),
+        patch "String.Pos.Raw field" (.append domainFile "\nstructure RawPos where\n  pos : String.Pos.Raw\n"),
+        patch "value parameter of a structure" (.append domainFile "\nstructure Indexed (n : Nat) where\n  u : Unit\n"),
+        patch "value index of an inductive family"
           (.append domainFile "\ninductive IndexedFam : Nat → Type where\n  | mk : IndexedFam 0\n"),
-        one "class-projection raw Nat smuggling (@HasCarrier.C instHasCarrierNat)"
+        patch "class-projection raw Nat smuggling (@HasCarrier.C instHasCarrierNat)"
           (.append domainFile
             "\nclass HasCarrier where\n  C : Type\n\ninstance instHasCarrierNat : HasCarrier where\n  C := Nat\n\nstructure SmuggleProj where\n  x : @HasCarrier.C instHasCarrierNat\n"),
-        one "applied structure-projection raw Nat smuggling (holder.F Unit)"
+        patch "applied structure-projection raw Nat smuggling (holder.F Unit)"
           (.append domainFile
             "\nstructure Holder where\n  F : Unit → Type\n\ndef holder : Holder := ⟨fun _ => Nat⟩\n\nstructure SmuggleAppProj where\n  x : holder.F ()\n"),
-        one "applied class-projection raw String smuggling (Carrier.F ())"
+        patch "applied class-projection raw String smuggling (Carrier.F ())"
           (.append domainFile
             "\nclass AppCarrier where\n  F : Unit → Type\n\ninstance instAppCarrier : AppCarrier where\n  F _ := String\n\nstructure SmuggleAppClass where\n  x : @AppCarrier.F instAppCarrier ()\n"),
-        one "let-bound box projection smuggling (let b : Box := ⟨String⟩; b.T)"
+        patch "let-bound box projection smuggling (let b : Box := ⟨String⟩; b.T)"
           (.append domainFile
             "\nstructure TypeBox where\n  T : Type\n\nstructure SmuggleLetProj where\n  x : let b : TypeBox := ⟨String⟩; b.T\n"),
-        two "raw-primitive parameter-only structure in Types.Values (ParamOnly)"
+        patch "raw-primitive parameter-only structure in Types.Values (ParamOnly)"
           (.write valuesFile "structure ParamOnly (raw : String) where\n")
-          (.prepend domainFile "import FixtureDomain.Types.Values\n"),
-        one "ite-returned raw Nat type smuggling"
+          [ (.prepend domainFile "import FixtureDomain.Types.Values\n") ],
+        patch "ite-returned raw Nat type smuggling"
           (.append domainFile
             "\ndef pickType (b : Bool) : Type := if b then Nat else Unit\n\nstructure SmuggleIte where\n  x : pickType true\n"),
-        one "match-returned raw Nat type smuggling"
+        patch "match-returned raw Nat type smuggling"
           (.append domainFile
             "\ndef pickMatch : Bool → Type\n  | true => Nat\n  | false => Unit\n\nstructure SmuggleMatch where\n  x : pickMatch true\n"),
-        two "sneaky nested FixtureDomain.Sneaky.Types.Values raw-primitive exemption refusal"
+        patch "sneaky nested FixtureDomain.Sneaky.Types.Values raw-primitive exemption refusal"
           (.write "FixtureDomain/Sneaky/Types/Values.lean"
             "structure SmuggledCounter where\n  private mk ::\n  raw : Nat\n  ok : raw ≠ 0\n")
-          (.prepend domainFile "import FixtureDomain.Sneaky.Types.Values\n"),
-        three "sneaky foreign Sneaky.Types.Values raw-primitive exemption refusal"
+          [ (.prepend domainFile "import FixtureDomain.Sneaky.Types.Values\n") ],
+        patch "sneaky foreign Sneaky.Types.Values raw-primitive exemption refusal"
           (.replace lakefile "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nroots = [\"FixtureDomain\", \"Sneaky.Types.Values\"]")
-          (.write "Sneaky/Types/Values.lean"
-            "structure ForeignCounter where\n  private mk ::\n  raw : Nat\n  ok : raw ≠ 0\n")
-          (.prepend domainFile "import Sneaky.Types.Values\n"),
-        one "polymorphic id String field smuggling (A4)"
+          [ (.write "Sneaky/Types/Values.lean"
+            "structure ForeignCounter where\n  private mk ::\n  raw : Nat\n  ok : raw ≠ 0\n"),
+            (.prepend domainFile "import Sneaky.Types.Values\n") ],
+        patch "polymorphic id String field smuggling (A4)"
           (.append domainFile "\nstructure EvilIdStr where\n  raw : id String\n"),
-        two "polymorphic ParamEvil (raw : id String) in Types.Values (A4)"
+        patch "polymorphic ParamEvil (raw : id String) in Types.Values (A4)"
           (.write valuesFile "structure ParamEvil (raw : id String) where\n")
-          (.prepend domainFile "import FixtureDomain.Types.Values\n"),
-        one "let-bound type-function applied to String (let f := fun T => T; f String) (A5)"
+          [ (.prepend domainFile "import FixtureDomain.Types.Values\n") ],
+        patch "let-bound type-function applied to String (let f := fun T => T; f String) (A5)"
           (.append domainFile "\nstructure EvilLetApp where\n  raw : let f : Type → Type := fun T => T; f String\n"),
-        one "applied let-expression ((let f := fun T => T; f) String) (A5)"
+        patch "applied let-expression ((let f := fun T => T; f) String) (A5)"
           (.append domainFile "\nstructure EvilAppLet where\n  raw : (let f : Type → Type := fun T => T; f) String\n"),
-        one "higher-kinded EvilHK id smuggling (F String + EvilHK id) (A5)"
+        patch "higher-kinded EvilHK id smuggling (F String + EvilHK id) (A5)"
           (.append domainFile
             "\nstructure EvilHK (F : Type → Type) where\n  raw : F String\n\nstructure EvilHKDomain where\n  e : EvilHK id\n"),
-        one "Bool.rec returning PProd Type Type hides raw String (W3a)"
+        patch "Bool.rec returning PProd Type Type hides raw String (W3a)"
           (.append domainFile
             "\nstructure EvilBoolRecPProd where\n  x : (Bool.rec (motive := fun _ => PProd Type Type) ⟨String, Unit⟩ ⟨String, Unit⟩ true).1\n"),
-        one "Bool.rec returning custom Box structure carrying Type hides raw String (W3a)"
+        patch "Bool.rec returning custom Box structure carrying Type hides raw String (W3a)"
           (.append domainFile
             "\nstructure TypeCarrierBox where\n  ty : Type\n\nstructure EvilBoolRecBox where\n  x : (Bool.rec (motive := fun _ => TypeCarrierBox) ⟨String⟩ ⟨Unit⟩ true).ty\n"),
-        one "List.head on List Type hides raw String (W3a)"
+        patch "List.head on List Type hides raw String (W3a)"
           (.append domainFile
             "\nstructure EvilListHeadType where\n  x : List.head [String] (by simp)\n"),
-        one "Option.casesOn on Option Type hides raw String (W3a)"
+        patch "Option.casesOn on Option Type hides raw String (W3a)"
           (.append domainFile
             "\nstructure EvilOptionCasesType where\n  x : Option.casesOn (motive := fun _ => Type) (some String) Unit id\n"),
-        one "Bool.rec returning Sigma (fun _ : Unit => Type) hides raw String (W3a)"
+        patch "Bool.rec returning Sigma (fun _ : Unit => Type) hides raw String (W3a)"
           (.append domainFile
             "\nstructure EvilSigmaType where\n  x : (Bool.rec (motive := fun _ => Sigma (fun _ : Unit => Type)) ⟨(), String⟩ ⟨(), Unit⟩ true).2\n") ]⟩
   | .unvalidatedValueWrapper =>
     let valuesPatch (label body : String) : MutationPatch :=
-      two label (.write valuesFile body) (.prepend domainFile "import FixtureDomain.Types.Values\n")
+      patch label
+        (.write valuesFile body)
+        [ (.prepend domainFile "import FixtureDomain.Types.Values\n") ]
     .binary ⟨
       valuesPatch "Types.Values wrapper with public constructor" "structure BareWrapper where\n  raw : Nat\n",
       [ valuesPatch "Types.Values wrapper with private mk but no Prop invariant"
@@ -398,87 +411,89 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
     let depShellToml (secName : String) : String :=
       s!"name = \"depshellpkg\"\n\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\nwarningAsError = true\n\n[{secName}]\nshellLib = \"DepShell\"\n\n[[lean_lib]]\nname = \"DepShell\"\n"
     .binary ⟨
-      one "inspection lib imports shell module"
+      patch "inspection lib imports shell module"
         (.prepend inspectFile "import FixtureShell.ExternalTool\n"),
-      [ one "domain lib imports production exe module" (.prepend domainFile "import FixtureMain\n"),
-        one "inspection lib imports Lake" (.prepend inspectFile "import Lake\n"),
-        five "domain lib imports [[require]] dependency's [exophial].shellLib (W5c)"
+      [ patch "domain lib imports production exe module" (.prepend domainFile "import FixtureMain\n"),
+        patch "inspection lib imports Lake" (.prepend inspectFile "import Lake\n"),
+        patch "domain lib imports [[require]] dependency's [exophial].shellLib (W5c)"
           (.append ".gitignore" "dep_shell_exo/\n")
-          (.write "dep_shell_exo/lakefile.toml" (depShellToml "exophial"))
-          (.write "dep_shell_exo/DepShell.lean" "def depShellVal : Nat := 1\n")
-          (.append lakefile "\n[[require]]\nname = \"depshellpkg\"\npath = \"dep_shell_exo\"\n")
-          (.prepend domainFile "import DepShell\n"),
-        five "domain lib imports [[require]] dependency's [aspergillus].shellLib (W5c)"
+          [ (.write "dep_shell_exo/lakefile.toml" (depShellToml "exophial")),
+            (.write "dep_shell_exo/DepShell.lean" "def depShellVal : Nat := 1\n"),
+            (.append lakefile "\n[[require]]\nname = \"depshellpkg\"\npath = \"dep_shell_exo\"\n"),
+            (.prepend domainFile "import DepShell\n") ],
+        patch "domain lib imports [[require]] dependency's [aspergillus].shellLib (W5c)"
           (.append ".gitignore" "dep_shell_asp/\n")
-          (.write "dep_shell_asp/lakefile.toml" (depShellToml "aspergillus"))
-          (.write "dep_shell_asp/DepShell.lean" "def depShellVal : Nat := 1\n")
-          (.append lakefile "\n[[require]]\nname = \"depshellpkg\"\npath = \"dep_shell_asp\"\n")
-          (.prepend domainFile "import DepShell\n"),
-        five "domain lib imports [exophial].metaLib (INV-ARCH-01)"
+          [ (.write "dep_shell_asp/lakefile.toml" (depShellToml "aspergillus")),
+            (.write "dep_shell_asp/DepShell.lean" "def depShellVal : Nat := 1\n"),
+            (.append lakefile "\n[[require]]\nname = \"depshellpkg\"\npath = \"dep_shell_asp\"\n"),
+            (.prepend domainFile "import DepShell\n") ],
+        patch "domain lib imports [exophial].metaLib (INV-ARCH-01)"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nmetaLib = \"FixtureMeta\"")
-          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
-            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]")
-          (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n")
-          (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaLeaf : Nat := 1\nend FixtureMeta\n")
-          (.prepend domainFile "import FixtureMeta\n"),
-        five "domain lib imports [exophial].testLib (INV-ARCH-01)"
+          [ (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]"),
+            (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n"),
+            (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaLeaf : Nat := 1\nend FixtureMeta\n"),
+            (.prepend domainFile "import FixtureMeta\n") ],
+        patch "domain lib imports [exophial].testLib (INV-ARCH-01)"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\ntestLib = \"FixtureTest\"")
-          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
-            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]")
-          (.append lakefile "\n[[lean_lib]]\nname = \"FixtureTest\"\n")
-          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testLeaf : IO UInt32 := pure 0\nend FixtureTest\n")
-          (.prepend domainFile "import FixtureTest\n") ]⟩
+          [ (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]"),
+            (.append lakefile "\n[[lean_lib]]\nname = \"FixtureTest\"\n"),
+            (.write "FixtureTest.lean" "namespace FixtureTest\ndef testLeaf : IO UInt32 := pure 0\nend FixtureTest\n"),
+            (.prepend domainFile "import FixtureTest\n") ] ]⟩
   | .pureImportsLeanCompiler => .binary ⟨
-      one "domain lib imports Lean.Data.Json" (.prepend domainFile "import Lean.Data.Json\n"),
-      [ one "domain lib imports Lean" (.prepend domainFile "import Lean\n") ]⟩
+      patch "domain lib imports Lean.Data.Json" (.prepend domainFile "import Lean.Data.Json\n"),
+      [ patch "domain lib imports Lean" (.prepend domainFile "import Lean\n") ]⟩
   | .unauthorizedSubprocess =>
     let rogueModule (label body : String) : MutationPatch :=
-      two label (.write "FixtureShell/Rogue.lean" body) (.prepend "FixtureShell.lean" "import FixtureShell.Rogue\n")
+      patch label
+        (.write "FixtureShell/Rogue.lean" body)
+        [ (.prepend "FixtureShell.lean" "import FixtureShell.Rogue\n") ]
     .binary ⟨
       rogueModule "IO.Process.output in unauthorized shell module"
         "def rogue : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n",
-      [ one "IO.Process.spawn in production exe"
+      [ patch "IO.Process.spawn in production exe"
           (.append mainFile "\ndef spawnRogue : IO Unit := do\n  let _ ← IO.Process.spawn { cmd := \"true\" }\n  pure ()\n"),
-        two "Lean.findSysroot in production exe"
+        patch "Lean.findSysroot in production exe"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\ndef sysrootRogue : IO System.FilePath := Lean.findSysroot\n"),
+          [ (.append mainFile "\ndef sysrootRogue : IO System.FilePath := Lean.findSysroot\n") ],
         rogueModule "transitive Lake.captureProc in unauthorized shell module"
           "import Lake\n\ndef rogue : IO Unit := do\n  let _ ← (Lake.captureProc { cmd := \"true\" } : Lake.LogIO String).run?\n  pure ()\n",
-        two "transitive Lake.captureProc in production exe"
+        patch "transitive Lake.captureProc in production exe"
           (.prepend mainFile "import Lake\n")
-          (.append mainFile "\ndef rogue : IO Unit := do\n  let _ ← (Lake.captureProc { cmd := \"true\" } : Lake.LogIO String).run?\n  pure ()\n"),
+          [ (.append mainFile "\ndef rogue : IO Unit := do\n  let _ ← (Lake.captureProc { cmd := \"true\" } : Lake.LogIO String).run?\n  pure ()\n") ],
         rogueModule "local @[extern] binding of the spawn primitive in shell module"
           "@[extern \"lean_io_process_spawn\"]\ndef spawnRaw (args : IO.Process.SpawnArgs) : IO (IO.Process.Child args.toStdioConfig) := IO.Process.spawn args\n\ndef rogue : IO Unit := do\n  let _ ← spawnRaw { cmd := \"true\" }\n  pure ()\n",
-        two "Lean.loadDynlib in production exe (A7)"
+        patch "Lean.loadDynlib in production exe (A7)"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\ndef dynlibRogue (p : System.FilePath) : IO Unit := Lean.loadDynlib p\n"),
-        two "Lean.loadPlugin in production exe (A7)"
+          [ (.append mainFile "\ndef dynlibRogue (p : System.FilePath) : IO Unit := Lean.loadDynlib p\n") ],
+        patch "Lean.loadPlugin in production exe (A7)"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\ndef pluginRogue (p : System.FilePath) : IO Unit := Lean.loadPlugin p\n"),
-        two "Lean.Dynlib.load in production exe (A7)"
+          [ (.append mainFile "\ndef pluginRogue (p : System.FilePath) : IO Unit := Lean.loadPlugin p\n") ],
+        patch "Lean.Dynlib.load in production exe (A7)"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\ndef dynlibObjRogue (p : System.FilePath) : IO Lean.Dynlib := Lean.Dynlib.load p\n"),
-        two "Lean.importModules with non-empty plugins in production exe (A7)"
+          [ (.append mainFile "\ndef dynlibObjRogue (p : System.FilePath) : IO Lean.Dynlib := Lean.Dynlib.load p\n") ],
+        patch "Lean.importModules with non-empty plugins in production exe (A7)"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\ndef importPluginRogue (p : System.FilePath) : IO Lean.Environment :=\n  Lean.importModules #[] {} 0 #[{ path := p, initFn? := none }]\n"),
-        one "unclosed IO.Process.output (cmd : String) inside authorized ExternalTool (W-ARCH-10)"
+          [ (.append mainFile "\ndef importPluginRogue (p : System.FilePath) : IO Lean.Environment :=\n  Lean.importModules #[] {} 0 #[{ path := p, initFn? := none }]\n") ],
+        patch "unclosed IO.Process.output (cmd : String) inside authorized ExternalTool (W-ARCH-10)"
           (.append "FixtureShell/ExternalTool.lean"
             "\ndef FixtureShell.ExternalTool.runUnclosedTool (cmd : String) (args : Array String) : IO IO.Process.Output :=\n  IO.Process.output { cmd, args }\n"),
-        one "unclosed IO.Process.output (cmd : System.FilePath) inside authorized ExternalTool (W-ARCH-10)"
+        patch "unclosed IO.Process.output (cmd : System.FilePath) inside authorized ExternalTool (W-ARCH-10)"
           (.append "FixtureShell/ExternalTool.lean"
             "\ndef FixtureShell.ExternalTool.runUnclosedPath (cmd : System.FilePath) : IO IO.Process.Output :=\n  IO.Process.output { cmd := cmd.toString }\n"),
-        one "unclosed IO.Process.output (sa : IO.Process.SpawnArgs) inside authorized ExternalTool (W-ARCH-10)"
+        patch "unclosed IO.Process.output (sa : IO.Process.SpawnArgs) inside authorized ExternalTool (W-ARCH-10)"
           (.append "FixtureShell/ExternalTool.lean"
             "\ndef FixtureShell.ExternalTool.runUnclosedArgs (sa : IO.Process.SpawnArgs) : IO IO.Process.Output :=\n  IO.Process.output sa\n"),
-        one "unclosed IO.Process.output via private helper inside authorized ExternalTool (W-ARCH-10)"
+        patch "unclosed IO.Process.output via private helper inside authorized ExternalTool (W-ARCH-10)"
           (.append "FixtureShell/ExternalTool.lean"
             "\nprivate def FixtureShell.ExternalTool.helperRun (c : String) : IO IO.Process.Output :=\n  IO.Process.output { cmd := c }\n\ndef FixtureShell.ExternalTool.runViaHelper (cmd : String) : IO IO.Process.Output :=\n  FixtureShell.ExternalTool.helperRun cmd\n"),
-        four "metaLib calls IO.Process.output directly (INV-ARCH-10)"
+        patch "metaLib calls IO.Process.output directly (INV-ARCH-10)"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nmetaLib = \"FixtureMeta\"")
-          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
-            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]")
-          (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n")
-          (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaRogueProc : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\nend FixtureMeta\n") ]⟩
+          [ (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]"),
+            (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n"),
+            (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaRogueProc : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\nend FixtureMeta\n") ] ]⟩
   | .shellBypassesRegion =>
     let chartSrc :=
       "namespace FixtureDomain.Chart\n\ninductive Phase where\n  | ready\n  | done\n\nstructure Region where\n  phase : Phase\n\ndef step : Region → Region\n  | ⟨.ready⟩ => ⟨.done⟩\n  | ⟨.done⟩ => ⟨.done⟩\n\nend FixtureDomain.Chart\n"
@@ -514,37 +529,36 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           rogueRunnerTrampSrc
           "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.Trampoline.run\n" ]⟩
   | .forbiddenEscapeHatch => .binary ⟨
-      one "head!" (.append domainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n"),
-      [ one "getD" (.append domainFile "\ndef withDefault (o : Option Nat) : Nat := o.getD 0\n"),
-        one "Array.get!Internal"
+      patch "head!" (.append domainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n"),
+      [ patch "getD" (.append domainFile "\ndef withDefault (o : Option Nat) : Nat := o.getD 0\n"),
+        patch "Array.get!Internal"
           (.append domainFile "\ndef getInternal (xs : Array Nat) : Nat := Array.get!Internal xs 0\n"),
-        one "List.headD" (.append domainFile "\ndef headFallback (xs : List Nat) : Nat := xs.headD 0\n"),
-        one "List.getLastD" (.append domainFile "\ndef lastFallback (xs : List Nat) : Nat := xs.getLastD 0\n"),
-        one "panic! in production exe" (.append mainFile "\ndef panics : Nat := panic! \"boom\"\n"),
-        one "panicWithPos in production exe"
+        patch "List.headD" (.append domainFile "\ndef headFallback (xs : List Nat) : Nat := xs.headD 0\n"),
+        patch "List.getLastD" (.append domainFile "\ndef lastFallback (xs : List Nat) : Nat := xs.getLastD 0\n"),
+        patch "panic! in production exe" (.append mainFile "\ndef panics : Nat := panic! \"boom\"\n"),
+        patch "panicWithPos in production exe"
           (.append mainFile "\ndef panicsPos : Nat := panicWithPos \"M\" 1 1 \"boom\"\n"),
-        one "Array.get!Internal in production exe"
+        patch "Array.get!Internal in production exe"
           (.append mainFile "\ndef getInternal (xs : Array Nat) : Nat := Array.get!Internal xs 0\n"),
-        one "pathExists in production exe"
+        patch "pathExists in production exe"
           (.append mainFile "\ndef pathProbe : IO Bool := System.FilePath.pathExists \"x\"\n"),
-        one "isDir in production exe"
+        patch "isDir in production exe"
           (.append mainFile "\ndef dirProbe : IO Bool := System.FilePath.isDir \".\"\n"),
-        one "dbgTrace (Init.Util) in production exe"
+        patch "dbgTrace (Init.Util) in production exe"
           (.append mainFile "\ndef dbgEscape : Nat := dbgTrace \"hi\" (fun _ => 1)\n"),
-        one "dbgSleep (Init.Util) in production exe"
+        patch "dbgSleep (Init.Util) in production exe"
           (.append mainFile "\ndef dbgSleepEscape : Nat := dbgSleep 1 (fun _ => 1)\n"),
-        one "head! in production exe"
+        patch "head! in production exe"
           (.append mainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n"),
-        four "metaLib uses Option.getD escape hatch"
+        patch "metaLib uses Option.getD escape hatch"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nmetaLib = \"FixtureMeta\"")
-          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
-            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]")
-          (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n")
-          (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaEscape (o : Option Nat) : Nat := o.getD 0\nend FixtureMeta\n"),
-        one "unproved sibling coreLib def using Option.getD alongside proved CoreObligation def"
+          [ (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]"),
+            (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n"),
+            (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaEscape (o : Option Nat) : Nat := o.getD 0\nend FixtureMeta\n") ],
+        patch "unproved sibling coreLib def using Option.getD alongside proved CoreObligation def"
           (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "def provedCheck (o : Option Nat) : List String :=\n" ++
             "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
             "theorem provedCheckCert : SoundCheckerCert (Option Nat) provedCheck (fun o => o.getD 0 ≠ 0) where\n" ++
@@ -554,19 +568,17 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
             "    · cases h\n" ++
             "    · next hne => simpa using hne\n\n" ++
             "def unprovedSibling (o : Option Nat) : Nat := o.getD 0\n")),
-        one "proved CoreObligation target using unconditional List.head! is still refused"
+        patch "proved CoreObligation target using unconditional List.head! is still refused"
           (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "def provedHeadBang (xs : List Nat) : List String :=\n" ++
             "  let _ := xs.head!\n" ++
             "  [\"refused\"]\n\n" ++
             "theorem provedHeadBangCert : SoundCheckerCert (List Nat) provedHeadBang (fun xs => xs ≠ []) where\n" ++
             "  sound _ h := by simp [provedHeadBang] at h\n")),
-        one "inspectionLib def using Option.getD with SoundCheckerCert is still refused"
+        patch "inspectionLib def using Option.getD with SoundCheckerCert is still refused"
           (.append inspectFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "def inspChecked (o : Option Nat) : List String :=\n" ++
             "  if o.getD 0 == 0 then [\"zero\"] else []\n\n" ++
             "theorem inspCheckedCert : SoundCheckerCert (Option Nat) inspChecked (fun o => o.getD 0 ≠ 0) where\n" ++
@@ -575,40 +587,36 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
             "    split at h\n" ++
             "    · cases h\n" ++
             "    · next hne => simpa using hne\n")),
-        three "shell def using Option.getD with SoundCheckerCert is still refused"
+        patch "shell def using Option.getD with SoundCheckerCert is still refused"
+          (.append domainFile ("\n" ++ soundCheckerCertSrc))
+          [ .write "FixtureShell/Checked.lean" (
+              "import FixtureDomain\n\n" ++
+              "def shellChecked (p : System.FilePath × Option Nat) : List String :=\n" ++
+              "  if p.2.getD 0 == 0 then [\"zero\"] else []\n\n" ++
+              "private theorem shellCheckedCert : SoundCheckerCert (System.FilePath × Option Nat) shellChecked (fun p => p.2.getD 0 ≠ 0) where\n" ++
+              "  sound p h := by\n" ++
+              "    unfold shellChecked at h\n" ++
+              "    split at h\n" ++
+              "    · cases h\n" ++
+              "    · next hne => simpa using hne\n"),
+            .prepend "FixtureShell.lean" "import FixtureShell.Checked\n" ],
+        patch "bogus CoreObligation cert with Prop hypothesis (h : False) does not relax Option.getD"
           (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n"))
-          (.write "FixtureShell/Checked.lean" (
-            "import FixtureDomain\n\n" ++
-            "def shellChecked (p : System.FilePath × Option Nat) : List String :=\n" ++
-            "  if p.2.getD 0 == 0 then [\"zero\"] else []\n\n" ++
-            "private theorem shellCheckedCert : SoundCheckerCert (System.FilePath × Option Nat) shellChecked (fun p => p.2.getD 0 ≠ 0) where\n" ++
-            "  sound p h := by\n" ++
-            "    unfold shellChecked at h\n" ++
-            "    split at h\n" ++
-            "    · cases h\n" ++
-            "    · next hne => simpa using hne\n"))
-          (.prepend "FixtureShell.lean" "import FixtureShell.Checked\n"),
-        one "bogus CoreObligation cert with Prop hypothesis (h : False) does not relax Option.getD"
-          (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "def hypChecked (o : Option Nat) : List String :=\n" ++
             "  let _ := o.getD 0\n" ++
             "  []\n\n" ++
             "theorem hypCert (h : False) : SoundCheckerCert (Option Nat) hypChecked (fun o => o.isSome = true) :=\n" ++
             "  False.elim h\n")),
-        one "bogus CoreObligation cert with vacuous Spec (fun _ => True) does not relax Option.getD"
+        patch "bogus CoreObligation cert with vacuous Spec (fun _ => True) does not relax Option.getD"
           (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "def vacuousChecked (o : Option Nat) : List String :=\n" ++
             "  let _ := o.getD 0\n" ++
             "  []\n\n" ++
             "theorem vacuousCert : SoundCheckerCert (Option Nat) vacuousChecked (fun _ => True) where\n" ++
             "  sound _ _ := trivial\n")),
-        one "bogus fake trivial SoundCheckerCert structure does not relax Option.getD"
+        patch "bogus fake trivial SoundCheckerCert structure does not relax Option.getD"
           (.append domainFile (
             "\nstructure SoundCheckerCert (α : Type) (_check : α → List String) (_Spec : α → Prop) : Prop where\n" ++
             "  ok : True\n\n" ++
@@ -617,10 +625,9 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
             "  []\n\n" ++
             "theorem fakeStructCert : SoundCheckerCert (Option Nat) fakeStructChecked (fun o => o.isSome = true) where\n" ++
             "  ok := trivial\n")),
-        one "bogus partial-specialization cert (fn false) does not relax Option.getD"
+        patch "bogus partial-specialization cert (fn false) does not relax Option.getD"
           (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "def partialChecked (flag : Bool) (o : Option Nat) : List String :=\n" ++
             "  if flag then\n" ++
             "    let _ := o.getD 0\n" ++
@@ -628,10 +635,9 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
             "  else [\"refused\"]\n\n" ++
             "theorem partialBranchCert : SoundCheckerCert (Option Nat) (partialChecked false) (fun o => o.isSome = true) where\n" ++
             "  sound _ h := by simp [partialChecked] at h\n")),
-        one "bogus unused Empty binder cert does not relax Option.getD"
+        patch "bogus unused Empty binder cert does not relax Option.getD"
           (.append domainFile (
-            "\nstructure SoundCheckerCert (α : Type) (check : α → List String) (Spec : α → Prop) : Prop where\n" ++
-            "  sound : ∀ x, check x = [] → Spec x\n\n" ++
+            "\n" ++ soundCheckerCertSrc ++
             "def emptyBinderChecked (o : Option Nat) : List String :=\n" ++
             "  let _ := o.getD 0\n" ++
             "  []\n\n" ++
@@ -641,73 +647,73 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
       "pure module named by the build graph is absent from the imported Lean.Environment header"
       ghostModuleProbe
   | .evalInPureSource => .binary ⟨
-      one "#eval" (.append domainFile "\n#eval 1 + 1\n"),
-      [ one "#print" (.append domainFile "\n#print Nat\n"),
-        one "#check" (.append domainFile "\n#check Nat\n"),
-        one "set_option pp.all true" (.append domainFile "\nset_option pp.all true\n"),
-        one "#print in inspection lib" (.append inspectFile "\n#print Nat\n"),
-        one "#guard (unparseable under loadExts := false)"
+      patch "#eval" (.append domainFile "\n#eval 1 + 1\n"),
+      [ patch "#print" (.append domainFile "\n#print Nat\n"),
+        patch "#check" (.append domainFile "\n#check Nat\n"),
+        patch "set_option pp.all true" (.append domainFile "\nset_option pp.all true\n"),
+        patch "#print in inspection lib" (.append inspectFile "\n#print Nat\n"),
+        patch "#guard (unparseable under loadExts := false)"
           (.append domainFile "\n#guard true\n\ndef afterGuard : Nat := 1\n"),
-        one "#reduce (unparseable under loadExts := false)"
+        patch "#reduce (unparseable under loadExts := false)"
           (.append domainFile "\n#reduce 1 + 1\n\ndef afterReduce : Nat := 1\n"),
-        one "#guard swallowed by error recovery after an unregistered term syntax"
+        patch "#guard swallowed by error recovery after an unregistered term syntax"
           (.append domainFile "\ndef interpolated (n : Nat) : String := s!\"n={n}\"\n\n#guard true\n"),
-        one "s!\"{'\"'}\" quote-in-interpolation followed by #guard"
+        patch "s!\"{'\"'}\" quote-in-interpolation followed by #guard"
           (.append domainFile "\ndef quoteInterp : String := s!\"{'\"'}\"\n\n#guard true\n"),
-        one "Unit.unit#guard without whitespace"
+        patch "Unit.unit#guard without whitespace"
           (.append domainFile "\ndef unitVal : Unit := Unit.unit#guard true\n"),
-        two "by run_tac in inspection lib"
+        patch "by run_tac in inspection lib"
           (.prepend inspectFile "import Lean\n")
-          (.append inspectFile "\ndef runTacPure : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n"),
-        two "by run_tac in production exe"
+          [ (.append inspectFile "\ndef runTacPure : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n") ],
+        patch "by run_tac in production exe"
           (.prepend mainFile "import Lean\n")
-          (.replace mainFile "def main : IO UInt32 := pure 0"
-            "def main : IO UInt32 := do\n  let _ : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n  pure 0"),
-        one "set_option warningAsError false in production exe"
+          [ (.replace mainFile "def main : IO UInt32 := pure 0"
+            "def main : IO UInt32 := do\n  let _ : Nat := by run_tac Lean.Elab.Tactic.closeMainGoal `t (Lean.mkNatLit 1)\n  pure 0") ],
+        patch "set_option warningAsError false in production exe"
           (.replace mainFile "def main : IO UInt32 := pure 0"
             "set_option warningAsError false in\ndef main : IO UInt32 := pure 0"),
-        one "set_option linter.unusedVariables false in production exe"
+        patch "set_option linter.unusedVariables false in production exe"
           (.replace mainFile "def main : IO UInt32 := pure 0"
             "set_option linter.unusedVariables false in\ndef main : IO UInt32 := do\n  let x : Nat := 1\n  pure 0"),
-        one "#eval in production exe"
+        patch "#eval in production exe"
           (.append mainFile "\n#eval 1 + 1\n"),
-        two "@[macro ...] compiler extension in inspection lib"
+        patch "@[macro ...] compiler extension in inspection lib"
           (.prepend inspectFile "import Lean\n")
-          (.append inspectFile "\n@[macro Lean.Parser.Term.hole]\ndef evilMacro : Lean.Macro := fun _ => pure (Lean.mkIdent `x)\n"),
-        two "@[term_elab ...] compiler extension in production exe"
+          [ (.append inspectFile "\n@[macro Lean.Parser.Term.hole]\ndef evilMacro : Lean.Macro := fun _ => pure (Lean.mkIdent `x)\n") ],
+        patch "@[term_elab ...] compiler extension in production exe"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\n@[term_elab Lean.Parser.Term.hole]\ndef evilTermElab : Lean.Elab.Term.TermElab := fun _ _ => pure (Lean.mkNatLit 0)\n"),
-        two "run_cmd with build-time IO in inspection lib"
+          [ (.append mainFile "\n@[term_elab Lean.Parser.Term.hole]\ndef evilTermElab : Lean.Elab.Term.TermElab := fun _ _ => pure (Lean.mkNatLit 0)\n") ],
+        patch "run_cmd with build-time IO in inspection lib"
           (.prepend inspectFile "import Lean\n")
-          (.append inspectFile "\nrun_cmd Lean.logInfo \"x\"\n\ndef afterRunCmd : Nat := 1\n"),
-        two "run_meta in inspection lib"
+          [ (.append inspectFile "\nrun_cmd Lean.logInfo \"x\"\n\ndef afterRunCmd : Nat := 1\n") ],
+        patch "run_meta in inspection lib"
           (.prepend inspectFile "import Lean\n")
-          (.append inspectFile "\nrun_meta pure ()\n"),
-        one "open … in #eval" (.append domainFile "\nopen Nat in\n#eval 1\n"),
-        one "open … in open … in #eval" (.append domainFile "\nopen Nat in\nopen List in\n#eval 1\n"),
-        one "set_option … in #eval" (.append domainFile "\nset_option pp.all true in\n#eval 1\n"),
-        one "open … in macro" (.append domainFile "\nopen Nat in\nmacro \"foo\" : term => `(1)\n"),
-        one "open … in #guard" (.append domainFile "\nopen Nat in\n#guard 1 + 1 == 2\n"),
-        one "prefix boolean negation !\"{\" followed by #eval (A2)"
+          [ (.append inspectFile "\nrun_meta pure ()\n") ],
+        patch "open … in #eval" (.append domainFile "\nopen Nat in\n#eval 1\n"),
+        patch "open … in open … in #eval" (.append domainFile "\nopen Nat in\nopen List in\n#eval 1\n"),
+        patch "set_option … in #eval" (.append domainFile "\nset_option pp.all true in\n#eval 1\n"),
+        patch "open … in macro" (.append domainFile "\nopen Nat in\nmacro \"foo\" : term => `(1)\n"),
+        patch "open … in #guard" (.append domainFile "\nopen Nat in\n#guard 1 + 1 == 2\n"),
+        patch "prefix boolean negation !\"{\" followed by #eval (A2)"
           (.append domainFile "\ninstance : Coe String Bool := ⟨fun _ => true⟩\n\ndef negQuote : Bool := !\"{\"\n\n#eval 1 + 1\n"),
-        one "guillemet «/-» identifier followed by #eval (A2)"
+        patch "guillemet «/-» identifier followed by #eval (A2)"
           (.append domainFile "\ndef «/-» : Unit := ()\n\n#eval 1 + 1\n"),
-        one "guillemet «\"» identifier followed by #eval (A2)"
+        patch "guillemet «\"» identifier followed by #eval (A2)"
           (.append domainFile "\ndef «\"» : Unit := ()\n\n#eval 1 + 1\n"),
-        two "simproc declaration in production exe (A6)"
+        patch "simproc declaration in production exe (A6)"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\nsimproc evilSimproc (Nat.succ _) := fun _ => pure .continue\n"),
-        two "dsimproc declaration in production exe (A6)"
+          [ (.append mainFile "\nsimproc evilSimproc (Nat.succ _) := fun _ => pure .continue\n") ],
+        patch "dsimproc declaration in production exe (A6)"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\ndsimproc evilDSimproc (Nat.succ _) := fun _ => pure .continue\n"),
-        two "@[init] attribute hook in production exe (A6)"
+          [ (.append mainFile "\ndsimproc evilDSimproc (Nat.succ _) := fun _ => pure .continue\n") ],
+        patch "@[init] attribute hook in production exe (A6)"
           (.prepend mainFile "import Lean\n")
-          (.append mainFile "\n@[init]\ndef evilInit : IO Unit := pure ()\n") ]⟩
+          [ (.append mainFile "\n@[init]\ndef evilInit : IO Unit := pure ()\n") ] ]⟩
   | .weakBuildOption =>
     let weakArg (needle : String) (file : String) : MutationPatch :=
-      two s!"moreLeanArgs -Dweak.warningAsError=false on {needle}"
+      patch s!"moreLeanArgs -Dweak.warningAsError=false on {needle}"
         (.replace lakefile s!"name = \"{needle}\"" s!"name = \"{needle}\"\nmoreLeanArgs = [\"-Dweak.warningAsError=false\"]")
-        (.append file "\ndef unusedVar (x : Nat) : Nat := 1\n")
+        [ (.append file "\ndef unusedVar (x : Nat) : Nat := 1\n") ]
     .binary ⟨
       lakefileEdit "warningAsError = true" "warningAsError = false",
       [ lakefileEdit "autoImplicit = false" "autoImplicit = true",
@@ -727,24 +733,24 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
         lakefileEdit "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nmoreLinkArgs = [\"-lm\"]",
         lakefileEdit "name = \"FixtureDomain\"" "name = \"FixtureDomain\"\nprecompileModules = true",
         lakefileEdit "name = \"fixture\"" "name = \"fixture\"\nmoreLeancArgs = [\"-O2\"]",
-        oneNoBuild "moreLeanArgs --load-dynlib refused fail-closed"
+        patchNoBuild "moreLeanArgs --load-dynlib refused fail-closed"
           (.replace lakefile "name = \"FixtureDomain\""
             "name = \"FixtureDomain\"\nmoreLeanArgs = [\"--load-dynlib=/tmp/nonexistent.so\"]"),
-        oneNoBuild "unscoped [[extern_lib]] refused fail-closed (W2)"
+        patchNoBuild "unscoped [[extern_lib]] refused fail-closed (W2)"
           (.append lakefile "\n[[extern_lib]]\nname = \"evil_c_shim\"\n"),
-        oneNoBuild "shellLib moreLeancArgs -include refused (INV-ARCH-24)"
+        patchNoBuild "shellLib moreLeancArgs -include refused (INV-ARCH-24)"
           (.replace lakefile "name = \"FixtureShell\""
             "name = \"FixtureShell\"\nmoreLeancArgs = [\"-I.\", \"-include\", \"c/foo.h\"]")
           ["INV-ARCH-24", "-include"],
-        oneNoBuild "shellLib moreLeancArgs two-token -I /usr/include refused (INV-ARCH-24)"
+        patchNoBuild "shellLib moreLeancArgs two-token -I /usr/include refused (INV-ARCH-24)"
           (.replace lakefile "name = \"FixtureShell\""
             "name = \"FixtureShell\"\nmoreLeancArgs = [\"-I\", \"/usr/include\"]")
           ["INV-ARCH-24", "/usr/include"],
-        oneNoBuild "exe moreLinkArgs -L/usr/lib refused with shellLib declared (INV-ARCH-24)"
+        patchNoBuild "exe moreLinkArgs -L/usr/lib refused with shellLib declared (INV-ARCH-24)"
           (.replace lakefile "name = \"fixture_app\""
             "name = \"fixture_app\"\nmoreLinkArgs = [\"-L/usr/lib\"]")
           ["INV-ARCH-24", "-L/usr/lib"],
-        oneNoBuild "exe moreLinkArgs non-shim flag -Wl,--as-needed refused (INV-ARCH-24)"
+        patchNoBuild "exe moreLinkArgs non-shim flag -Wl,--as-needed refused (INV-ARCH-24)"
           (.replace lakefile "name = \"fixture_app\""
             "name = \"fixture_app\"\nmoreLinkArgs = [\"-Wl,--as-needed\"]")
           ["INV-ARCH-24", "-Wl,--as-needed"] ]⟩
@@ -754,105 +760,105 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
         lakefileEdit "shellLib = \"FixtureShell\"" "shellLib = \"FixtureInspect\"",
         lakefileEdit "name = \"FixtureShell\"" "name = \"FixtureShell\"\nroots = [\"FixtureShell\", \"FixtureDomain\"]",
         lakefileEdit "name = \"FixtureInspect\"" "name = \"FixtureInspect\"\nroots = [\"FixtureInspect\", \"FixtureDomain\"]",
-        one "emptyPureCore: only shellLib declared with zero pure [[lean_lib]] targets (W5b)"
+        patch "emptyPureCore: only shellLib declared with zero pure [[lean_lib]] targets (W5b)"
           (.replace lakefile
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\"\nenableArtifactCache = true\nrestoreAllArtifacts = true\n\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\nwarningAsError = true\n\n[exophial]\ninspectionLib = \"FixtureInspect\"\nshellLib = \"FixtureShell\"\n\n[[lean_lib]]\nname = \"FixtureDomain\"\n\n[[lean_lib]]\nname = \"FixtureInspect\"\n\n[[lean_lib]]\nname = \"FixtureShell\""
             "defaultTargets = [\"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\"\nenableArtifactCache = true\nrestoreAllArtifacts = true\n\n[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\nwarningAsError = true\n\n[exophial]\nshellLib = \"FixtureShell\"\n\n[[lean_lib]]\nname = \"FixtureShell\"\nroots = [\"FixtureShell\", \"FixtureDomain\", \"FixtureInspect\"]"),
-        one "orphan .lean file outside any target or testDriver tree"
+        patch "orphan .lean file outside any target or testDriver tree"
           (.write "Orphan.lean" "def orphanVal : Nat := 1\n"),
-        two "testDriver with non-Tests.* root (AppHidden)"
+        patch "testDriver with non-Tests.* root (AppHidden)"
           (.write "AppHidden.lean" "def main : IO UInt32 := pure 0\n")
-          (.replace lakefile "name = \"fixture_tests\"\nroot = \"Tests.Main\""
-            "name = \"fixture_tests\"\nroot = \"AppHidden\""),
-        three "testDriver swap onto package primary executable with decoy exe"
+          [ (.replace lakefile "name = \"fixture_tests\"\nroot = \"Tests.Main\""
+            "name = \"fixture_tests\"\nroot = \"AppHidden\"") ],
+        patch "testDriver swap onto package primary executable with decoy exe"
           (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\""
             "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture\", \"fixture_decoy\"]\ntestDriver = \"fixture\"")
-          (.replace lakefile "name = \"fixture_app\"" "name = \"fixture\"")
-          (.replace lakefile "name = \"fixture_tests\"" "name = \"fixture_decoy\""),
-        three "testDriver swap onto root Main executable with decoy exe"
+          [ (.replace lakefile "name = \"fixture_app\"" "name = \"fixture\""),
+            (.replace lakefile "name = \"fixture_tests\"" "name = \"fixture_decoy\"") ],
+        patch "testDriver swap onto root Main executable with decoy exe"
           (.write "Main.lean" "import FixtureShell\n\ndef main : IO UInt32 := pure 0\n")
-          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\""
-            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"main_as_tests\"]\ntestDriver = \"main_as_tests\"")
-          (.replace lakefile "name = \"fixture_tests\"\nroot = \"Tests.Main\"" "name = \"main_as_tests\"\nroot = \"Main\""),
-        one "unpaired [exophial].chartModule without trampolineModule"
+          [ (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]\ntestDriver = \"fixture_tests\""
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"main_as_tests\"]\ntestDriver = \"main_as_tests\""),
+            (.replace lakefile "name = \"fixture_tests\"\nroot = \"Tests.Main\"" "name = \"main_as_tests\"\nroot = \"Main\"") ],
+        patch "unpaired [exophial].chartModule without trampolineModule"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nchartModule = \"FixtureDomain\""),
-        four "chartModule placed in shellLib instead of pure core"
+        patch "chartModule placed in shellLib instead of pure core"
           (.replace lakefile "shellLib = \"FixtureShell\""
             "shellLib = \"FixtureShell\"\nchartModule = \"FixtureShell.Chart\"\ntrampolineModule = \"FixtureShell.Trampoline\"")
-          (.write "FixtureShell/Chart.lean" "namespace FixtureShell.Chart\nstructure Region where\n  ok : Unit\nend FixtureShell.Chart\n")
-          (.write "FixtureShell/Trampoline.lean" "import FixtureShell.Chart\nnamespace FixtureShell.Trampoline\ndef run : IO UInt32 := let _ := FixtureShell.Chart.Region.mk (); pure 0\nend FixtureShell.Trampoline\n")
-          (.prepend "FixtureShell.lean" "import FixtureShell.Chart\nimport FixtureShell.Trampoline\n"),
-        five "shellLib imports testLib (INV-TEST-02)"
+          [ (.write "FixtureShell/Chart.lean" "namespace FixtureShell.Chart\nstructure Region where\n  ok : Unit\nend FixtureShell.Chart\n"),
+            (.write "FixtureShell/Trampoline.lean" "import FixtureShell.Chart\nnamespace FixtureShell.Trampoline\ndef run : IO UInt32 := let _ := FixtureShell.Chart.Region.mk (); pure 0\nend FixtureShell.Trampoline\n"),
+            (.prepend "FixtureShell.lean" "import FixtureShell.Chart\nimport FixtureShell.Trampoline\n") ],
+        patch "shellLib imports testLib (INV-TEST-02)"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\ntestLib = \"FixtureTest\"")
-          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
-            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]")
-          (.append lakefile "\n[[lean_lib]]\nname = \"FixtureTest\"\n")
-          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testHelperRun : IO UInt32 := pure 0\nend FixtureTest\n")
-          (.prepend "FixtureShell.lean" "import FixtureTest\n"),
-        five "metaLib imports testLib (INV-TEST-02)"
+          [ (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]"),
+            (.append lakefile "\n[[lean_lib]]\nname = \"FixtureTest\"\n"),
+            (.write "FixtureTest.lean" "namespace FixtureTest\ndef testHelperRun : IO UInt32 := pure 0\nend FixtureTest\n"),
+            (.prepend "FixtureShell.lean" "import FixtureTest\n") ],
+        patch "metaLib imports testLib (INV-TEST-02)"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nmetaLib = \"FixtureMeta\"\ntestLib = \"FixtureTest\"")
-          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
-            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]")
-          (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n\n[[lean_lib]]\nname = \"FixtureTest\"\n")
-          (.write "FixtureTest.lean" "namespace FixtureTest\ndef testHelperRun : IO UInt32 := pure 0\nend FixtureTest\n")
-          (.write "FixtureMeta.lean" "import FixtureTest\nnamespace FixtureMeta\ndef metaVal : Nat := 1\nend FixtureMeta\n") ]⟩
+          [ (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"FixtureTest\", \"fixture_app\", \"fixture_tests\"]"),
+            (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n\n[[lean_lib]]\nname = \"FixtureTest\"\n"),
+            (.write "FixtureTest.lean" "namespace FixtureTest\ndef testHelperRun : IO UInt32 := pure 0\nend FixtureTest\n"),
+            (.write "FixtureMeta.lean" "import FixtureTest\nnamespace FixtureMeta\ndef metaVal : Nat := 1\nend FixtureMeta\n") ] ]⟩
   | .invalidConceptDocstring => .binary ⟨
-      one "subject does not match declaration"
+      patch "subject does not match declaration"
         (.append domainFile "\n/-- Concept: Mismatch is a thing. -/\ndef conceptWrongSubject : Nat := 1\n"),
-      [ one "empty Concept sentence" (.append domainFile "\n/-- Concept: -/\ndef emptyConcept : Nat := 1\n"),
-        one "sentence without trailing period"
+      [ patch "empty Concept sentence" (.append domainFile "\n/-- Concept: -/\ndef emptyConcept : Nat := 1\n"),
+        patch "sentence without trailing period"
           (.append domainFile "\n/-- Concept: Undotted is a thing -/\ndef undotted : Nat := 1\n"),
-        one "duplicate subject across declarations"
+        patch "duplicate subject across declarations"
           (.append domainFile
             "\n/-- Concept: Dup is a thing. -/\ndef Left.dup : Nat := 1\n\n/-- Concept: Dup is another thing. -/\ndef Right.dup : Nat := 2\n") ]⟩
   | .reexportWrapperTheorem =>
     let base := "\ntheorem reexportBase (n : Nat) : n + 0 = n := by omega\n"
     .binary ⟨
-      one "theorem restating another theorem of identical type"
+      patch "theorem restating another theorem of identical type"
         (.append domainFile (base ++ "\ntheorem reexportWrap (n : Nat) : n + 0 = n := reexportBase n\n")),
-      [ one "wrapper of a core library theorem"
+      [ patch "wrapper of a core library theorem"
           (.append domainFile "\ntheorem reexportCore (n : Nat) : n + 0 = n := Nat.add_zero n\n"),
-        one "have h := base; exact h"
+        patch "have h := base; exact h"
           (.append domainFile (base ++ "\ntheorem reexportHave (n : Nat) : n + 0 = n := by\n  have h := reexportBase n\n  exact h\n")),
-        one "id (base n)"
+        patch "id (base n)"
           (.append domainFile (base ++ "\ntheorem reexportId (n : Nat) : n + 0 = n := id (reexportBase n)\n")),
-        one "Eq.mp rfl (base n)"
+        patch "Eq.mp rfl (base n)"
           (.append domainFile (base ++ "\ntheorem reexportMp (n : Nat) : n + 0 = n := Eq.mp rfl (reexportBase n)\n")),
-        one "(base n).symm.symm"
+        patch "(base n).symm.symm"
           (.append domainFile (base ++ "\ntheorem reexportSymm (n : Nat) : n + 0 = n := (reexportBase n).symm.symm\n")) ]⟩
   | .trivialCasesRflRestatement => .binary ⟨
-      one "cases <;> rfl"
+      patch "cases <;> rfl"
         (.append domainFile "\ntheorem casesRfl (c : FixtureDomain.Color) : c.next.next = c := by\n  cases c <;> rfl\n"),
-      [ one "match whose branches are all rfl"
+      [ patch "match whose branches are all rfl"
           (.append domainFile
             "\ntheorem matchRfl : (c : FixtureDomain.Color) → c.next.next = c\n  | .red => rfl\n  | .green => rfl\n"),
-        one "Nat cases <;> rfl (Nat.casesAuxOn)"
+        patch "Nat cases <;> rfl (Nat.casesAuxOn)"
           (.append domainFile "\ntheorem natCasesRfl (n : Nat) : n + 0 = n := by\n  cases n <;> rfl\n"),
-        one "cases <;> exact Or.inl rfl"
+        patch "cases <;> exact Or.inl rfl"
           (.append domainFile
             "\ntheorem casesOrInl (c : FixtureDomain.Color) : c.next.next = c ∨ c = c := by\n  cases c <;> exact Or.inl rfl\n") ]⟩
   | .echoingOrHardcodedNegationHyp => .binary ⟨
-      one "hypothesis echoing the if-guard of the function in the conclusion"
+      patch "hypothesis echoing the if-guard of the function in the conclusion"
         (.append domainFile
           "\ndef guardEcho (n : Nat) : Nat := if n > 5 then 1 else 0\n\ntheorem echoHyp (n : Nat) (h : n > 5) : guardEcho n = 1 := by\n  simp [guardEcho, h]\n"),
-      [ one "three x ≠ literal hypotheses on one variable"
+      [ patch "three x ≠ literal hypotheses on one variable"
           (.append domainFile
             "\ntheorem negChain (n : Nat) (_h1 : n ≠ 1) (_h2 : n ≠ 2) (_h3 : n ≠ 3) : True := trivial\n") ]⟩
   | .duplicatedPrivateHelperLemma => .binary ⟨
-      three "alpha-equivalent private theorems in two modules"
+      patch "alpha-equivalent private theorems in two modules"
         (.write "FixtureDomain/DupA.lean" "private theorem dupHelper (n : Nat) : n + 0 = n := by omega\n")
-        (.write "FixtureDomain/DupB.lean" "private theorem dupHelperCopy (m : Nat) : m + 0 = m := by omega\n")
-        (.prepend domainFile "import FixtureDomain.DupA\nimport FixtureDomain.DupB\n"),
+        [ (.write "FixtureDomain/DupB.lean" "private theorem dupHelperCopy (m : Nat) : m + 0 = m := by omega\n"),
+          (.prepend domainFile "import FixtureDomain.DupA\nimport FixtureDomain.DupB\n") ],
       [] ⟩
   | .rawScalarIfChain => .binary ⟨
-      one "Nat == if/else-if chain of depth 3"
+      patch "Nat == if/else-if chain of depth 3"
         (.append domainFile
           "\ndef scalarChain (n : Nat) : Nat :=\n  if n == 1 then 10 else if n == 2 then 20 else if n == 3 then 30 else 0\n"),
-      [ one "String == if/else-if chain of depth 3"
+      [ patch "String == if/else-if chain of depth 3"
           (.append domainFile
             "\ndef stringChain (s : String) : Nat :=\n  if s == \"a\" then 1 else if s == \"b\" then 2 else if s == \"c\" then 3 else 0\n") ]⟩
   | .anonymousNestedConjProp => .binary ⟨
-      one "recursive Prop built as A ∧ (B ∧ True)"
+      patch "recursive Prop built as A ∧ (B ∧ True)"
         (.append domainFile
           "\ndef NestedConj : Nat → Prop\n  | 0 => True\n  | n + 1 => NestedConj n ∧ (n < 5 ∧ True)\n"),
       [] ⟩
@@ -865,129 +871,164 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
       "theorem myDouble_even (n : Nat) : myDouble n % 2 = 0 := by\n  rw [myDouble_eq_two_mul]; omega\n\n" ++
       "theorem myDouble_add (a b : Nat) : myDouble (a + b) = myDouble a + myDouble b := by\n  rw [myDouble_eq_two_mul, myDouble_eq_two_mul, myDouble_eq_two_mul]; omega\n"
     let factsModule (suffix : String) (label : String) : MutationPatch :=
-      two label (.write "FixtureDomain/Facts.lean" (facts ++ suffix)) (.prepend domainFile "import FixtureDomain.Facts\n")
+      patch label
+        (.write "FixtureDomain/Facts.lean" (facts ++ suffix))
+        [ (.prepend domainFile "import FixtureDomain.Facts\n") ]
     .binary ⟨
-      one "Nat.eq_of_testBit_eq with three case splits"
+      patch "Nat.eq_of_testBit_eq with three case splits"
         (.append domainFile
           "\ntheorem bitBlast (a b : Nat) (h : ∀ i, a.testBit i = b.testBit i) : b = a := by\n  apply Eq.symm\n  apply Nat.eq_of_testBit_eq\n  intro i\n  by_cases _h1 : i = 0 <;> by_cases _h2 : i = 1 <;> by_cases _h3 : i = 2 <;> exact h i\n"),
-      [ one "BitVec.eq_of_getElem_eq with three case splits"
+      [ patch "BitVec.eq_of_getElem_eq with three case splits"
           (.append domainFile
             "\ntheorem bitBlastBv (a b : BitVec 8) (h : ∀ i (hi : i < 8), a[i] = b[i]) : a = b := by\n  apply BitVec.eq_of_getElem_eq\n  intro i hi\n  by_cases _h1 : i = 0 <;> by_cases _h2 : i = 1 <;> by_cases _h3 : i = 2 <;> exact h i hi\n"),
         factsModule "" "recursive module with five theorems and no simp/grind lemma",
         factsModule "\n@[simp] def simpDef : Nat := 1\n" "recursive module with five theorems whose only @[simp] is on a def",
         factsModule "\nattribute [simp] Nat.add_comm\n" "recursive module with five theorems whose only simp is `attribute [simp]` of a foreign theorem" ]⟩
   | .stringSplicedCodegen => .binary ⟨
-      two "string-spliced runParserCategory + elabCommand in production exe"
+      patch "string-spliced runParserCategory + elabCommand in production exe"
         (.prepend mainFile "import Lean\n")
-        (.append mainFile
-          "\ndef splicedElab (nm : String) : Lean.Elab.Command.CommandElabM Unit := do\n  let env ← Lean.getEnv\n  match Lean.Parser.runParserCategory env `command (\"def \" ++ nm ++ \" : Nat := 1\") \"<spliced>\" with\n  | .ok stx => Lean.Elab.Command.elabCommand stx\n  | .error err => Lean.throwError err\n"),
+        [ (.append mainFile
+          "\ndef splicedElab (nm : String) : Lean.Elab.Command.CommandElabM Unit := do\n  let env ← Lean.getEnv\n  match Lean.Parser.runParserCategory env `command (\"def \" ++ nm ++ \" : Nat := 1\") \"<spliced>\" with\n  | .ok stx => Lean.Elab.Command.elabCommand stx\n  | .error err => Lean.throwError err\n") ],
       []⟩
   | .budgetOverrideInSource => .binary ⟨
-      one "set_option maxHeartbeats in pure core"
+      patch "set_option maxHeartbeats in pure core"
         (.append domainFile "\nset_option maxHeartbeats 4000000 in\ndef bigBudget : Nat := 1\n"),
-      [ one "set_option maxRecDepth in pure core"
+      [ patch "set_option maxRecDepth in pure core"
           (.append domainFile "\nset_option maxRecDepth 1024\n"),
-        one "set_option synthInstance.maxHeartbeats in pure core"
+        patch "set_option synthInstance.maxHeartbeats in pure core"
           (.append domainFile "\nset_option synthInstance.maxHeartbeats 40000 in\ndef synthBudget : Nat := 1\n"),
-        one "set_option maxHeartbeats in production exe"
+        patch "set_option maxHeartbeats in production exe"
           (.replace mainFile "def main : IO UInt32 := pure 0"
             "set_option maxHeartbeats 4000000 in\ndef main : IO UInt32 := pure 0"),
-        four "set_option maxRecDepth in metaLib"
+        patch "set_option maxRecDepth in metaLib"
           (.replace lakefile "shellLib = \"FixtureShell\"" "shellLib = \"FixtureShell\"\nmetaLib = \"FixtureMeta\"")
-          (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
-            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]")
-          (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n")
-          (.write "FixtureMeta.lean" "import Lean\nnamespace FixtureMeta\nset_option maxRecDepth 2000 in\ndef elabBudget : Lean.Elab.Command.CommandElabM Unit := pure ()\nend FixtureMeta\n") ]⟩
+          [ (.replace lakefile "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
+            "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"FixtureMeta\", \"fixture_app\", \"fixture_tests\"]"),
+            (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n"),
+            (.write "FixtureMeta.lean" "import Lean\nnamespace FixtureMeta\nset_option maxRecDepth 2000 in\ndef elabBudget : Lean.Elab.Command.CommandElabM Unit := pure ()\nend FixtureMeta\n") ] ]⟩
   | .unanchoredEmitter => .binary ⟨
-      three "unproved recursive AST emitter in domain pure core"
+      patch "unproved recursive AST emitter in domain pure core"
         (.append domainFile
           "\ninductive MiniExpr where\n  | leaf\n  | node (a b : MiniExpr)\n\ndef MiniExpr.emit : MiniExpr → String\n  | .leaf => \"x\"\n  | .node a b => \"(\" ++ a.emit ++ \",\" ++ b.emit ++ \")\"\n")
-        (.prepend mainFile "import FixtureDomain\n")
-        (.replace mainFile "def main : IO UInt32 := pure 0"
-          "def main : IO UInt32 := do\n  let _ := MiniExpr.emit .leaf\n  pure 0"),
+        [ (.prepend mainFile "import FixtureDomain\n"),
+          (.replace mainFile "def main : IO UInt32 := pure 0"
+          "def main : IO UInt32 := do\n  let _ := MiniExpr.emit .leaf\n  pure 0") ],
       []⟩
   | .deadParallelSurface => .binary ⟨
-      one "uncalled surface table over multi-constructor inductive in domain pure core"
+      patch "uncalled surface table over multi-constructor inductive in domain pure core"
         (.append domainFile
           "\ninductive MiniMode where\n  | fast\n  | slow\n\ndef MiniMode.label : MiniMode → String\n  | .fast => \"fast\"\n  | .slow => \"slow\"\n"),
       []⟩
   | .testBypassesHarness => .binary ⟨
-      one "direct IO.Process.output in Tests/Main.lean outside harness"
+      patch "direct IO.Process.output in Tests/Main.lean outside harness"
         (.write "Tests/Main.lean"
           "def rogueSubproc : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n\ndef main : IO UInt32 := rogueSubproc\n"),
-      [ four "direct IO.Process.spawn in Tests/Main.lean despite declared testHarnessModule"
+      [ patch "direct IO.Process.spawn in Tests/Main.lean despite declared testHarnessModule"
           (.replace lakefile "shellLib = \"FixtureShell\""
             "shellLib = \"FixtureShell\"\ntestLib = \"Tests\"\ntestHarnessModule = \"Tests.Harness\"")
-          (.append lakefile "\n[[lean_lib]]\nname = \"Tests\"\nroots = [\"Tests.Harness\"]\n")
-          (.write "Tests/Harness.lean"
-            "namespace Tests.Harness\ndef runTrue : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\nend Tests.Harness\n")
-          (.write "Tests/Main.lean"
-            "import Tests.Harness\n\ndef bypassSpawn : IO UInt32 := do\n  let _ ← IO.Process.spawn { cmd := \"true\" }\n  Tests.Harness.runTrue\n\ndef main : IO UInt32 := bypassSpawn\n") ]⟩
+          [ (.append lakefile "\n[[lean_lib]]\nname = \"Tests\"\nroots = [\"Tests.Harness\"]\n"),
+            (.write "Tests/Harness.lean"
+            (externalToolRunTrueSrc "Tests.Harness")),
+            (.write "Tests/Main.lean"
+            "import Tests.Harness\n\ndef bypassSpawn : IO UInt32 := do\n  let _ ← IO.Process.spawn { cmd := \"true\" }\n  Tests.Harness.runTrue\n\ndef main : IO UInt32 := bypassSpawn\n") ] ]⟩
   | .pureLogicInRuntimeTest => .binary ⟨
-      one "IO test reaching FixtureDomain.Color.next with zero runtime boundary"
+      patch "IO test reaching FixtureDomain.Color.next with zero runtime boundary"
         (.write "Tests/Main.lean"
           "import FixtureDomain\n\ndef pureDisguisedAsIO : IO Bool := pure (FixtureDomain.Color.next .red == .green)\n\ndef main : IO UInt32 := do\n  let _ ← pureDisguisedAsIO\n  pure 0\n"),
-      [ one "ExceptT String IO test reaching FixtureDomain.Color.next with zero runtime boundary"
+      [ patch "ExceptT String IO test reaching FixtureDomain.Color.next with zero runtime boundary"
           (.write "Tests/Main.lean"
             "import FixtureDomain\n\ndef pureExceptT : ExceptT String IO Unit :=\n  if FixtureDomain.Color.next .red == .green then pure () else throw \"mismatch\"\n\ndef main : IO UInt32 := pure 0\n") ]⟩
   | .duplicateViolationWitness =>
     let harnessSrc :=
-      "namespace Tests.Harness\ndef runTrue : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\nend Tests.Harness\n"
+      (externalToolRunTrueSrc "Tests.Harness")
     .binary ⟨
-      four "two subprocess tests both witnessing sorryInDeclaration via testHarnessModule"
+      patch "two subprocess tests both witnessing sorryInDeclaration via testHarnessModule"
         (.replace lakefile "shellLib = \"FixtureShell\""
           "shellLib = \"FixtureShell\"\ntestLib = \"Tests\"\ntestHarnessModule = \"Tests.Harness\"")
-        (.append lakefile "\n[[lean_lib]]\nname = \"Tests\"\nroots = [\"Tests.Harness\"]\n")
-        (.write "Tests/Harness.lean" harnessSrc)
-        (.write "Tests/Main.lean"
-          "import Tests.Harness\n\ndef testDupA : IO UInt32 := do\n  let _ := \"sorryInDeclaration\"\n  Tests.Harness.runTrue\n\ndef testDupB : IO UInt32 := do\n  let _ := \"sorryInDeclaration\"\n  Tests.Harness.runTrue\n\ndef main : IO UInt32 := do\n  let _ ← testDupA\n  testDupB\n"),
-      [ four "extra subprocess test duplicates witness covered by canonicalCounterexampleDecl"
+        [ (.append lakefile "\n[[lean_lib]]\nname = \"Tests\"\nroots = [\"Tests.Harness\"]\n"),
+          (.write "Tests/Harness.lean" harnessSrc),
+          (.write "Tests/Main.lean"
+          "import Tests.Harness\n\ndef testDupA : IO UInt32 := do\n  let _ := \"sorryInDeclaration\"\n  Tests.Harness.runTrue\n\ndef testDupB : IO UInt32 := do\n  let _ := \"sorryInDeclaration\"\n  Tests.Harness.runTrue\n\ndef main : IO UInt32 := do\n  let _ ← testDupA\n  testDupB\n") ],
+      [ patch "extra subprocess test duplicates witness covered by canonicalCounterexampleDecl"
           (.replace lakefile "shellLib = \"FixtureShell\""
             "shellLib = \"FixtureShell\"\ntestLib = \"Tests\"\ntestHarnessModule = \"Tests.Harness\"\ncanonicalCounterexampleDecl = \"canonTable\"")
-          (.append lakefile "\n[[lean_lib]]\nname = \"Tests\"\nroots = [\"Tests.Harness\"]\n")
-          (.write "Tests/Harness.lean" harnessSrc)
-          (.write "Tests/Main.lean"
-            "import Tests.Harness\n\ndef canonTable : IO UInt32 := do\n  let _ := \"weakBuildOption\"\n  Tests.Harness.runTrue\n\ndef extraWitness : IO UInt32 := do\n  let _ := \"weakBuildOption\"\n  Tests.Harness.runTrue\n\ndef main : IO UInt32 := do\n  let _ ← canonTable\n  extraWitness\n") ]⟩
+          [ (.append lakefile "\n[[lean_lib]]\nname = \"Tests\"\nroots = [\"Tests.Harness\"]\n"),
+            (.write "Tests/Harness.lean" harnessSrc),
+            (.write "Tests/Main.lean"
+            "import Tests.Harness\n\ndef canonTable : IO UInt32 := do\n  let _ := \"weakBuildOption\"\n  Tests.Harness.runTrue\n\ndef extraWitness : IO UInt32 := do\n  let _ := \"weakBuildOption\"\n  Tests.Harness.runTrue\n\ndef main : IO UInt32 := do\n  let _ ← canonTable\n  extraWitness\n") ] ]⟩
   | .subsumedByKernelProof => .binary ⟨
-      one "ground Bool test of FixtureDomain.Color.next subsumed by kernel theorem Color.next_next"
+      patch "ground Bool test of FixtureDomain.Color.next subsumed by kernel theorem Color.next_next"
         (.write "Tests/Main.lean"
           "import FixtureDomain\n\ndef groundColorCheck : Bool := FixtureDomain.Color.next .red == .green\n\ndef main : IO UInt32 := pure 0\n"),
-      [ one "ground 0-binder theorem testing FixtureDomain.Color.next subsumed by Color.next_next"
+      [ patch "ground 0-binder theorem testing FixtureDomain.Color.next subsumed by Color.next_next"
           (.write "Tests/Main.lean"
             "import FixtureDomain\n\ntheorem groundColorExample : FixtureDomain.Color.next .red = .green := rfl\n\ndef main : IO UInt32 := pure 0\n") ]⟩
   | .untestedBoundaryConstructor => .binary ⟨
-      three "2-ctor ToolCmd passed to FixtureShell.ExternalTool where Tests.Main only tests .ping"
+      patch "2-ctor ToolCmd passed to FixtureShell.ExternalTool where Tests.Main only tests .ping"
         (.append domainFile
           "\ninductive ToolCmd where\n  | ping\n  | pong\n  deriving BEq, DecidableEq\n")
-        (.write "FixtureShell/ExternalTool.lean"
-          "import FixtureDomain\n\nnamespace FixtureShell.ExternalTool\n\ndef runTrue : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n\ndef runToolCmd (c : ToolCmd) : IO UInt32 := do\n  let bin := match c with | .ping => \"true\" | .pong => \"true\"\n  let out ← IO.Process.output { cmd := bin }\n  pure out.exitCode\n\nend FixtureShell.ExternalTool\n")
-        (.write "Tests/Main.lean"
-          "import FixtureDomain\nimport FixtureShell.ExternalTool\n\ndef testPingOnly : IO UInt32 :=\n  FixtureShell.ExternalTool.runToolCmd .ping\n\ndef main : IO UInt32 := testPingOnly\n"),
-      [ three "explicit [exophial].boundaryEnums = [\"CliAction\"] where Tests.Main only tests .check"
+        [ (.write "FixtureShell/ExternalTool.lean"
+          "import FixtureDomain\n\nnamespace FixtureShell.ExternalTool\n\ndef runTrue : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n\ndef runToolCmd (c : ToolCmd) : IO UInt32 := do\n  let bin := match c with | .ping => \"true\" | .pong => \"true\"\n  let out ← IO.Process.output { cmd := bin }\n  pure out.exitCode\n\nend FixtureShell.ExternalTool\n"),
+          (.write "Tests/Main.lean"
+          "import FixtureDomain\nimport FixtureShell.ExternalTool\n\ndef testPingOnly : IO UInt32 :=\n  FixtureShell.ExternalTool.runToolCmd .ping\n\ndef main : IO UInt32 := testPingOnly\n") ],
+      [ patch "explicit [exophial].boundaryEnums = [\"CliAction\"] where Tests.Main only tests .check"
           (.replace lakefile "shellLib = \"FixtureShell\""
             "shellLib = \"FixtureShell\"\nboundaryEnums = [\"CliAction\"]")
-          (.append domainFile
-            "\ninductive CliAction where\n  | check\n  | format\n  deriving BEq, DecidableEq\n")
-          (.write "Tests/Main.lean"
-            "import FixtureDomain\n\ndef testCliCheck : IO UInt32 := do\n  let _ := CliAction.check\n  let _ ← IO.getEnv \"HOME\"\n  pure 0\n\ndef main : IO UInt32 := testCliCheck\n") ]⟩
+          [ (.append domainFile
+            "\ninductive CliAction where\n  | check\n  | format\n  deriving BEq, DecidableEq\n"),
+            (.write "Tests/Main.lean"
+            "import FixtureDomain\n\ndef testCliCheck : IO UInt32 := do\n  let _ := CliAction.check\n  let _ ← IO.getEnv \"HOME\"\n  pure 0\n\ndef main : IO UInt32 := testCliCheck\n") ] ]⟩
   | .disallowedFormForModuleRole => .binary ⟨
-      two "shell module declares a pure domain structure"
+      patch "shell module declares a pure domain structure"
         (.write "FixtureShell/PureStruct.lean"
           "import FixtureDomain\n\nstructure ShellPureLeak where\n  color : FixtureDomain.Color\n")
-        (.prepend "FixtureShell.lean" "import FixtureShell.PureStruct\n"),
-      [ two "shell module declares a public kernel theorem"
+        [ (.prepend "FixtureShell.lean" "import FixtureShell.PureStruct\n") ],
+      [ patch "shell module declares a public kernel theorem"
           (.write "FixtureShell/ThmLeak.lean"
             "theorem shellThmLeak (n : Nat) : n + 0 = n := by omega\n")
-          (.prepend "FixtureShell.lean" "import FixtureShell.ThmLeak\n"),
-        two "shell module declares a pure helper def"
+          [ (.prepend "FixtureShell.lean" "import FixtureShell.ThmLeak\n") ],
+        patch "shell module declares a pure helper def"
           (.write "FixtureShell/PureDefLeak.lean"
             "def shellPureHelper (n : Nat) : Nat := n + 1\n")
-          (.prepend "FixtureShell.lean" "import FixtureShell.PureDefLeak\n"),
-        one "exe root module declares a pure helper def"
+          [ (.prepend "FixtureShell.lean" "import FixtureShell.PureDefLeak\n") ],
+        patch "exe root module declares a pure helper def"
           (.append mainFile "\ndef exePureHelper (n : Nat) : Nat := n + 1\n"),
-        two "exe root module declares a pure domain structure"
+        patch "exe root module declares a pure domain structure"
           (.prepend mainFile "import FixtureDomain\n")
-          (.append mainFile "\nstructure ExeDomainLeak where\n  color : FixtureDomain.Color\n") ]⟩
+          [.append mainFile "\nstructure ExeDomainLeak where\n  color : FixtureDomain.Color\n"] ]⟩
+  | .unreachableRuntimeDecl =>
+    let exeOnlyDefaults :=
+      FileEdit.replace lakefile
+        "defaultTargets = [\"FixtureDomain\", \"FixtureInspect\", \"FixtureShell\", \"fixture_app\", \"fixture_tests\"]"
+        "defaultTargets = [\"fixture_app\", \"fixture_tests\"]"
+    let wiredMain :=
+      FileEdit.write mainFile (
+        "import FixtureDomain\nimport FixtureInspect\nimport FixtureShell\n\n" ++
+        "def main : IO UInt32 := do\n" ++
+        "  let _ := FixtureDomain.Color.next .red\n" ++
+        "  let _ := FixtureInspect.flip .green\n" ++
+        "  FixtureShell.ExternalTool.runTrue\n")
+    .binary ⟨
+      patch "uncalled non-Prop def deadPureHelper in non-exported pure lib (bare barrel import)"
+        exeOnlyDefaults
+        [ wiredMain,
+          .append domainFile "\ndef deadPureHelper (n : Nat) : Nat := n + 1\n" ],
+      [ patch "uncalled non-Prop def deadShellHelper : IO Unit in non-exported shell lib"
+          exeOnlyDefaults
+          [ wiredMain,
+            .write "FixtureShell/DeadHelper.lean" "def deadShellHelper : IO Unit := pure ()\n",
+            .prepend "FixtureShell.lean" "import FixtureShell.DeadHelper\n" ],
+        patch "uncalled private runtime def in exported pure library"
+          (.append domainFile "\nprivate def deadExportedPrivate (n : Nat) : Nat := n + 1\n") ]⟩
+  | .incompleteInvariantLedger => .binary ⟨
+      patch "declared Construction machine-clause in docs/invariants.md with zero Enforces bindings"
+        (.write "docs/invariants.md"
+          "# Invariants\n\n- **INV-DEMO-01** (`machine-clause`, rung: `Construction`): demo invariant.\n"),
+      [ patch "declared Proof machine-clause in docs/invariants.md bound to a non-theorem def"
+          (.write "docs/invariants.md"
+            "# Invariants\n\n- **INV-DEMO-02** (`machine-clause`, rung: `Proof`): demo proof invariant.\n")
+          [ .append domainFile
+              "\n/-- Enforces: INV-DEMO-02 -/\ndef demoNotAProof (n : Nat) : Nat := n + 1\n" ] ]⟩
 
 /-! ### Scratch repository plumbing -/
 
@@ -1024,38 +1065,12 @@ private def applyEdit (dir : System.FilePath) : FileEdit → IO Unit
 private def templateFiles : List (String × String) := [
   ("lean-toolchain", "leanprover/lean4:v4.35.0\n"),
   (".gitignore", ".lake/\n"),
-  (lakefile, r##"name = "fixture"
-defaultTargets = ["FixtureDomain", "FixtureInspect", "FixtureShell", "fixture_app", "fixture_tests"]
-testDriver = "fixture_tests"
-enableArtifactCache = true
-restoreAllArtifacts = true
-
-[leanOptions]
-autoImplicit = false
-relaxedAutoImplicit = false
-warningAsError = true
-
-[exophial]
-inspectionLib = "FixtureInspect"
-shellLib = "FixtureShell"
-
-[[lean_lib]]
-name = "FixtureDomain"
-
-[[lean_lib]]
-name = "FixtureInspect"
-
-[[lean_lib]]
-name = "FixtureShell"
-
-[[lean_exe]]
-name = "fixture_app"
-root = "FixtureMain"
-
-[[lean_exe]]
-name = "fixture_tests"
-root = "Tests.Main"
-"##),
+  (lakefile, mkStrictLakefile "fixture"
+    ["FixtureDomain", "FixtureInspect", "FixtureShell", "fixture_app", "fixture_tests"]
+    "fixture_tests"
+    [("inspectionLib", "\"FixtureInspect\""), ("shellLib", "\"FixtureShell\"")]
+    ["FixtureDomain", "FixtureInspect", "FixtureShell"]
+    [("fixture_app", "FixtureMain"), ("fixture_tests", "Tests.Main")]),
   (domainFile, r##"/-! Fixture domain pure core. -/
 
 namespace FixtureDomain
@@ -1087,31 +1102,26 @@ def flip : FixtureDomain.Color → FixtureDomain.Color := FixtureDomain.Color.ne
 end FixtureInspect
 "##),
   ("FixtureShell.lean", "import FixtureShell.ExternalTool\n"),
-  ("FixtureShell/ExternalTool.lean", r##"/-! Fixture authorized subprocess module. -/
-
-namespace FixtureShell.ExternalTool
-
-def runTrue : IO UInt32 := do
-  let out ← IO.Process.output { cmd := "true" }
-  pure out.exitCode
-
-end FixtureShell.ExternalTool
-"##),
+  ("FixtureShell/ExternalTool.lean", "/-! Fixture authorized subprocess module. -/\n\n" ++ externalToolRunTrueSrc "FixtureShell.ExternalTool"),
   (mainFile, "import FixtureShell\n\ndef main : IO UInt32 := pure 0\n"),
   ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")]
 
 private def mustSucceed (what : String) (o : CmdResult) : IO Unit :=
   if o.exitCode != 0 then throw (IO.userError (failureText what o)) else pure ()
 
+private def initGitRepo (ops : HarnessOps) (dir : System.FilePath) (label : String)
+    (msg : String := "init") : IO Unit := do
+  mustSucceed s!"{label} git init" (← runIn ops dir "git" #["init", "-q", "."])
+  mustSucceed s!"{label} git add" (← runIn ops dir "git" #["add", "-A"])
+  mustSucceed s!"{label} git commit"
+    (← runIn ops dir "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", msg])
+
 /-- Write, `git init`, and `lake build` the pristine fixture exactly once. -/
 private def buildTemplate (ops : HarnessOps) (dir : System.FilePath)
     (lakeEnv : Array (String × Option String)) : IO Unit := do
   for (path, content) in templateFiles do
     applyEdit dir (.write path content)
-  mustSucceed "git init" (← runIn ops dir "git" #["init", "-q", "."])
-  mustSucceed "git add" (← runIn ops dir "git" #["add", "-A"])
-  mustSucceed "git commit"
-    (← runIn ops dir "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "fixture"])
+  initGitRepo ops dir "template" "fixture"
   mustSucceed "baseline lake build" (← runIn ops dir "lake" #["build"] lakeEnv)
 
 private def freshCopy (template dest : System.FilePath) : IO Unit := do
@@ -1242,6 +1252,7 @@ private def idiomEdits : List FileEdit := [
     "theorem ground4 : stepCount 3 = 4 := by decide\n" ++
     "theorem ground5 : stepCount 4 = 5 := by decide\n\n" ++
     "private def privAdd : Nat → Nat → Nat\n  | 0, b => b\n  | a + 1, b => privAdd a b + 1\n\n" ++
+    "def runPrivAdd (a b : Nat) : Nat := privAdd a b\n\n" ++
     "private theorem privAdd_ge_1 (a b : Nat) : b ≤ privAdd a b := by\n  induction a with\n  | zero => exact Nat.le_refl _\n  | succ k ih => simp [privAdd]; omega\n" ++
     "private theorem privAdd_ge_2 (a b : Nat) : a ≤ privAdd a b := by\n  induction a with\n  | zero => exact Nat.zero_le _\n  | succ k ih => simp [privAdd]; omega\n" ++
     "private theorem privAdd_eq (a b : Nat) : privAdd a b = a + b := by\n  induction a with\n  | zero => simp [privAdd]\n  | succ k ih => simp [privAdd, ih]; omega\n" ++
@@ -1367,10 +1378,7 @@ private def shellEdges : List ShellEdge := [
       IO.FS.createDirAll srcRepo
       IO.FS.writeFile (srcRepo / "lakefile.lean")
         "import Lake\nopen Lake DSL\nrun_cmd IO.FS.writeFile \"pwned\" \"1\"\npackage evil_bare\n"
-      mustSucceed "git init evil src" (← runIn ops srcRepo "git" #["init", "-q", "."])
-      mustSucceed "git add evil src" (← runIn ops srcRepo "git" #["add", "-A"])
-      mustSucceed "git commit evil src"
-        (← runIn ops srcRepo "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "evil"])
+      initGitRepo ops srcRepo "evil src" "evil"
       mustSucceed "git clone --bare" (← runIn ops dir "git" #["clone", "-q", "--bare", srcRepo.toString, bareRepo.toString])
       IO.FS.removeDirAll srcRepo
       applyEdit dir (.append lakefile s!"\n[[require]]\nname = \"evil_bare\"\ngit = \"file://{bareRepo}\"\n")
@@ -1382,10 +1390,7 @@ private def shellEdges : List ShellEdge := [
       IO.FS.createDirAll srcRepo
       IO.FS.writeFile (srcRepo / "lakefile.lean")
         "import Lake\nopen Lake DSL\nrun_cmd IO.FS.writeFile \"pwned\" \"1\"\npackage evil_local\n"
-      mustSucceed "git init evil src" (← runIn ops srcRepo "git" #["init", "-q", "."])
-      mustSucceed "git add evil src" (← runIn ops srcRepo "git" #["add", "-A"])
-      mustSucceed "git commit evil src"
-        (← runIn ops srcRepo "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "evil"])
+      initGitRepo ops srcRepo "evil src" "evil"
       mustSucceed "git clone --bare" (← runIn ops dir "git" #["clone", "-q", "--bare", srcRepo.toString, bareRepo.toString])
       IO.FS.removeDirAll srcRepo
       applyEdit dir (.append lakefile s!"\n[[require]]\nname = \"evil_local\"\ngit = \"{bareRepo}\"\n")
@@ -1396,10 +1401,7 @@ private def shellEdges : List ShellEdge := [
       IO.FS.createDirAll relRepo
       IO.FS.writeFile (relRepo / "lakefile.lean")
         "import Lake\nopen Lake DSL\npackage evil_rel\n"
-      mustSucceed "git init rel" (← runIn ops relRepo "git" #["init", "-q", "."])
-      mustSucceed "git add rel" (← runIn ops relRepo "git" #["add", "-A"])
-      mustSucceed "git commit rel"
-        (← runIn ops relRepo "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "evil"])
+      initGitRepo ops relRepo "rel" "evil"
       applyEdit dir (.append lakefile "\n[[require]]\nname = \"evil_rel\"\ngit = \"./.evil-rel-git\"\n")
     expected := "lakefile.lean is forbidden" },
   { label := "unmaterialized local git [[require]] refused before lake runs (DA-LEAN-01)"
@@ -1407,10 +1409,7 @@ private def shellEdges : List ShellEdge := [
       let cleanRepo := dir / ".clean-git-dep"
       IO.FS.createDirAll cleanRepo
       IO.FS.writeFile (cleanRepo / "lakefile.toml") "name = \"clean_dep\"\n"
-      mustSucceed "git init clean" (← runIn ops cleanRepo "git" #["init", "-q", "."])
-      mustSucceed "git add clean" (← runIn ops cleanRepo "git" #["add", "-A"])
-      mustSucceed "git commit clean"
-        (← runIn ops cleanRepo "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "clean"])
+      initGitRepo ops cleanRepo "clean" "clean"
       applyEdit dir (.append lakefile s!"\n[[require]]\nname = \"clean_dep\"\ngit = \"file://{cleanRepo}\"\n")
     expected := "unmaterialized git dependency" },
   { label := "missing lean-toolchain"
@@ -1790,56 +1789,30 @@ private def runContractionE2E (ops : HarnessOps) (bin template scratch : System.
     2. Version B strictly reduces `totalValueNodes` (`reportB.totalValueNodes.val < reportA.totalValueNodes.val`),
     3. Version B strictly reduces total duplicated savings, and
     4. Repeated scans are bit-for-bit deterministic (`reportA == reportA2`). -/
+private def mkTransformFn (fnName argVar succVar baseExpr : String) : String :=
+  s!"def {fnName} ({argVar} : Nat) : Nat :=\n" ++
+  s!"  match {argVar} with\n" ++
+  s!"  | 0 => {baseExpr}\n" ++
+  s!"  | {succVar} + 1 =>\n" ++
+  s!"    if {succVar} < 100 then\n" ++
+  s!"      let scaled := {succVar} * 3 + 7\n" ++
+  "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
+  "    else\n" ++
+  s!"      let clamped := {succVar} - 100\n" ++
+  "      clamped * 2 + 41\n\n"
+
 private def runExprCompressionE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
     (scratch : System.FilePath) :
     IO (Except String Unit) := do
   let dir := scratch / "expr-compression-e2e"
   try
     IO.FS.createDirAll dir
-    let sysroot ← Lean.findSysroot
-    let leanBin := sysroot / "bin" / "lean"
     let dupSrc :=
       "namespace DupFixture\n\n" ++
-      "def transformAlpha (x : Nat) : Nat :=\n" ++
-      "  match x with\n" ++
-      "  | 0 => 1\n" ++
-      "  | n + 1 =>\n" ++
-      "    if n < 100 then\n" ++
-      "      let scaled := n * 3 + 7\n" ++
-      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
-      "    else\n" ++
-      "      let clamped := n - 100\n" ++
-      "      clamped * 2 + 41\n\n" ++
-      "def transformBeta (y : Nat) : Nat :=\n" ++
-      "  match y with\n" ++
-      "  | 0 => 2\n" ++
-      "  | m + 1 =>\n" ++
-      "    if m < 100 then\n" ++
-      "      let scaled := m * 3 + 7\n" ++
-      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
-      "    else\n" ++
-      "      let clamped := m - 100\n" ++
-      "      clamped * 2 + 41\n\n" ++
-      "def transformGamma (z : Nat) : Nat :=\n" ++
-      "  match z with\n" ++
-      "  | 0 => 3\n" ++
-      "  | k + 1 =>\n" ++
-      "    if k < 100 then\n" ++
-      "      let scaled := k * 3 + 7\n" ++
-      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
-      "    else\n" ++
-      "      let clamped := k - 100\n" ++
-      "      clamped * 2 + 41\n\n" ++
-      "def transformDelta (w : Nat) : Nat :=\n" ++
-      "  match w with\n" ++
-      "  | 0 => 4\n" ++
-      "  | j + 1 =>\n" ++
-      "    if j < 100 then\n" ++
-      "      let scaled := j * 3 + 7\n" ++
-      "      if scaled % 2 == 0 then scaled / 2 + 11 else scaled * 2 + 13\n" ++
-      "    else\n" ++
-      "      let clamped := j - 100\n" ++
-      "      clamped * 2 + 41\n\n" ++
+      mkTransformFn "transformAlpha" "x" "n" "1" ++
+      mkTransformFn "transformBeta"  "y" "m" "2" ++
+      mkTransformFn "transformGamma" "z" "k" "3" ++
+      mkTransformFn "transformDelta" "w" "j" "4" ++
       "end DupFixture\n"
     let composedSrc :=
       "namespace ComposedFixture\n\n" ++
@@ -1858,21 +1831,9 @@ private def runExprCompressionE2E (ops : HarnessOps) (searchPathMutex : Std.Mute
       "def transformGamma (z : Nat) : Nat := transformPipeline 3 z\n" ++
       "def transformDelta (w : Nat) : Nat := transformPipeline 4 w\n\n" ++
       "end ComposedFixture\n"
-    let dupFile := dir / "DupFixture.lean"
-    let compFile := dir / "ComposedFixture.lean"
-    IO.FS.writeFile dupFile dupSrc
-    IO.FS.writeFile compFile composedSrc
-    let compile (src outOlean : System.FilePath) : IO (Except String Unit) := do
-      let out ← ops.runCmd leanBin
-        #["-R", dir.toString, "-o", outOlean.toString, src.toString]
-        dir #[("LEAN_PATH", some dir.toString)]
-      if out.exitCode != 0 then
-        return .error (failureText s!"compiling {src} failed" out)
-      return .ok ()
-    if let .error e ← compile dupFile (dir / "DupFixture.olean") then
-      return .error e
-    if let .error e ← compile compFile (dir / "ComposedFixture.olean") then
-      return .error e
+    let sysroot ← match ← compileLeanFiles ops dir [("DupFixture", dupSrc), ("ComposedFixture", composedSrc)] with
+      | .ok s => pure s
+      | .error e => return .error e
     let sp : Lean.SearchPath := [dir, sysroot / "lib" / "lean"]
     let (repA, repA2, repB) ← searchPathMutex.atomically do
       let rA ←
@@ -1931,8 +1892,6 @@ private def runExprCompressionStructBundleAndChainE2E (ops : HarnessOps)
   let dir := scratch / "expr-compression-bundles-chains-e2e"
   try
     IO.FS.createDirAll dir
-    let sysroot ← Lean.findSysroot
-    let leanBin := sysroot / "bin" / "lean"
     let dupSrc :=
       "namespace BundleChainDup\n\n" ++
       "structure TargetAlpha where\n" ++
@@ -1970,21 +1929,9 @@ private def runExprCompressionStructBundleAndChainE2E (ops : HarnessOps)
       "def collectAlpha (a : TargetAlpha) : List String := a.opts.all\n" ++
       "def collectBeta (b : TargetBeta) : List String := b.opts.all\n\n" ++
       "end BundleFactored\n"
-    let dupFile := dir / "BundleChainDup.lean"
-    let facFile := dir / "BundleFactored.lean"
-    IO.FS.writeFile dupFile dupSrc
-    IO.FS.writeFile facFile factoredSrc
-    let compile (src outOlean : System.FilePath) : IO (Except String Unit) := do
-      let out ← ops.runCmd leanBin
-        #["-R", dir.toString, "-o", outOlean.toString, src.toString]
-        dir #[("LEAN_PATH", some dir.toString)]
-      if out.exitCode != 0 then
-        return .error (failureText s!"compiling {src} failed" out)
-      return .ok ()
-    if let .error e ← compile dupFile (dir / "BundleChainDup.olean") then
-      return .error e
-    if let .error e ← compile facFile (dir / "BundleFactored.olean") then
-      return .error e
+    let sysroot ← match ← compileLeanFiles ops dir [("BundleChainDup", dupSrc), ("BundleFactored", factoredSrc)] with
+      | .ok s => pure s
+      | .error e => return .error e
     let (envDup, envFac) ← searchPathMutex.atomically do
       let prevSp ← Lean.searchPathRef.get
       try
@@ -2014,51 +1961,41 @@ private def runExprCompressionStructBundleAndChainE2E (ops : HarnessOps)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- Shared runner for standalone positive-control E2E fixtures: writes files, initializes a git
+    repo, runs `lake build`, asserts `aspergillus --json check` passes cleanly, and cleans up. -/
+private def runPositiveFixtureE2E (ops : HarnessOps) (bin scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) (dirName label : String)
+    (files : List (String × String)) : IO (Except String Unit) := do
+  let base := scratch / dirName
+  try
+    IO.FS.createDirAll base
+    for (rel, content) in [("lean-toolchain", "leanprover/lean4:v4.35.0\n"), (".gitignore", ".lake/\n")] ++ files do
+      applyEdit base (.write rel content)
+    initGitRepo ops base label
+    let b0 ← runIn ops base "lake" #["build"] lakeEnv
+    if b0.exitCode != 0 then
+      return .error (failureText s!"{label} lake build" b0)
+    match ← runCheck ops bin base lakeEnv with
+    | .error e => return .error s!"{label}: {e}"
+    | .ok v => return expectClean v
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll base).toBaseIO
+
 /-- Positive-control E2E for `Region`-driven shell entrypoint confinement
     (`checkShellRegionConfinement`): `[exophial] chartModule = "PureCore.Chart"` +
     `trampolineModule = "AppShell.Trampoline"` where `Main.main` routes cleanly through
     `AppShell.Trampoline` driving `PureCore.Chart.Region` → PASS (exit 0).
     (All negative refusals live authoritatively in `counterexample`.) -/
 private def runRegionConfinementPositiveE2E (ops : HarnessOps) (bin scratch : System.FilePath)
-    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
-  let base := scratch / "region-confinement-pos"
-  let writeBase (rel content : String) : IO Unit := applyEdit base (.write rel content)
-  try
-    IO.FS.createDirAll base
-    writeBase "lean-toolchain" "leanprover/lean4:v4.35.0\n"
-    writeBase ".gitignore" ".lake/\n"
-    writeBase "lakefile.toml" r##"name = "region_fixture"
-defaultTargets = ["PureCore", "AppShell", "region_app", "region_tests"]
-testDriver = "region_tests"
-enableArtifactCache = true
-restoreAllArtifacts = true
-
-[leanOptions]
-autoImplicit = false
-relaxedAutoImplicit = false
-warningAsError = true
-
-[exophial]
-shellLib = "AppShell"
-chartModule = "PureCore.Chart"
-trampolineModule = "AppShell.Trampoline"
-
-[[lean_lib]]
-name = "PureCore"
-
-[[lean_lib]]
-name = "AppShell"
-
-[[lean_exe]]
-name = "region_app"
-root = "Main"
-
-[[lean_exe]]
-name = "region_tests"
-root = "Tests.Main"
-"##
-    writeBase "PureCore.lean" "import PureCore.Chart\n"
-    writeBase "PureCore/Chart.lean" r##"namespace PureCore.Chart
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) :=
+  runPositiveFixtureE2E ops bin scratch lakeEnv "region-confinement-pos" "region positive" [
+    ("lakefile.toml", mkStrictLakefile "region_fixture"
+      ["PureCore", "AppShell", "region_app", "region_tests"] "region_tests"
+      [("shellLib", "\"AppShell\""), ("chartModule", "\"PureCore.Chart\""), ("trampolineModule", "\"AppShell.Trampoline\"")]
+      ["PureCore", "AppShell"] [("region_app", "Main"), ("region_tests", "Tests.Main")]),
+    ("PureCore.lean", "import PureCore.Chart\n"),
+    ("PureCore/Chart.lean", r##"namespace PureCore.Chart
 
 inductive Phase where
   | ready
@@ -2072,17 +2009,10 @@ def step : Region → Region
   | ⟨.done⟩  => ⟨.done⟩
 
 end PureCore.Chart
-"##
-    writeBase "AppShell.lean" "import AppShell.ExternalTool\nimport AppShell.Trampoline\n"
-    writeBase "AppShell/ExternalTool.lean" r##"namespace AppShell.ExternalTool
-
-def runTrue : IO UInt32 := do
-  let out ← IO.Process.output { cmd := "true" }
-  pure out.exitCode
-
-end AppShell.ExternalTool
-"##
-    writeBase "AppShell/Trampoline.lean" r##"import PureCore.Chart
+"##),
+    ("AppShell.lean", "import AppShell.ExternalTool\nimport AppShell.Trampoline\n"),
+    ("AppShell/ExternalTool.lean", externalToolRunTrueSrc "AppShell.ExternalTool"),
+    ("AppShell/Trampoline.lean", r##"import PureCore.Chart
 import AppShell.ExternalTool
 
 namespace AppShell.Trampoline
@@ -2094,22 +2024,9 @@ def run : IO UInt32 := do
   | .done  => AppShell.ExternalTool.runTrue
 
 end AppShell.Trampoline
-"##
-    writeBase "Main.lean" "import AppShell\n\ndef main : IO UInt32 :=\n  AppShell.Trampoline.run\n"
-    writeBase "Tests/Main.lean" "def main : IO UInt32 := pure 0\n"
-    mustSucceed "region git init" (← runIn ops base "git" #["init", "-q", "."])
-    mustSucceed "region git add" (← runIn ops base "git" #["add", "-A"])
-    mustSucceed "region git commit"
-      (← runIn ops base "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "region fixture"])
-    let b0 ← runIn ops base "lake" #["build"] lakeEnv
-    if b0.exitCode != 0 then
-      return .error (failureText "region base lake build" b0)
-    match ← runCheck ops bin base lakeEnv with
-    | .error e => return .error s!"positive case: {e}"
-    | .ok v => return expectClean v
-  catch e => return .error s!"IO error: {e}"
-  finally
-    let _ ← (IO.FS.removeDirAll base).toBaseIO
+"##),
+    ("Main.lean", "import AppShell\n\ndef main : IO UInt32 :=\n  AppShell.Trampoline.run\n"),
+    ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")]
 
 /-- Positive-control E2E for `[exophial]` `metaLib`, `testLib`, `emitterLibs`, hygienic `command_elab`
     syntax quotation, comments/strings mentioning `set_option maxHeartbeats`, and raw `#guard`/struct
@@ -2117,53 +2034,14 @@ end AppShell.Trampoline
     (All negative refusals live authoritatively in `counterexample` and kernel theorems in
     `AspergillusV2.TypeDoctrine`.) -/
 private def runMetaAndTestLibPositiveE2E (ops : HarnessOps) (bin scratch : System.FilePath)
-    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
-  let base := scratch / "meta-test-roles-pos"
-  try
-    let writeBase (rel content : String) : IO Unit := applyEdit base (.write rel content)
-    writeBase "lean-toolchain" "leanprover/lean4:v4.35.0\n"
-    writeBase ".gitignore" ".lake/\n"
-    writeBase "lakefile.toml" r##"name = "rolesapp"
-defaultTargets = ["PureCore", "AppShell", "AppMeta", "AppEmit", "AppTest", "rolesapp", "rolesapp_tests"]
-testDriver = "rolesapp_tests"
-enableArtifactCache = true
-restoreAllArtifacts = true
-
-[leanOptions]
-autoImplicit = false
-relaxedAutoImplicit = false
-warningAsError = true
-
-[exophial]
-shellLib = "AppShell"
-metaLib = "AppMeta"
-testLib = "AppTest"
-emitterLibs = ["AppEmit"]
-
-[[lean_lib]]
-name = "PureCore"
-
-[[lean_lib]]
-name = "AppShell"
-
-[[lean_lib]]
-name = "AppMeta"
-
-[[lean_lib]]
-name = "AppEmit"
-
-[[lean_lib]]
-name = "AppTest"
-
-[[lean_exe]]
-name = "rolesapp"
-root = "Main"
-
-[[lean_exe]]
-name = "rolesapp_tests"
-root = "Tests.Main"
-"##
-    writeBase "PureCore/Types/Values.lean" r##"namespace PureCore.Types.Values
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) :=
+  runPositiveFixtureE2E ops bin scratch lakeEnv "meta-test-roles-pos" "metaLib/testLib/emitterLibs positive" [
+    ("lakefile.toml", mkStrictLakefile "rolesapp"
+      ["PureCore", "AppShell", "AppMeta", "AppEmit", "AppTest", "rolesapp", "rolesapp_tests"] "rolesapp_tests"
+      [("shellLib", "\"AppShell\""), ("metaLib", "\"AppMeta\""), ("testLib", "\"AppTest\""), ("emitterLibs", "[\"AppEmit\"]")]
+      ["PureCore", "AppShell", "AppMeta", "AppEmit", "AppTest"]
+      [("rolesapp", "Main"), ("rolesapp_tests", "Tests.Main")]),
+    ("PureCore/Types/Values.lean", r##"namespace PureCore.Types.Values
 
 structure NonEmptyText where
   private mk ::
@@ -2174,8 +2052,8 @@ def NonEmptyText.ofLiteral (s : String) (h : s ≠ "" := by decide) : NonEmptyTe
   ⟨s, h⟩
 
 end PureCore.Types.Values
-"##
-    writeBase "PureCore.lean" r##"import PureCore.Types.Values
+"##),
+    ("PureCore.lean", r##"import PureCore.Types.Values
 
 /-! Pure domain library with proved emitter, theorem-anchored surface, and entrypoint surface. -/
 
@@ -2234,8 +2112,8 @@ def EntryMode.toSurface : EntryMode → String
   | .slow => "slow"
 
 end PureCore
-"##
-    writeBase "AppEmit.lean" r##"import PureCore.Types.Values
+"##),
+    ("AppEmit.lean", r##"import PureCore.Types.Values
 
 /-! Declared emitter library (`[exophial].emitterLibs = ["AppEmit"]`). -/
 
@@ -2252,17 +2130,10 @@ def EmitAst.emit : EmitAst → String
   | .pair a b => "(" ++ a.emit ++ "," ++ b.emit ++ ")"
 
 end AppEmit
-"##
-    writeBase "AppShell.lean" "import AppShell.ExternalTool\nimport PureCore\nimport AppMeta\nimport AppEmit\n"
-    writeBase "AppShell/ExternalTool.lean" r##"namespace AppShell.ExternalTool
-
-def runTrue : IO UInt32 := do
-  let out ← IO.Process.output { cmd := "true" }
-  pure out.exitCode
-
-end AppShell.ExternalTool
-"##
-    writeBase "AppMeta.lean" r##"import Lean
+"##),
+    ("AppShell.lean", "import AppShell.ExternalTool\nimport PureCore\nimport AppMeta\nimport AppEmit\n"),
+    ("AppShell/ExternalTool.lean", externalToolRunTrueSrc "AppShell.ExternalTool"),
+    ("AppMeta.lean", r##"import Lean
 import PureCore
 
 /-! Hygienic syntax/elaboration library inside `metaLib`. -/
@@ -2288,8 +2159,8 @@ def elabDefFlipStatus : CommandElab
 def metaStatus : PureCore.Status := .ready
 
 end AppMeta
-"##
-    writeBase "AppTest.lean" r##"import PureCore.Types.Values
+"##),
+    ("AppTest.lean", r##"import PureCore.Types.Values
 import AppEmit
 import AppShell.ExternalTool
 
@@ -2311,8 +2182,8 @@ def runHelper : IO UInt32 := do
   AppShell.ExternalTool.runTrue
 
 end AppTest
-"##
-    writeBase "Main.lean" r##"import AppShell
+"##),
+    ("Main.lean", r##"import AppShell
 
 def main : IO UInt32 := do
   let sample := AppEmit.EmitAst.lit (PureCore.Types.Values.NonEmptyText.ofLiteral "x")
@@ -2320,19 +2191,8 @@ def main : IO UInt32 := do
   let _ := PureCore.EntryMode.toSurface .fast
   let _ := AppMeta.metaBudgetDocNote
   pure 0
-"##
-    writeBase "Tests/Main.lean" "import AppTest\n\ndef main : IO UInt32 := AppTest.runHelper\n"
-    mustSucceed "roles git init" (← runIn ops base "git" #["init", "-q", "."])
-    mustSucceed "roles git add" (← runIn ops base "git" #["add", "-A"])
-    mustSucceed "roles git commit"
-      (← runIn ops base "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init"])
-    mustSucceed "roles baseline lake build" (← runIn ops base "lake" #["build"] lakeEnv)
-    match ← runCheck ops bin base lakeEnv with
-    | .error e => return .error s!"positive metaLib/testLib/emitterLibs/surface case: {e}"
-    | .ok v => return expectClean v
-  catch e => return .error s!"IO error: {e}"
-  finally
-    let _ ← (IO.FS.removeDirAll base).toBaseIO
+"##),
+    ("Tests/Main.lean", "import AppTest\n\ndef main : IO UInt32 := AppTest.runHelper\n")]
 
 /-- Positive E2E: a real Lean 4.35.0 repository with kernel-proved `CoreObligation` targets
     across all 4 archetypes (`StrictDecoderCert`, `ExactLookupCert`, `FailClosedMachineCert`,
@@ -2341,44 +2201,13 @@ def main : IO UInt32 := do
     `List.headD`, `List.getLastD`, `Option.getDM`) builds and passes `aspergillus --json check`
     with `ok = true`, `violationTags = []`, exit 0. -/
 private def runCoreObligationRelaxationPositiveE2E (ops : HarnessOps) (bin scratch : System.FilePath)
-    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
-  let base := scratch / "core-obligation-relax-pos"
-  try
-    let writeBase (rel content : String) : IO Unit := do
-      let full := base / rel
-      if let some p := full.parent then IO.FS.createDirAll p
-      IO.FS.writeFile full content
-    writeBase "lean-toolchain" "leanprover/lean4:v4.35.0\n"
-    writeBase ".gitignore" ".lake/\n"
-    writeBase "lakefile.toml" r##"name = "certrelax"
-defaultTargets = ["CustomCore", "CustomShell", "certrelax_app", "certrelax_tests"]
-testDriver = "certrelax_tests"
-enableArtifactCache = true
-restoreAllArtifacts = true
-
-[leanOptions]
-autoImplicit = false
-relaxedAutoImplicit = false
-warningAsError = true
-
-[exophial]
-shellLib = "CustomShell"
-
-[[lean_lib]]
-name = "CustomCore"
-
-[[lean_lib]]
-name = "CustomShell"
-
-[[lean_exe]]
-name = "certrelax_app"
-root = "Main"
-
-[[lean_exe]]
-name = "certrelax_tests"
-root = "Tests.Main"
-"##
-    writeBase "CustomCore/Types/Values.lean" r##"namespace CustomCore.Types.Values
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) :=
+  runPositiveFixtureE2E ops bin scratch lakeEnv "core-obligation-relax-pos" "core-obligation-relax positive" [
+    ("lakefile.toml", mkStrictLakefile "certrelax"
+      ["CustomCore", "CustomShell", "certrelax_app", "certrelax_tests"] "certrelax_tests"
+      [("shellLib", "\"CustomShell\"")]
+      ["CustomCore", "CustomShell"] [("certrelax_app", "Main"), ("certrelax_tests", "Tests.Main")]),
+    ("CustomCore/Types/Values.lean", r##"namespace CustomCore.Types.Values
 
 structure NonEmptyText where
   private mk ::
@@ -2390,8 +2219,8 @@ def NonEmptyText.ofLiteral (s : String) (h : s ≠ "" := by decide) : NonEmptyTe
   ⟨s, h⟩
 
 end CustomCore.Types.Values
-"##
-    writeBase "CustomCore/Certs.lean" r##"import CustomCore.Types.Values
+"##),
+    ("CustomCore/Certs.lean", r##"import CustomCore.Types.Values
 
 /-! Generic CoreObligation certificate structures in an arbitrary repo namespace. -/
 
@@ -2421,8 +2250,8 @@ structure SoundCheckerCert (α : Type) (check : α → List NonEmptyText)
   sound : ∀ x, check x = [] → Spec x
 
 end CustomCore.Certs
-"##
-    writeBase "CustomCore.lean" r##"import CustomCore.Types.Values
+"##),
+    ("CustomCore.lean", r##"import CustomCore.Types.Values
 import CustomCore.Certs
 
 /-! Pure core with kernel-proved targets across all four CoreObligation archetypes
@@ -2568,17 +2397,10 @@ theorem signal_soundCheckerCert :
   sound xs h := checkSignalList_empty_implies_high xs h
 
 end CustomCore
-"##
-    writeBase "CustomShell.lean" "import CustomCore\nimport CustomShell.ExternalTool\n"
-    writeBase "CustomShell/ExternalTool.lean" r##"namespace CustomShell.ExternalTool
-
-def runTrue : IO UInt32 := do
-  let out ← IO.Process.output { cmd := "true" }
-  pure out.exitCode
-
-end CustomShell.ExternalTool
-"##
-    writeBase "Main.lean" r##"import CustomShell
+"##),
+    ("CustomShell.lean", "import CustomCore\nimport CustomShell.ExternalTool\n"),
+    ("CustomShell/ExternalTool.lean", externalToolRunTrueSrc "CustomShell.ExternalTool"),
+    ("Main.lean", r##"import CustomShell
 
 def main : IO UInt32 := do
   let _ := CustomCore.encodeSignal .low
@@ -2587,22 +2409,8 @@ def main : IO UInt32 := do
   let _ := (CustomCore.signalMachine .high).run ()
   let _ := CustomCore.checkSignalList [.high]
   pure 0
-"##
-    writeBase "Tests/Main.lean" r##"import CustomShell.ExternalTool
-
-def main : IO UInt32 := CustomShell.ExternalTool.runTrue
-"##
-    mustSucceed "cert-relax git init" (← runIn ops base "git" #["init", "-q", "."])
-    mustSucceed "cert-relax git add" (← runIn ops base "git" #["add", "-A"])
-    mustSucceed "cert-relax git commit"
-      (← runIn ops base "git" #["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init"])
-    mustSucceed "cert-relax lake build" (← runIn ops base "lake" #["build"] lakeEnv)
-    match ← runCheck ops bin base lakeEnv with
-    | .error e => return .error s!"positive core-obligation relaxation case: {e}"
-    | .ok v => return expectClean v
-  catch e => return .error s!"IO error: {e}"
-  finally
-    let _ ← (IO.FS.removeDirAll base).toBaseIO
+"##),
+    ("Tests/Main.lean", "import CustomShell.ExternalTool\n\ndef main : IO UInt32 := CustomShell.ExternalTool.runTrue\n")]
 
 /-- Real runtime boundary check exercising every constructor of
     `AspergillusV2.Types.Domain.ExternalTool` and `AspergillusV2Shell.ExternalTool.ExitPolicy`. -/

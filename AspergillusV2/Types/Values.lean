@@ -23,6 +23,10 @@ def parse (s : String) : Except String NonEmptyText :=
 def ofLiteral (s : String) (h : s ≠ "" := by decide) : NonEmptyText :=
   ⟨s, h⟩
 
+/-- Convert `s` to `NonEmptyText`, falling back to `fallback` (proved non-empty) if `s` is empty. -/
+def ofOr (fallback s : String) (h : fallback ≠ "" := by decide) : NonEmptyText :=
+  if hs : s ≠ "" then ⟨s, hs⟩ else ⟨fallback, h⟩
+
 private theorem append_left_ne_empty (pfx s : String) (h : pfx ≠ "") : pfx ++ s ≠ "" := by
   intro heq
   have hsz := congrArg String.utf8ByteSize heq

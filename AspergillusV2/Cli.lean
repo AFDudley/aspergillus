@@ -214,13 +214,15 @@ def parseFrom (mode : OutputMode) : List String → Except CliParseError CliInvo
       | none        => .error (refuseWith .unknownToken tok)
 
 /-- Total pure parser: `[]`, `-h`, `--help`, `help`, `[--json] check [REPO_PATH]`,
-    `check --json [REPO_PATH]`, `check [REPO_PATH] --json`. -/
+    `check --json [REPO_PATH]`, `check [REPO_PATH] --json`.
+    Enforces: INV-CONTRACT-01 -/
 def parseArgs (args : List String) : Except CliParseError CliInvocation :=
   parseFrom .text args
 
 @[simp] theorem parseArgs_nil : parseArgs [] = .ok ⟨.text, .help⟩ := rfl
 
-/-- `INV-ARCH-07`: any leading token outside the derived token table is refused. -/
+/-- `INV-ARCH-07`: any leading token outside the derived token table is refused.
+    Enforces: INV-ARCH-07 -/
 theorem cli_unknown_leading_token_refused (tok : String) (rest : List String)
     (h : tok ∉ allKnownLeadingTokens) :
     ∃ e, parseArgs (tok :: rest) = .error e := by

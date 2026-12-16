@@ -11,6 +11,7 @@ import AspergillusV2.SurfaceDoctrine
 import AspergillusV2.SourceDoctrine
 import AspergillusV2.TestDoctrine
 import AspergillusV2.ModuleRoleAllowlist
+import AspergillusV2.ReachabilityAndLedger
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
@@ -381,99 +382,55 @@ private def verifyModulesFreshAndOptions (ops : DoctrineOps)
         s!".olean build-option mismatch detected{mismatchScope}: {String.intercalate "; " mismatches}"
         oleanRemedy)
 
-private structure DecodedExophialSection where
-  inspectionLib               : PackageName
-  shellLib                    : PackageName
-  metaLib                     : PackageName
-  testLib                     : PackageName
-  emitterLibs                 : List NonEmptyText
-  chartModule                 : OptionalModuleName
-  trampolineModule            : OptionalModuleName
-  testHarnessModule           : OptionalModuleName
-  canonicalCounterexampleDecl : OptionalModuleName
-  boundaryEnums               : List NonEmptyText
-
 private def decodeExophialSection (tbl : Lake.Toml.Table) (remedy : NonEmptyText) :
-    DoctrineM DecodedExophialSection := do
+    DoctrineM ExophialConfig := do
   match tbl.find? `exophial with
-  | none =>
-    return {
-      inspectionLib               := .unnamed
-      shellLib                    := .unnamed
-      metaLib                     := .unnamed
-      testLib                     := .unnamed
-      emitterLibs                 := []
-      chartModule                 := .none
-      trampolineModule            := .none
-      testHarnessModule           := .none
-      canonicalCounterexampleDecl := .none
-      boundaryEnums               := []
-    }
+  | none => return {}
   | some (.table _ etbl) =>
-    let mut insp : PackageName := .unnamed
-    let mut shell : PackageName := .unnamed
-    let mut metaLibName : PackageName := .unnamed
-    let mut testLibName : PackageName := .unnamed
-    let mut emitters : List NonEmptyText := []
-    let mut chartMod : OptionalModuleName := .none
-    let mut trampMod : OptionalModuleName := .none
-    let mut harnessMod : OptionalModuleName := .none
-    let mut canonDecl : OptionalModuleName := .none
-    let mut bEnums : List NonEmptyText := []
+    let mut cfg : ExophialConfig := {}
     for (k, v) in etbl.items do
       match k.toString, v with
       | "inspectionLib", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
-        insp := .named ne
+        cfg := { cfg with inspectionLib := .named ne }
       | "shellLib", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
-        shell := .named ne
+        cfg := { cfg with shellLib := .named ne }
       | "metaLib", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
-        metaLibName := .named ne
+        cfg := { cfg with metaLib := .named ne }
       | "testLib", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
-        testLibName := .named ne
+        cfg := { cfg with testLib := .named ne }
       | "emitterLibs", .array _ items =>
         let parsed ← items.toList.mapM fun
           | .string _ s => liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
           | _ => throw (mkRefusal "build-graph: "
               "every entry in [exophial].emitterLibs must be a non-empty string" remedy)
-        emitters := dedupNonEmpty parsed
+        cfg := { cfg with emitterLibs := dedupNonEmpty parsed }
       | "chartModule", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
-        chartMod := .some ne
+        cfg := { cfg with chartModule := .some ne }
       | "trampolineModule", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
-        trampMod := .some ne
+        cfg := { cfg with trampolineModule := .some ne }
       | "testHarnessModule", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
-        harnessMod := .some ne
+        cfg := { cfg with testHarnessModule := .some ne }
       | "canonicalCounterexampleDecl", .string _ s =>
         let ne ← liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
-        canonDecl := .some ne
+        cfg := { cfg with canonicalCounterexampleDecl := .some ne }
       | "boundaryEnums", .array _ items =>
         let parsed ← items.toList.mapM fun
           | .string _ s => liftPure "build-graph: " remedy (NonEmptyText.parse s.trimAscii.toString)
           | _ => throw (mkRefusal "build-graph: "
               "every entry in [exophial].boundaryEnums must be a non-empty string" remedy)
-        bEnums := dedupNonEmpty parsed
+        cfg := { cfg with boundaryEnums := dedupNonEmpty parsed }
       | key, _ =>
         throw (mkRefusal "build-graph: "
           s!"invalid or unknown key '{key}' in [exophial] section of lakefile.toml"
           remedy)
-    return {
-      inspectionLib               := insp
-      shellLib                    := shell
-      metaLib                     := metaLibName
-      testLib                     := testLibName
-      emitterLibs                 := emitters
-      chartModule                 := chartMod
-      trampolineModule            := trampMod
-      testHarnessModule           := harnessMod
-      canonicalCounterexampleDecl := canonDecl
-      boundaryEnums               := bEnums
-    }
+    return cfg
   | some _ =>
     throw (mkRefusal "build-graph: " "[exophial] in lakefile.toml must be a TOML table" remedy)
 
@@ -718,6 +675,32 @@ private def listPackageSubdirsIfPresent (dir : System.FilePath) (remedy : NonEmp
         dirs := child :: dirs
     return dirs.reverse
 
+private def collectResolvedDepDirs (pkgDir effPkgsDir : System.FilePath)
+    (reqEntries : List TomlRequireEntry) (manifestAndOverride : List ManifestPkgEntry) :
+    List System.FilePath :=
+  let addWithSub (acc : List System.FilePath) (dp : System.FilePath) (subDir? : Option String) :
+      List System.FilePath :=
+    match subDir? with
+    | some sd => (dp / sd) :: dp :: acc
+    | none    => dp :: acc
+  let reqDirs := reqEntries.foldl (init := []) fun acc req =>
+    let acc1 := match req.path with
+      | some rawPath => addWithSub acc (resolveDepPath pkgDir rawPath) req.subDir
+      | none         => acc
+    match req.name with
+    | some nm => addWithSub acc1 (effPkgsDir / nm) req.subDir
+    | none    => acc1
+  let manifestDirs := manifestAndOverride.foldl (init := []) fun acc me =>
+    let baseDir :=
+      if me.pkgType == "path" then
+        match me.dir with
+        | some d => resolveDepPath pkgDir d
+        | none   => effPkgsDir / me.name
+      else
+        effPkgsDir / me.name
+    addWithSub acc baseDir me.subDir
+  reqDirs.reverse ++ manifestDirs.reverse
+
 /-- Fail-closed recursive check rejecting `lakefile.lean` in the root repo, every `[[require]]`
     dependency (path, local `file://`/bare/non-bare git repo via working tree + `git ls-tree`,
     or named package), every package listed in `lake-manifest.json` / `.lake/package-overrides.json`,
@@ -851,33 +834,11 @@ private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (root : System.FilePat
                   rejectLakefileLeanInGitTree ops mgd r s!"materialized {label}" remedy
                 if let some mrev := manifestRev? then
                   verifyMaterializedGitHead ops mgd mrev label remedy
-      let mut reqDirs : List System.FilePath := []
       for req in reqEntries do
-        if let some rawPath := req.path then
-          let dp := resolveDepPath pkgDir rawPath
-          reqDirs := dp :: reqDirs
-          if let some sd := req.subDir then
-            reqDirs := (dp / sd) :: reqDirs
-        if let some nm := req.name then
-          let dp := effPkgsDir / nm
-          reqDirs := dp :: reqDirs
-          if let some sd := req.subDir then
-            reqDirs := (dp / sd) :: reqDirs
         if let some rawGit := req.git then
           let mrev? := req.name.bind fun nm => (manifestByName.get? nm).bind (·.rev)
           inspectGitDep req.name rawGit req.rev mrev? req.subDir
-      let mut manifestDirs : List System.FilePath := []
       for me in manifestEntries ++ overrideEntries do
-        let baseDir : System.FilePath :=
-          if me.pkgType == "path" then
-            match me.dir with
-            | some d => resolveDepPath pkgDir d
-            | none => effPkgsDir / me.name
-          else
-            effPkgsDir / me.name
-        manifestDirs := baseDir :: manifestDirs
-        if let some sd := me.subDir then
-          manifestDirs := (baseDir / sd) :: manifestDirs
         if me.pkgType == "git" then
           if let some u := me.url then
             inspectGitDep (some me.name) u none me.rev me.subDir
@@ -887,7 +848,8 @@ private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (root : System.FilePat
       for sr in scanRoots do
         let ents ← listPackageSubdirsIfPresent sr remedy
         pkgDirEntries := pkgDirEntries ++ ents
-      let nextDirs := reqDirs.reverse ++ manifestDirs.reverse ++ pkgDirEntries
+      let nextDirs :=
+        collectResolvedDepDirs pkgDir effPkgsDir reqEntries (manifestEntries ++ overrideEntries) ++ pkgDirEntries
       for dep in nextDirs do
         inspectPkg rem' false dep none none
   inspectPkg 32 true root (some rootTbl) (some rootPkgsDir)
@@ -982,30 +944,7 @@ private def collectDepShellModules (root : System.FilePath) (rootTbl : Lake.Toml
       let (overrideEntries, _) ←
         collectManifestDepEntries pkgDir (pkgDir / ".lake" / "package-overrides.json") remedy
       let effPkgsDir := match manifestPkgsDir? with | some d => d | none => pkgsDir
-      let mut nextDirs : List System.FilePath := []
-      for req in reqEntries do
-        if let some rawPath := req.path then
-          let dp := resolveDepPath pkgDir rawPath
-          nextDirs := dp :: nextDirs
-          if let some sd := req.subDir then
-            nextDirs := (dp / sd) :: nextDirs
-        if let some nm := req.name then
-          let dp := effPkgsDir / nm
-          nextDirs := dp :: nextDirs
-          if let some sd := req.subDir then
-            nextDirs := (dp / sd) :: nextDirs
-      for me in manifestEntries ++ overrideEntries do
-        let baseDir : System.FilePath :=
-          if me.pkgType == "path" then
-            match me.dir with
-            | some d => resolveDepPath pkgDir d
-            | none => effPkgsDir / me.name
-          else
-            effPkgsDir / me.name
-        nextDirs := baseDir :: nextDirs
-        if let some sd := me.subDir then
-          nextDirs := (baseDir / sd) :: nextDirs
-      for dep in nextDirs.reverse do
+      for dep in collectResolvedDepDirs pkgDir effPkgsDir reqEntries (manifestEntries ++ overrideEntries) do
         walkDep rem' false dep none none
   walkDep 32 true root (some rootTbl) (some rootPkgsDir)
   let rawRoots := dedupList (← rootsRef.get).reverse
@@ -1025,6 +964,23 @@ private def decodeNativeBuildFlags (cfg : Lake.LeanConfig) (remedy : NonEmptyTex
     weakLeancArgs := weakLeanc
     moreLinkArgs  := moreLink
     weakLinkArgs  := weakLink
+  }
+
+private def decodeTargetBuildConfig (cfg : Lake.LeanConfig) (precompile : Bool)
+    (nativeExtras : Except String (List NonEmptyText)) (remedy : NonEmptyText) :
+    DoctrineM TargetBuildConfig := do
+  let leanOptions ← liftPure "build-graph: " remedy (decodeLeanOpts cfg.leanOptions)
+  let moreLeanArgs ← liftPure "build-graph: " remedy (parseNonEmptyList cfg.moreLeanArgs)
+  let weakLeanArgs ← liftPure "build-graph: " remedy (parseNonEmptyList cfg.weakLeanArgs)
+  let nativeFlags ← decodeNativeBuildFlags cfg remedy
+  let extras ← liftPure "build-graph: " remedy nativeExtras
+  return {
+    leanOptions    := leanOptions
+    moreLeanArgs   := moreLeanArgs
+    weakLeanArgs   := weakLeanArgs
+    nativeFlags    := nativeFlags
+    precompileMode := if precompile then .enabled else .disabled
+    nativeExtras   := extras
   }
 
 private def collectNativeExtras (dynlibs plugins : Lake.TargetArray Lake.Dynlib)
@@ -1137,21 +1093,12 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
     let defaultTargets ← liftPure "build-graph: " lakeRemedy
       (parseNonEmptyList (decodeTomlD tbl `defaultTargets (#[] : Array String)))
     let exophialSec ← decodeExophialSection tbl lakeRemedy
-    let inspectionLib := exophialSec.inspectionLib
-    let shellLib := exophialSec.shellLib
-    let metaLib := exophialSec.metaLib
-    let testLib := exophialSec.testLib
-    let emitterLibs := exophialSec.emitterLibs
-    let pkgLeanOptions ← liftPure "build-graph: " lakeRemedy (decodeLeanOpts pkgCfg.leanOptions)
-    let pkgMoreLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.moreLeanArgs)
-    let pkgWeakLeanArgs ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList pkgCfg.weakLeanArgs)
-    let pkgNativeFlags ← decodeNativeBuildFlags pkgCfg.toLeanConfig lakeRemedy
-    let pkgPrecompileMode : PrecompileMode :=
-      if pkgCfg.precompileModules || pkgCfg.precompileImports then .enabled else .disabled
+    let pkgBuildCfg ← decodeTargetBuildConfig pkgCfg.toLeanConfig
+      (pkgCfg.precompileModules || pkgCfg.precompileImports)
+      (collectNativeExtras pkgCfg.dynlibs pkgCfg.plugins pkgCfg.moreLinkObjs pkgCfg.moreLinkLibs)
+      lakeRemedy
     let pkgExtraDepTargets ← liftPure "build-graph: " lakeRemedy
       (parseNonEmptyList (pkgCfg.extraDepTargets.map (·.toString)))
-    let pkgNativeExtras ← liftPure "build-graph: " lakeRemedy
-      (collectNativeExtras pkgCfg.dynlibs pkgCfg.plugins pkgCfg.moreLinkObjs pkgCfg.moreLinkLibs)
     let pkgSrcDirNorm ← resolveTargetSrcDir "package srcDir" repoRoot "" pkgCfg.srcDir lakeRemedy
     let buildDirNorm ← resolveTargetSrcDir "package buildDir" repoRoot "" pkgCfg.buildDir lakeRemedy
     let resolvedBuildDir := if buildDirNorm.isEmpty then repoRoot else repoRoot / buildDirNorm
@@ -1189,29 +1136,20 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       let libNameNE ← liftPure "build-graph: " lakeRemedy (NonEmptyText.parse lNameStr)
       let libRootsNE ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList rootStrs.toArray)
       let libModsNE ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList libModNames.toArray)
-      let libOpts ← liftPure "build-graph: " lakeRemedy (decodeLeanOpts libCfg.leanOptions)
-      let libMore ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList libCfg.moreLeanArgs)
-      let libWeak ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList libCfg.weakLeanArgs)
-      let libNativeFlags ← decodeNativeBuildFlags libCfg.toLeanConfig lakeRemedy
-      let libPrecompile : PrecompileMode :=
-        if libCfg.precompileModules || libCfg.precompileLibrary || libCfg.precompileImports then .enabled else .disabled
+      let libBuildCfg ← decodeTargetBuildConfig libCfg.toLeanConfig
+        (libCfg.precompileModules || libCfg.precompileLibrary || libCfg.precompileImports)
+        (collectNativeExtras libCfg.dynlibs libCfg.plugins libCfg.moreLinkObjs libCfg.moreLinkLibs libCfg.needs)
+        lakeRemedy
       let libExtraDeps ← liftPure "build-graph: " lakeRemedy
         (parseNonEmptyList (libCfg.extraDepTargets.map (·.toString)))
-      let libNativeExtras ← liftPure "build-graph: " lakeRemedy
-        (collectNativeExtras libCfg.dynlibs libCfg.plugins libCfg.moreLinkObjs libCfg.moreLinkLibs libCfg.needs)
       libs := {
         name            := libNameNE
         roots           := libRootsNE
         modules         := libModsNE
-        leanOptions     := libOpts
-        moreLeanArgs    := libMore
-        weakLeanArgs    := libWeak
-        nativeFlags     := libNativeFlags
-        precompileMode  := libPrecompile
+        buildConfig     := libBuildCfg
         extraDepTargets := libExtraDeps
-        nativeExtras    := libNativeExtras
       } :: libs
-      let isTestLib := match testLib with | .named t => t.raw == lNameStr | .unnamed => false
+      let isTestLib := match exophialSec.testLib with | .named t => t.raw == lNameStr | .unnamed => false
       if !isTestLib then
         checkedMods := checkedMods ++ libModsNE
         buildTargets := lNameStr :: (libModNames.reverse ++ buildTargets)
@@ -1243,24 +1181,15 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       let exeNameNE ← liftPure "build-graph: " lakeRemedy (NonEmptyText.parse eNameStr)
       let exeRootNE ← liftPure "build-graph: " lakeRemedy (NonEmptyText.parse rootModStr)
       let exeModsNE ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList exeModNames.toArray)
-      let exeOpts ← liftPure "build-graph: " lakeRemedy (decodeLeanOpts exeCfg.leanOptions)
-      let exeMore ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList exeCfg.moreLeanArgs)
-      let exeWeak ← liftPure "build-graph: " lakeRemedy (parseNonEmptyList exeCfg.weakLeanArgs)
-      let exeNativeFlags ← decodeNativeBuildFlags exeCfg.toLeanConfig lakeRemedy
-      let exePrecompile : PrecompileMode :=
-        if exeCfg.precompileImports then .enabled else .disabled
-      let exeNativeExtras ← liftPure "build-graph: " lakeRemedy
+      let exeBuildCfg ← decodeTargetBuildConfig exeCfg.toLeanConfig
+        exeCfg.precompileImports
         (collectNativeExtras exeCfg.dynlibs exeCfg.plugins #[] #[])
+        lakeRemedy
       exes := {
-        name           := exeNameNE
-        root           := exeRootNE
-        modules        := exeModsNE
-        leanOptions    := exeOpts
-        moreLeanArgs   := exeMore
-        weakLeanArgs   := exeWeak
-        nativeFlags    := exeNativeFlags
-        precompileMode := exePrecompile
-        nativeExtras   := exeNativeExtras
+        name        := exeNameNE
+        root        := exeRootNE
+        modules     := exeModsNE
+        buildConfig := exeBuildCfg
       } :: exes
       if !isTestDriver then
         checkedMods := checkedMods ++ exeModsNE
@@ -1273,29 +1202,15 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       packageName        := packageName
       defaultTargets     := defaultTargets
       testDriver         := testDriver
-      inspectionLib      := inspectionLib
-      shellLib           := shellLib
-      pkgLeanOptions     := pkgLeanOptions
-      pkgMoreLeanArgs    := pkgMoreLeanArgs
-      pkgWeakLeanArgs    := pkgWeakLeanArgs
+      exophial           := exophialSec
+      buildConfig        := pkgBuildCfg
       libs               := libs.reverse
       exes               := exes.reverse
       orphanLeanFiles    := orphanNE
       depShellRoots      := depShellRoots
       depShellModules    := depShellModules
-      nativeFlags        := pkgNativeFlags
-      pkgPrecompileMode  := pkgPrecompileMode
       pkgExtraDepTargets := pkgExtraDepTargets
-      pkgNativeExtras    := pkgNativeExtras
       externLibs         := externLibs
-      chartModule        := exophialSec.chartModule
-      trampolineModule   := exophialSec.trampolineModule
-      metaLib                     := metaLib
-      testLib                     := testLib
-      emitterLibs                 := emitterLibs
-      testHarnessModule           := exophialSec.testHarnessModule
-      canonicalCounterexampleDecl := exophialSec.canonicalCounterexampleDecl
-      boundaryEnums               := exophialSec.boundaryEnums
     }
     return some {
       snapshot       := snap
@@ -1501,9 +1416,9 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     (AspergillusV2.MetaDoctrine.checkStringSplicedCodegen env sysrootModules shellAndMetaMods).map
       (·.toViolationWithTag .stringSplicedCodegen)
   let emitterLibSet : Std.HashSet String :=
-    disc.snapshot.emitterLibs.foldl (fun s e => s.insert e.raw) {}
+    disc.snapshot.exophial.emitterLibs.foldl (fun s e => s.insert e.raw) {}
   let anchoredEmitterMods : List NonEmptyText := dedupNonEmpty (
-    disc.snapshot.emitterLibs ++
+    disc.snapshot.exophial.emitterLibs ++
     (disc.snapshot.libs.filter fun l => emitterLibSet.contains l.name.raw).flatMap (·.modules))
   let emitterViols :=
     (AspergillusV2.SurfaceDoctrine.checkUnanchoredEmitters env bg.domainPureModules allLocalMods anchoredEmitterMods).map
@@ -1535,7 +1450,7 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   -- Loaded in a separate `Lean.importModules ... (loadExts := false)` environment so test modules
   -- NEVER mix into `pureModules` / `shellAndExeModules` (`INV-TEST-02`).
   let declaredTestLibMods : List NonEmptyText :=
-    match disc.snapshot.testLib with
+    match disc.snapshot.exophial.testLib with
     | .unnamed => []
     | .named tl => (disc.snapshot.libs.filter fun l => l.name == tl).flatMap (·.modules)
   let declaredTestDriverMods : List NonEmptyText :=
@@ -1545,11 +1460,11 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
       (disc.snapshot.exes.filter fun e => e.name == td).flatMap fun e => e.root :: e.modules
   let declaredTestSeeds := dedupNonEmpty (declaredTestLibMods ++ declaredTestDriverMods)
   let testDoctrineExplicit :=
-    disc.snapshot.testHarnessModule != .none ||
-    disc.snapshot.canonicalCounterexampleDecl != .none ||
-    !disc.snapshot.boundaryEnums.isEmpty
+    disc.snapshot.exophial.testHarnessModule != .none ||
+    disc.snapshot.exophial.canonicalCounterexampleDecl != .none ||
+    !disc.snapshot.exophial.boundaryEnums.isEmpty
   let harnessMods : List NonEmptyText :=
-    match disc.snapshot.testHarnessModule with
+    match disc.snapshot.exophial.testHarnessModule with
     | .some hm => [hm]
     | .none    => []
   let testDoctrineViols ← do
@@ -1614,9 +1529,9 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
           bg.shellAndExeModules
           harnessMods
           localLibMods
-          disc.snapshot.canonicalCounterexampleDecl
+          disc.snapshot.exophial.canonicalCounterexampleDecl
           boundarySourceMods
-          disc.snapshot.boundaryEnums
+          disc.snapshot.exophial.boundaryEnums
         pure (findings.map (·.toViolationWithTags
           .testBypassesHarness
           .pureLogicInRuntimeTest
@@ -1635,7 +1550,30 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     (AspergillusV2.ModuleRoleAllowlist.filterSubsumedRoleFindings specificViolations roleAllowlistFindings).map
       (·.toViolationWithTag .disallowedFormForModuleRole)
 
-  let allViolations := specificViolations ++ roleAllowlistViols
+  let prodLedgerMods := dedupNonEmpty (bg.pureModules ++ bg.shellAndExeModules ++ bg.metaModules)
+  let invariantsMdPath := repoRoot / "docs" / "invariants.md"
+  let (ledgerViols, ledgerAnchoredDecls) ← do
+    match ← probePathM "ledger: " envRemedy invariantsMdPath with
+    | .regularFile =>
+      let rawMd ← tryIO "ledger: " envRemedy (IO.FS.readFile invariantsMdPath)
+      match NonEmptyText.parse rawMd with
+      | .ok mdNE =>
+        let lFindings :=
+          AspergillusV2.ReachabilityAndLedger.checkInvariantLedgerCoverage env prodLedgerMods mdNE
+        let anchored :=
+          AspergillusV2.ReachabilityAndLedger.extractEnforcesDeclNames env prodLedgerMods
+        pure (lFindings.map (·.toViolationWithTag .incompleteInvariantLedger), anchored)
+      | .error _ => pure ([], [])
+    | _ => pure ([], [])
+
+  let priorViolations := specificViolations ++ roleAllowlistViols
+  let reachFindings :=
+    AspergillusV2.ReachabilityAndLedger.checkMainReachability env disc.snapshot bg ledgerAnchoredDecls
+  let reachViols :=
+    (AspergillusV2.ReachabilityAndLedger.filterSubsumedReachabilityFindings priorViolations reachFindings).map
+      (·.toViolationWithTag .unreachableRuntimeDecl)
+
+  let allViolations := priorViolations ++ reachViols ++ ledgerViols
 
   if !allViolations.isEmpty then
     return .violations allViolations
@@ -1661,21 +1599,10 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
 def inspectRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
     ExceptT Refusal IO CheckOutcome := do
   match ← discoverBuildGraphWith ops repoRoot with
-  | none =>
-    return .clean {
-      packageName     := .unnamed
-      concepts        := []
-      checkedDecls    := FiniteCount.zero
-      checkedTheorems := FiniteCount.zero
-    }
+  | none => return .clean (CleanSummary.empty .unnamed)
   | some disc =>
     if disc.checkedModules.isEmpty then
-      return .clean {
-        packageName     := disc.snapshot.packageName
-        concepts        := []
-        checkedDecls    := FiniteCount.zero
-        checkedTheorems := FiniteCount.zero
-      }
+      return .clean (CleanSummary.empty disc.snapshot.packageName)
     inspectLeanEnvWith ops repoRoot disc
 
 /-- Run the complete single-shot doctrine check (build-graph check + `.olean` freshness +
@@ -1683,13 +1610,7 @@ def inspectRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
 def runDoctrineCheckWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
     ExceptT Refusal IO CheckOutcome := do
   match ← checkBuildGraphWith ops repoRoot with
-  | .noLeanProject pkgName =>
-    return .clean {
-      packageName     := pkgName
-      concepts        := []
-      checkedDecls    := FiniteCount.zero
-      checkedTheorems := FiniteCount.zero
-    }
+  | .noLeanProject pkgName => return .clean (CleanSummary.empty pkgName)
   | .violations items =>
     return .violations items
   | .readyForEnv disc =>

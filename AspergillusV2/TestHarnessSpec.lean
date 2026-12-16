@@ -55,22 +55,13 @@ def error (o : CaseOutcome) : Option String :=
   | .failed r => some r.raw
 
 def mkPassed (name : String) (kind : E2ECaseKind) (durationMs : Nat) : CaseOutcome :=
-  let nameNE :=
-    match NonEmptyText.parse name with
-    | .ok ne   => ne
-    | .error _ => NonEmptyText.ofLiteral "<case>"
-  { name := nameNE, kind := kind, result := .passed, durationMs := FiniteCount.saturate durationMs }
+  { name := NonEmptyText.ofOr "<case>" name, kind := kind, result := .passed,
+    durationMs := FiniteCount.saturate durationMs }
 
 def mkFailed (name : String) (kind : E2ECaseKind) (durationMs : Nat) (reason : String) : CaseOutcome :=
-  let nameNE :=
-    match NonEmptyText.parse name with
-    | .ok ne   => ne
-    | .error _ => NonEmptyText.ofLiteral "<case>"
-  let reasonNE :=
-    match NonEmptyText.parse reason with
-    | .ok ne   => ne
-    | .error _ => NonEmptyText.ofLiteral "unknown error"
-  { name := nameNE, kind := kind, result := .failed reasonNE, durationMs := FiniteCount.saturate durationMs }
+  { name := NonEmptyText.ofOr "<case>" name, kind := kind,
+    result := .failed (NonEmptyText.ofOr "unknown error" reason),
+    durationMs := FiniteCount.saturate durationMs }
 
 end CaseOutcome
 

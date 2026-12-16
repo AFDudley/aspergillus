@@ -1,5 +1,6 @@
 import Lean
 import AspergillusV2.Types.Values
+import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 
 /-!
@@ -19,6 +20,7 @@ namespace AspergillusV2.TestDoctrine
 
 open Lean
 open AspergillusV2.Types.Values
+open AspergillusV2.KernelEnv
 open AspergillusV2.TypeDoctrine
 
 /-! ### Closed Domain Types (Zero Raw Primitives) -/
@@ -98,42 +100,19 @@ def sortFindings (xs : List TestFinding) : List TestFinding :=
 
 /-! ### Internal Environment, Naming, and Structural-Walk Helpers -/
 
-private def toNonEmpty (fallback s : String) (h : fallback ≠ "" := by decide) : NonEmptyText :=
-  match NonEmptyText.parse s with
-  | .ok ne   => ne
-  | .error _ => NonEmptyText.ofLiteral fallback h
-
 private def mkFinding (kind : TestFindingKind) (declName subject detail : String) : TestFinding :=
   { kind     := kind
-    declName := toNonEmpty "<decl>" declName
-    subject  := toNonEmpty "<subject>" subject
-    detail   := toNonEmpty "<detail>" detail }
-
-private def envConstMap (env : Environment) : Std.HashMap Name ConstantInfo :=
-  if env.constants.map₂.isEmpty then env.constants.map₁
-  else env.constants.map₂.foldl (fun m n c => m.insert n c) env.constants.map₁
+    declName := NonEmptyText.ofOr "<decl>" declName
+    subject  := NonEmptyText.ofOr "<subject>" subject
+    detail   := NonEmptyText.ofOr "<detail>" detail }
 
 private def toModuleSet (mods : List NonEmptyText) : Std.HashSet String :=
   mods.foldl (fun s m => s.insert m.raw) {}
 
-private def isInModSet (env : Environment) (mods : Std.HashSet String) (nm : Name) : Bool :=
-  match TypeDoctrine.moduleNameOf env nm with
-  | some mn => mods.contains mn.toString
-  | none    => false
-
 private def isInSysroot (env : Environment) (sysrootModules : Std.HashSet Name) (nm : Name) : Bool :=
-  match TypeDoctrine.moduleNameOf env nm with
+  match moduleNameOf env nm with
   | some mn => sysrootModules.contains mn
   | none    => false
-
-private def userDeclName (nm : Name) : Name :=
-  match privateToUserName? nm with
-  | some u => u
-  | none   => nm
-
-private def lastNameComponent : Name → String
-  | .str _ s => s
-  | _        => ""
 
 private def isNumberedAuxSuffix (pre s : String) : Bool :=
   let rest := s.toList.drop pre.length
@@ -158,59 +137,28 @@ private def hasAuxComponent : Name → Bool
   | .num _ _   => true
   | .str p s   => isAuxComponent s || hasAuxComponent p
 
-private def isMatchAuxDecl (env : Environment) (nm : Name) : Bool :=
-  match env.getModuleIdxFor? nm with
-  | some modIdx =>
-    (Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).any (·.name == nm)
-  | none => false
-
-private def isSafeRecAux (env : Environment) (nm : Name) : Bool :=
-  match nm with
-  | .str parent "_unsafe_rec" =>
-    match env.find? parent with
-    | some (.defnInfo pdv) => pdv.safety == .safe
-    | _ => false
-  | _ => false
-
 /-- True iff `nm` is a compiler-, equation-compiler-, matcher-, projection-, or recursor-generated
     auxiliary declaration (preserving user-written `private def`/`private theorem` declarations). -/
 def isInternalTestDecl (env : Environment) (nm : Name) : Bool :=
-  let u := userDeclName nm
+  let u := userName nm
   u.hasMacroScopes ||
   hasAuxComponent u ||
   env.isProjectionFn nm ||
   isMatchAuxDecl env nm ||
   Lean.isAuxRecursor env nm ||
-  isSafeRecAux env nm
-
-private def collectMatchAuxSet (env : Environment) (modSet : Std.HashSet String) : Std.HashSet Name :=
-  env.header.moduleNames.toList.zipIdx.foldl (init := {}) fun s (mn, idx) =>
-    if modSet.contains mn.toString then
-      (Lean.Meta.Match.Extension.extension.getModuleEntries env idx).foldl (init := s) fun s2 e =>
-        s2.insert e.name
-    else s
-
-private def collectInstanceSet (env : Environment) (modSet : Std.HashSet String) : Std.HashSet Name :=
-  env.header.moduleNames.toList.zipIdx.foldl (init := {}) fun s (mn, idx) =>
-    if modSet.contains mn.toString then
-      (Lean.Meta.instanceExtension.ext.getModuleEntries env idx).foldl (init := s) fun s2 se =>
-        let e := match se with | .global x => x | .scoped _ x => x
-        match e.globalName? with
-        | some nm => s2.insert nm
-        | none    => s2
-    else s
+  isCompilerSafeRecAux env nm
 
 private def isInternalFast (env : Environment) (matchAuxSet : Std.HashSet Name) (nm : Name) : Bool :=
-  let u := userDeclName nm
+  let u := userName nm
   u.hasMacroScopes ||
   hasAuxComponent u ||
   env.isProjectionFn nm ||
   matchAuxSet.contains nm ||
   Lean.isAuxRecursor env nm ||
-  isSafeRecAux env nm
+  isCompilerSafeRecAux env nm
 
 private def isInstanceFast (instSet : Std.HashSet Name) (nm : Name) : Bool :=
-  (lastNameComponent (userDeclName nm)).startsWith "inst" || instSet.contains nm
+  (lastNameComponent (userName nm)).startsWith "inst" || instSet.contains nm
 
 /-- Fold strictly over constants declared by modules in `modSet` (excluding `excludeSet` and
     `sysrootModules`), reading `env.header.moduleData` directly in `O(|target decls|)`. -/
@@ -224,9 +172,6 @@ private def foldModuleConstants {β : Type} (env : Environment)
       (md.constNames.zip md.constants).foldl (init := acc) fun a (nm, ci) => f a nm ci
     else acc
 
-private def usedConstList (ci : ConstantInfo) : List Name :=
-  ci.getUsedConstantsAsSet.foldl (init := []) fun acc c => c :: acc
-
 /-- Value expression of `dv` together with the values of its compiler-generated safe auxiliary
     helpers (`nm._unary`, `nm._f`, `nm.match_1`, ...). -/
 private def definitionBodies (env : Environment) (matchAuxSet : Std.HashSet Name)
@@ -238,217 +183,39 @@ private def definitionBodies (env : Environment) (matchAuxSet : Std.HashSet Name
       | _ => none
     else none)
 
-private def peelMData : Expr → Expr
-  | .mdata _ inner => peelMData inner
-  | e              => e
-
-private def returnTypeOf : Expr → Expr
-  | .mdata _ inner    => returnTypeOf inner
-  | .forallE _ _ b _  => returnTypeOf b
-  | e                 => e
-
-private def hasForallBinder : Expr → Bool
-  | .mdata _ inner  => hasForallBinder inner
-  | .forallE ..     => true
-  | _               => false
-
-private def collectParamDomains : Expr → List Expr
-  | .mdata _ inner    => collectParamDomains inner
-  | .forallE _ d b _  => d :: collectParamDomains b
-  | _                 => []
-
-/-! ### Well-Founded Visited-Cardinality Termination (Zero `partial`, Zero Fuel) -/
-
-/-- Expanding a fresh constant `cur ∈ m` not yet in duplicate-free `visited ⊆ m` strictly reduces
-    the remaining unvisited constant cardinality `m.size - visited.length`. -/
-theorem visitedCardMeasure_lt (m : Std.HashMap Name ConstantInfo) (visited : List Name) (cur : Name)
-    (hnd : visited.Nodup) (hsub : ∀ n ∈ visited, n ∈ m) (hmem : cur ∈ m) (hnot : cur ∉ visited) :
-    m.size - (cur :: visited).length < m.size - visited.length := by
-  have nodupSubLen : ∀ (xs ys : List Name), xs.Nodup → (∀ x ∈ xs, x ∈ ys) → xs.length ≤ ys.length := by
-    intro xs
-    induction xs with
-    | nil => intro _ _ _; exact Nat.zero_le _
-    | cons x rest ih =>
-      intro ys hnd' hsub'
-      have hx : x ∈ ys := hsub' x List.mem_cons_self
-      have hrest := List.nodup_cons.mp hnd'
-      have hsubRest : ∀ z ∈ rest, z ∈ ys.erase x := fun z hz =>
-        (List.mem_erase_of_ne (fun heq => hrest.1 (by subst heq; exact hz))).mpr
-          (hsub' z (List.mem_cons_of_mem _ hz))
-      have hle := ih (ys.erase x) hrest.2 hsubRest
-      have herase : (ys.erase x).length + 1 = ys.length := by
-        rw [List.length_erase_of_mem hx]
-        have hpos : 0 < ys.length := List.length_pos_of_mem hx
-        omega
-      simp only [List.length_cons]
-      omega
-  have hnd' : (cur :: visited).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-  have hsubKeys : ∀ n ∈ cur :: visited, n ∈ m.keys := fun n hn =>
-    Std.HashMap.mem_keys.mpr (match List.mem_cons.mp hn with
-      | .inl heq => heq ▸ hmem
-      | .inr htl => hsub n htl)
-  have hle : (cur :: visited).length ≤ m.size := by
-    have h1 := nodupSubLen (cur :: visited) m.keys hnd' hsubKeys
-    rwa [Std.HashMap.length_keys] at h1
-  simp only [List.length_cons] at hle ⊢
-  omega
-
-/-- Visit-once transitive callee traversal over `constMap`, expanding a constant `cur` iff
-    `shouldExpand cur ci` holds (and recording every reached constant in the returned `HashSet`).
-    Terminates structurally on `(constMap.size - visited.length, worklist.length)` with zero
-    `partial` and zero arbitrary fuel. -/
-private def collectTransitiveCalleesGo
-    (constMap : Std.HashMap Name ConstantInfo)
-    (shouldExpand : Name → ConstantInfo → Bool)
-    (visited : List Name) (hnd : visited.Nodup) (hsub : ∀ n ∈ visited, n ∈ constMap)
-    (seen : Std.HashSet Name) (hsync : ∀ n ∈ visited, n ∈ seen)
-    (worklist : List Name) : Std.HashSet Name :=
-  match worklist with
-  | [] => seen
-  | cur :: rest =>
-    if hseen : cur ∈ seen then
-      collectTransitiveCalleesGo constMap shouldExpand visited hnd hsub seen hsync rest
-    else
-      have hnotVisited : cur ∉ visited := fun hv => hseen (hsync cur hv)
-      let seen' := seen.insert cur
-      have hsyncBase : ∀ n ∈ visited, n ∈ seen' := fun n hn =>
-        Std.HashSet.mem_insert.mpr (.inr (hsync n hn))
-      match hfind : constMap[cur]? with
-      | none =>
-        collectTransitiveCalleesGo constMap shouldExpand visited hnd hsub seen' hsyncBase rest
-      | some ci =>
-        have hmem : cur ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-        have hnd' : (cur :: visited).Nodup := List.nodup_cons.mpr ⟨hnotVisited, hnd⟩
-        have hsub' : ∀ n ∈ cur :: visited, n ∈ constMap := fun n hn =>
-          match List.mem_cons.mp hn with
-          | .inl heq => heq ▸ hmem
-          | .inr htl => hsub n htl
-        have hsync' : ∀ n ∈ cur :: visited, n ∈ seen' := fun n hn =>
-          match List.mem_cons.mp hn with
-          | .inl heq => Std.HashSet.mem_insert.mpr (.inl (by rw [heq]; exact beq_self_eq_true cur))
-          | .inr htl => hsyncBase n htl
-        let next := if shouldExpand cur ci then usedConstList ci else []
-        collectTransitiveCalleesGo constMap shouldExpand (cur :: visited) hnd' hsub' seen' hsync' (next ++ rest)
-termination_by (constMap.size - visited.length, worklist.length)
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | exact Prod.Lex.left _ _ (visitedCardMeasure_lt constMap visited _ hnd hsub ‹_› ‹_›)
-    | exact Prod.Lex.right _ (Nat.lt_succ_self _)
-
 /-- Compute all constants reachable from `seeds` in `constMap` (including `seeds` themselves),
     expanding only constants satisfying `shouldExpand`. -/
 private def collectTransitiveCallees
     (constMap : Std.HashMap Name ConstantInfo)
     (shouldExpand : Name → ConstantInfo → Bool)
     (seeds : List Name) : Std.HashSet Name :=
-  collectTransitiveCalleesGo constMap shouldExpand [] List.nodup_nil (fun _ h => nomatch h)
-    {} (fun _ h => nomatch h) seeds
+  collectReachable constMap (fun cur ci => if shouldExpand cur ci then usedConstants ci else []) seeds
 
 /-! ### IO Return-Type & Type-Alias Resolution Helpers -/
 
 private def isDirectIOMonadConst (nm : Name) : Bool :=
   nm == ``IO || nm == ``BaseIO || nm == ``EIO || nm == ``EST
 
-/-- Unfold type aliases at the head of `e` (terminating on `constMap.size - unfolded.length`). -/
-private def unfoldTypeHeadGo (constMap : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ constMap) (e : Expr) : Expr :=
-  let e' := peelMData e
-  match e'.getAppFn with
-  | .const nm lvls =>
-    match hfind : constMap[nm]? with
-    | some (.defnInfo dv) =>
-      if hnot : nm ∉ unfolded then
-        have hmem : nm ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-        have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-        have hsub' : ∀ n ∈ nm :: unfolded, n ∈ constMap := fun n hn =>
-          match List.mem_cons.mp hn with
-          | .inl heq => heq ▸ hmem
-          | .inr htl => hsub n htl
-        let body := dv.value.instantiateLevelParams dv.levelParams lvls
-        let reduced := e'.getAppArgs.foldl (init := body) fun fn arg =>
-          match peelMData fn with
-          | .lam _ _ b _ => b.instantiate1 arg
-          | other        => .app other arg
-        unfoldTypeHeadGo constMap (nm :: unfolded) hnd' hsub' reduced
-      else e'
-    | _ => e'
-  | _ => e'
-termination_by constMap.size - unfolded.length
-decreasing_by
-  simp_wf
-  exact visitedCardMeasure_lt constMap unfolded nm hnd hsub ‹_› ‹_›
-
-private def unfoldTypeHead (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Expr :=
-  unfoldTypeHeadGo constMap [] List.nodup_nil (fun _ h => nomatch h) e
-
-/-- Computable structural AST size of `Expr` (used for computable well-founded recursion,
-    avoiding noncomputable `Expr._sizeOf_inst`). -/
-private def exprSize : Expr → Nat
-  | .app f a         => 1 + exprSize f + exprSize a
-  | .lam _ d b _     => 1 + exprSize d + exprSize b
-  | .forallE _ d b _ => 1 + exprSize d + exprSize b
-  | .letE _ t v b _  => 1 + exprSize t + exprSize v + exprSize b
-  | .mdata _ b       => 1 + exprSize b
-  | .proj _ _ b      => 1 + exprSize b
-  | _                => 1
-
 /-- Determine whether `e` (after stripping outer `forallE` binders and unfolding type aliases)
     returns `IO _`, `BaseIO _`, `EIO _ _`, `EST _ _ _`, or `ExceptT _ M _` where `M` itself is
-    one of those IO monads. Terminates structurally on `(constMap.size - unfolded.length, exprSize e)`. -/
-private def isRuntimeIOTestTypeGo (constMap : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ constMap) (e : Expr) : Bool :=
-  let ret := peelMData (returnTypeOf e)
-  match ret.getAppFn with
-  | .const nm lvls =>
-    if isDirectIOMonadConst nm then true
-    else if nm == ``ExceptT then
-      match ret.getAppArgs.toList with
-      | [_, mExpr, _] =>
-        if _hlt : exprSize mExpr < exprSize e then
-          isRuntimeIOTestTypeGo constMap unfolded hnd hsub mExpr
-        else
-          let u := unfoldTypeHead constMap mExpr
-          match u.getAppFn with
-          | .const mn _ => isDirectIOMonadConst mn
-          | _           => false
-      | [_, mExpr] =>
-        if _hlt : exprSize mExpr < exprSize e then
-          isRuntimeIOTestTypeGo constMap unfolded hnd hsub mExpr
-        else
-          let u := unfoldTypeHead constMap mExpr
-          match u.getAppFn with
-          | .const mn _ => isDirectIOMonadConst mn
-          | _           => false
-      | _ => false
-    else
-      match hfind : constMap[nm]? with
-      | some (.defnInfo dv) =>
-        if hnot : nm ∉ unfolded then
-          have hmem : nm ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-          have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-          have hsub' : ∀ n ∈ nm :: unfolded, n ∈ constMap := fun n hn =>
-            match List.mem_cons.mp hn with
-            | .inl heq => heq ▸ hmem
-            | .inr htl => hsub n htl
-          let body := dv.value.instantiateLevelParams dv.levelParams lvls
-          let reduced := ret.getAppArgs.foldl (init := body) fun fn arg =>
-            match peelMData fn with
-            | .lam _ _ b _ => b.instantiate1 arg
-            | other        => .app other arg
-          isRuntimeIOTestTypeGo constMap (nm :: unfolded) hnd' hsub' reduced
-        else false
-      | _ => false
-  | _ => false
-termination_by (constMap.size - unfolded.length, exprSize e)
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | exact Prod.Lex.left _ _ (visitedCardMeasure_lt constMap unfolded nm hnd hsub ‹_› ‹_›)
-    | exact Prod.Lex.right _ ‹_›
-
+    one of those IO monads. -/
 private def isRuntimeIOTestType (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
-  isRuntimeIOTestTypeGo constMap [] List.nodup_nil (fun _ h => nomatch h) e
+  unfoldTypeAliasHead constMap (fun x => peelMData (returnTypeOf x))
+    (fun ret =>
+      match ret.getAppFn with
+      | .const nm _ =>
+        if isDirectIOMonadConst nm then .stop true
+        else if nm == ``ExceptT then
+          match ret.getAppArgs.toList with
+          | [_, mExpr, _] | [_, mExpr] => .descend mExpr
+          | _ => .stop false
+        else .unfold
+      | _ => .stop false)
+    (fun _ => false) e
+    (onDescendStuck := fun mExpr =>
+      match (unfoldTypeHead constMap mExpr).getAppFn with
+      | .const mn _ => isDirectIOMonadConst mn
+      | _           => false)
 
 /-- True iff any parameter domain of `ty` is itself an IO-returning callback/action (so the
     declaration is a higher-order IO runner/combinator rather than a pure-logic assertion). -/
@@ -476,14 +243,15 @@ private def isHarnessCapabilityAdapter (env : Environment)
   if harnessSet.isEmpty || isRuntimeIOTestType constMap ty then false
   else
     match (unfoldTypeHead constMap (returnTypeOf ty)).getAppFn with
-    | .const tyName _ => isInModSet env harnessSet tyName
+    | .const tyName _ => isInModuleSet env harnessSet tyName
     | _               => false
 
 /-- Enforce test harness confinement (`INV-TEST-03`): every non-internal `defnInfo` in
     `testModules` outside `harnessModules` must route subprocess execution through `harnessModules`
     rather than calling `IO.Process.output`, `IO.Process.spawn`, `IO.Process.run`, or
     `IO.Process.Child.*` directly (except a pure capability-bundle adapter returning a type
-    declared in `harnessModules`). -/
+    declared in `harnessModules`).
+    Enforces: INV-TEST-03 -/
 def checkTestHarnessConfinement
     (env : Environment)
     (sysrootModules : Std.HashSet Name)
@@ -510,7 +278,7 @@ def checkTestHarnessConfinement
               directUsed.foldl (init := []) fun hs c =>
                 if isDirectSubprocessConst c then c :: hs else hs
             let sortedHits := (hits.map (·.toString)).mergeSort (· ≤ ·) |>.eraseDups
-            let uName := (userDeclName nm).toString
+            let uName := (userName nm).toString
             let findings := sortedHits.map fun prim =>
               mkFinding .testBypassesHarness uName prim
                 s!"test declaration '{uName}' directly calls '{prim}' outside harnessModules"
@@ -524,8 +292,8 @@ def checkTestHarnessConfinement
     filesystem, environment variable, path, or `.olean` `importModules` boundary). -/
 def isRuntimeBoundaryConst (env : Environment)
     (shellAndExeSet harnessSet : Std.HashSet String) (nm : Name) : Bool :=
-  isInModSet env shellAndExeSet nm ||
-  isInModSet env harnessSet nm ||
+  isInModuleSet env shellAndExeSet nm ||
+  isInModuleSet env harnessSet nm ||
   let s := nm.toString
   s == "IO.Process" || s.startsWith "IO.Process." ||
   s == "IO.FS" || s.startsWith "IO.FS." ||
@@ -537,7 +305,8 @@ def isRuntimeBoundaryConst (env : Environment)
     `ExceptT _ IO` tests. A non-internal `defnInfo` in `testModules` (outside `harnessModules`)
     returning an IO monad that transitively reaches at least one constant in `pureModules` while
     reaching zero constants in `shellAndExeModules`, `harnessModules`, `IO.Process.*`, `IO.FS.*`,
-    `IO.getEnv`, `System.FilePath`, or `Lean.importModules` is flagged as `pureLogicInRuntimeTest`. -/
+    `IO.getEnv`, `System.FilePath`, or `Lean.importModules` is flagged as `pureLogicInRuntimeTest`.
+    Enforces: INV-TEST-01 -/
 def checkPureLogicInRuntimeTest
     (env : Environment)
     (sysrootModules : Std.HashSet Name)
@@ -558,10 +327,10 @@ def checkPureLogicInRuntimeTest
       match ci with
       | .thmInfo _ | .inductInfo _ | .ctorInfo _ | .recInfo _ | .quotInfo _ => false
       | _ =>
-        isInModSet env testSet cur &&
-        !isInModSet env harnessSet cur &&
-        !isInModSet env pureSet cur &&
-        !isInModSet env shellAndExeSet cur &&
+        isInModuleSet env testSet cur &&
+        !isInModuleSet env harnessSet cur &&
+        !isInModuleSet env pureSet cur &&
+        !isInModuleSet env shellAndExeSet cur &&
         !isInSysroot env sysrootModules cur
     let step (acc : List TestFinding) (nm : Name) (ci : ConstantInfo) : List TestFinding :=
       if isInternalFast env matchAuxSet nm then acc
@@ -573,7 +342,7 @@ def checkPureLogicInRuntimeTest
             let reached := collectTransitiveCallees constMap shouldExpand [nm]
             let (pureHits, touchesBoundary) :=
               reached.fold (init := (([] : List String), false)) fun (ps, bnd) c =>
-                let ps' := if isInModSet env pureSet c then c.toString :: ps else ps
+                let ps' := if isInModuleSet env pureSet c then c.toString :: ps else ps
                 let bnd' := bnd || isRuntimeBoundaryConst env shellAndExeSet harnessSet c
                 (ps', bnd')
             if touchesBoundary then acc
@@ -581,7 +350,7 @@ def checkPureLogicInRuntimeTest
               match (pureHits.mergeSort (· ≤ ·)) with
               | [] => acc
               | firstPure :: _ =>
-                let uName := (userDeclName nm).toString
+                let uName := (userName nm).toString
                 mkFinding .pureLogicInRuntimeTest uName firstPure
                   s!"runtime IO test '{uName}' reaches pure constant '{firstPure}' with zero shell, harness, process, filesystem, env, path, or importModules boundary" :: acc
         | _ => acc
@@ -614,7 +383,7 @@ private def isViolationTagCtor (knownTags : Std.HashSet String) (nm : Name) : Bo
 
 private def isSubprocessOrHarnessConst (env : Environment)
     (harnessSet : Std.HashSet String) (nm : Name) : Bool :=
-  isInModSet env harnessSet nm ||
+  isInModuleSet env harnessSet nm ||
   let s := nm.toString
   s == "IO.Process" || s.startsWith "IO.Process."
 
@@ -641,14 +410,15 @@ private def matchesCanonicalDecl (target : TypeDoctrine.OptionalModuleName) (nm 
   match target with
   | .none => false
   | .some canon =>
-    let u := userDeclName nm
+    let u := userName nm
     u.toString == canon.raw || lastNameComponent u == canon.raw
 
 /-- Enforce single-authority `ViolationTag` witness discipline: inspects subprocess-spawning
     declarations in `testModules` (transitively reaching `harnessModules` or `IO.Process.*`)
     outside `canonicalCounterexampleDecl` and its helper chain, and flags any `ViolationTag`
     constructor reference or `ViolationTag.code` string literal that is already covered by
-    `canonicalCounterexampleDecl` or asserted by more than one distinct subprocess test function. -/
+    `canonicalCounterexampleDecl` or asserted by more than one distinct subprocess test function.
+    Enforces: INV-LOGIC-04 -/
 def checkDuplicateViolationWitnesses
     (env : Environment)
     (testModules : List NonEmptyText)
@@ -666,7 +436,7 @@ def checkDuplicateViolationWitnesses
     let shouldExpandTest (cur : Name) (ci : ConstantInfo) : Bool :=
       match ci with
       | .thmInfo _ | .inductInfo _ | .ctorInfo _ | .recInfo _ | .quotInfo _ => false
-      | _ => isInModSet env testSet cur && !isInModSet env harnessSet cur
+      | _ => isInModuleSet env testSet cur && !isInModuleSet env harnessSet cur
     let testDecls : List (Name × DefinitionVal) :=
       foldModuleConstants env testSet harnessSet {} [] fun acc nm ci =>
         if isInternalFast env matchAuxSet nm then acc
@@ -699,8 +469,8 @@ def checkDuplicateViolationWitnesses
       match ci with
       | .thmInfo _ | .inductInfo _ | .ctorInfo _ | .recInfo _ | .quotInfo _ => false
       | _ =>
-        isInModSet env testSet cur &&
-        !isInModSet env harnessSet cur &&
+        isInModuleSet env testSet cur &&
+        !isInModuleSet env harnessSet cur &&
         !canonChain.contains cur &&
         (cur == root || !subprocessSet.contains cur)
     let witnessedPerDecl : List (Name × List String) :=
@@ -712,7 +482,7 @@ def checkDuplicateViolationWitnesses
             helperClosure.fold (init := ({} : Std.HashSet String)) fun s c =>
               if c == nm then
                 (directWitnessTagsOf env matchAuxSet knownTags nm dv).foldl (fun s2 t => s2.insert t) s
-              else if isInModSet env testSet c && !isInModSet env harnessSet c &&
+              else if isInModuleSet env testSet c && !isInModuleSet env harnessSet c &&
                       !canonChain.contains c && !subprocessSet.contains c && !isInternalFast env matchAuxSet c then
                 match constMap[c]? with
                 | some (.defnInfo hdv) =>
@@ -728,7 +498,7 @@ def checkDuplicateViolationWitnesses
           m2.insert t (prev + 1)
     let findings : List TestFinding :=
       witnessedPerDecl.flatMap fun (nm, tags) =>
-        let uName := (userDeclName nm).toString
+        let uName := (userName nm).toString
         tags.filterMap fun t =>
           if canonCoveredTags.contains t then
             some (mkFinding .duplicateViolationWitness uName t
@@ -747,61 +517,35 @@ private def propHeadConsts : List Name :=
   [ ``Eq, ``Ne, ``Not, ``And, ``Or, ``Iff, ``Exists, ``True, ``False,
     ``LE.le, ``LT.lt, ``GE.ge, ``GT.gt, ``Membership.mem ]
 
-/-- True iff `e` denotes a proposition (`Prop`) type rather than a data/type quantifier domain.
-    Terminates structurally on `constMap.size - unfolded.length`. -/
-private def isPropDomainGo (constMap : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ constMap) (e : Expr) : Bool :=
-  let ret := peelMData (returnTypeOf e)
-  match ret with
-  | .sort _ => false
-  | _ =>
-    match ret.getAppFn with
-    | .const nm lvls =>
-      if propHeadConsts.contains nm then true
-      else
-        match hfind : constMap[nm]? with
-        | some (.defnInfo dv) =>
-          match peelMData (returnTypeOf dv.type) with
-          | .sort .zero => true
-          | _ =>
-            if hnot : nm ∉ unfolded then
-              have hmem : nm ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-              have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-              have hsub' : ∀ n ∈ nm :: unfolded, n ∈ constMap := fun n hn =>
-                match List.mem_cons.mp hn with
-                | .inl heq => heq ▸ hmem
-                | .inr htl => hsub n htl
-              let body := dv.value.instantiateLevelParams dv.levelParams lvls
-              let reduced := ret.getAppArgs.foldl (init := body) fun fn arg =>
-                match peelMData fn with
-                | .lam _ _ b _ => b.instantiate1 arg
-                | other        => .app other arg
-              isPropDomainGo constMap (nm :: unfolded) hnd' hsub' reduced
-            else false
-        | some ci =>
-          match peelMData (returnTypeOf ci.type) with
-          | .sort .zero => true
-          | _           => false
-        | none => false
-    | _ => false
-termination_by constMap.size - unfolded.length
-decreasing_by
-  simp_wf
-  exact visitedCardMeasure_lt constMap unfolded nm hnd hsub ‹_› ‹_›
-
+/-- True iff `e` denotes a proposition (`Prop`) type rather than a data/type quantifier domain. -/
 private def isPropDomain (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
-  isPropDomainGo constMap [] List.nodup_nil (fun _ h => nomatch h) e
+  unfoldTypeAliasHead constMap (fun x => peelMData (returnTypeOf x))
+    (fun ret =>
+      match ret with
+      | .sort _ => .stop false
+      | _ =>
+        match ret.getAppFn with
+        | .const nm _ =>
+          if propHeadConsts.contains nm then .stop true
+          else
+            match constMap[nm]? with
+            | some (.defnInfo dv) =>
+              match peelMData (returnTypeOf dv.type) with
+              | .sort .zero => .stop true
+              | _           => .unfold
+            | some ci =>
+              match peelMData (returnTypeOf ci.type) with
+              | .sort .zero => .stop true
+              | _           => .stop false
+            | none => .stop false
+        | _ => .stop false)
+    (fun _ => false) e
 
 /-- True iff `ty` has at least one leading `forallE` binder whose domain is NOT a `Prop`. -/
 private def hasNonPropForallBinder (constMap : Std.HashMap Name ConstantInfo) : Expr → Bool
   | .mdata _ inner   => hasNonPropForallBinder constMap inner
   | .forallE _ d b _ => !isPropDomain constMap d || hasNonPropForallBinder constMap b
   | _                => false
-
-private def stripForalls : Expr → Expr
-  | .mdata _ inner   => stripForalls inner
-  | .forallE _ _ b _ => stripForalls b
-  | e                => e
 
 private def isBoolOrExceptUnitType (constMap : Std.HashMap Name ConstantInfo) (ty : Expr) : Bool :=
   let u := unfoldTypeHead constMap ty
@@ -864,7 +608,7 @@ private def extractTestedHeads : Expr → List Name
 private def isCharacterizableLocalPureFn (env : Environment)
     (constMap : Std.HashMap Name ConstantInfo) (allLocalSet : Std.HashSet String)
     (matchAuxSet instSet : Std.HashSet Name) (f : Name) : Bool :=
-  isInModSet env allLocalSet f &&
+  isInModuleSet env allLocalSet f &&
   !isInternalFast env matchAuxSet f &&
   !isInstanceFast instSet f &&
   match constMap[f]? with
@@ -898,11 +642,11 @@ def checkSubsumedByKernelProof
           | .thmInfo tv =>
             if !hasNonPropForallBinder constMap tv.type then acc
             else
-              let concl := stripForalls tv.type
+              let concl := returnTypeOf tv.type
               let heads := (extractTestedHeads concl).filter
                 (isCharacterizableLocalPureFn env constMap allLocalSet matchAuxSet instSet)
               heads.foldl (init := acc) fun m f =>
-                let thmUser := userDeclName nm
+                let thmUser := userName nm
                 match m[f]? with
                 | none => m.insert f thmUser
                 | some prev =>
@@ -913,7 +657,7 @@ def checkSubsumedByKernelProof
       let shouldExpandTest (cur : Name) (ci : ConstantInfo) : Bool :=
         match ci with
         | .thmInfo _ | .inductInfo _ | .ctorInfo _ | .recInfo _ | .quotInfo _ => false
-        | _ => isInModSet env testSet cur
+        | _ => isInModuleSet env testSet cur
       let hasNoIOBoundary (nm : Name) (ci : ConstantInfo) : Bool :=
         let directIO :=
           ci.getUsedConstantsAsSet.foldl (init := false) fun hit c => hit || isIOOrBoundaryConst c
@@ -945,10 +689,10 @@ def checkSubsumedByKernelProof
               | some thmNm => some (f, thmNm)
               | none       => none
           let dedupMatched : List (String × String) :=
-            (matched.map fun (f, thmNm) => ((userDeclName f).toString, thmNm.toString))
+            (matched.map fun (f, thmNm) => ((userName f).toString, thmNm.toString))
               |>.mergeSort (fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 ≤ b.2))
               |>.eraseDups
-          let uName := (userDeclName nm).toString
+          let uName := (userName nm).toString
           let findings := dedupMatched.map fun (fnStr, thmStr) =>
             mkFinding .subsumedByKernelProof uName fnStr
               s!"ground test '{uName}' tests '{fnStr}', which is already universally proved by kernel theorem '{thmStr}' (INV-LIFT-01)"
@@ -960,18 +704,9 @@ def checkSubsumedByKernelProof
 private def isPrivateDecl (nm : Name) : Bool :=
   (privateToUserName? nm).isSome
 
-private def hasInstancePrefix (instSet : Std.HashSet Name) : Name → Bool
-  | .anonymous    => false
-  | nm@(.str p _) => instSet.contains nm || hasInstancePrefix instSet p
-  | nm@(.num p _) => instSet.contains nm || hasInstancePrefix instSet p
-
-private def boundaryStandardTypeclassHeads : List Name :=
-  [ ``Repr, ``ToString, ``BEq, ``DecidableEq, ``Decidable, ``Inhabited, ``Hashable,
-    ``Ord, ``LT, ``LE, ``Append, ``EmptyCollection, ``LawfulBEq ]
-
 private def hasStandardTypeclassReturnHead (constMap : Std.HashMap Name ConstantInfo) (ty : Expr) : Bool :=
   match (unfoldTypeHead constMap (returnTypeOf ty)).getAppFn with
-  | .const nm _ => boundaryStandardTypeclassHeads.contains nm
+  | .const nm _ => nm == ``Decidable || standardTypeclassHeads.contains nm
   | _           => false
 
 private def isTypeLevelInductive (iv : InductiveVal) : Bool :=
@@ -986,7 +721,7 @@ private def hasAtLeastTwoCtors (iv : InductiveVal) : Bool :=
   | _           => false
 
 private def matchesExplicitBoundaryEnum (explicitEnums : List NonEmptyText) (nm : Name) : Bool :=
-  let u := userDeclName nm
+  let u := userName nm
   let fullStr := u.toString
   let lastStr := lastNameComponent u
   explicitEnums.any fun e =>
@@ -1044,7 +779,7 @@ def checkBoundaryExhaustiveness
         --     non-private, non-instance, non-internal `defnInfo` in `boundarySourceModules`.
         let boundaryInds : Std.HashSet Name :=
           foldModuleConstants env boundarySourceSet {} {} explicitMatched fun acc nm ci =>
-            if isPrivateDecl nm || isInternalFast env matchAuxSet nm || hasInstancePrefix instSet nm then
+            if isPrivateDecl nm || isInternalFast env matchAuxSet nm || hasNamePrefixIn instSet nm then
               acc
             else
               match ci with
@@ -1071,7 +806,7 @@ def checkBoundaryExhaustiveness
           let shouldExpandTest (cur : Name) (ci : ConstantInfo) : Bool :=
             match ci with
             | .inductInfo _ | .ctorInfo _ | .recInfo _ | .quotInfo _ => false
-            | _ => isInModSet env testSet cur
+            | _ => isInModuleSet env testSet cur
           let testRefs : Std.HashSet Name :=
             collectTransitiveCallees constMap shouldExpandTest testSeeds
           -- 4. Emit `untestedBoundaryConstructor` for every constructor not referenced in `testRefs`.
@@ -1080,11 +815,11 @@ def checkBoundaryExhaustiveness
               match localInds[indNm]? with
               | none => acc
               | some iv =>
-                let indStr := (userDeclName indNm).toString
+                let indStr := (userName indNm).toString
                 iv.ctors.foldl (init := acc) fun acc2 ctor =>
                   if testRefs.contains ctor then acc2
                   else
-                    let ctorStr := (userDeclName ctor).toString
+                    let ctorStr := (userName ctor).toString
                     mkFinding .untestedBoundaryConstructor indStr ctorStr
                       s!"boundary inductive '{indStr}' constructor '{ctorStr}' is never referenced in testModules" :: acc2
           sortFindings findings
@@ -1093,7 +828,8 @@ def checkBoundaryExhaustiveness
 
 /-- Run all five test-doctrine detectors (`INV-TEST-01..07`, Lean `INV-LIFT-01`, and scoped
     boundary exhaustiveness) over `testModules` in `env` and return findings sorted
-    deterministically by `(declName, kind, subject, detail)`. -/
+    deterministically by `(declName, kind, subject, detail)`.
+    Enforces: INV-TEST-02 -/
 def checkTestDoctrine
     (env : Environment)
     (sysrootModules : Std.HashSet Name)
@@ -1118,49 +854,45 @@ def checkTestDoctrine
 
 /-! ### Kernel-Checked Theorems (Standard Axioms Only) -/
 
-@[simp] theorem toViolationWithTags_testBypassesHarness
-    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+section
+variable (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) (f : TestFinding)
+
+@[simp] theorem toViolationWithTags_testBypassesHarness :
     (TestFinding.toViolationWithTags b p d s e ⟨.testBypassesHarness, declName, subject, detail⟩).tag = b :=
   rfl
 
-@[simp] theorem toViolationWithTags_pureLogicInRuntimeTest
-    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+@[simp] theorem toViolationWithTags_pureLogicInRuntimeTest :
     (TestFinding.toViolationWithTags b p d s e ⟨.pureLogicInRuntimeTest, declName, subject, detail⟩).tag = p :=
   rfl
 
-@[simp] theorem toViolationWithTags_duplicateViolationWitness
-    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+@[simp] theorem toViolationWithTags_duplicateViolationWitness :
     (TestFinding.toViolationWithTags b p d s e ⟨.duplicateViolationWitness, declName, subject, detail⟩).tag = d :=
   rfl
 
-@[simp] theorem toViolationWithTags_subsumedByKernelProof
-    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+@[simp] theorem toViolationWithTags_subsumedByKernelProof :
     (TestFinding.toViolationWithTags b p d s e ⟨.subsumedByKernelProof, declName, subject, detail⟩).tag = s :=
   rfl
 
-@[simp] theorem toViolationWithTags_untestedBoundaryConstructor
-    (b p d s e : TypeDoctrine.ViolationTag) (declName subject detail : NonEmptyText) :
+@[simp] theorem toViolationWithTags_untestedBoundaryConstructor :
     (TestFinding.toViolationWithTags b p d s e ⟨.untestedBoundaryConstructor, declName, subject, detail⟩).tag = e :=
   rfl
 
-@[simp] theorem toViolationWithTags_target
-    (b p d s e : TypeDoctrine.ViolationTag) (f : TestFinding) :
+@[simp] theorem toViolationWithTags_target :
     (f.toViolationWithTags b p d s e).target = f.declName :=
   rfl
 
-@[simp] theorem toViolationWithTags_detail
-    (b p d s e : TypeDoctrine.ViolationTag) (f : TestFinding) :
+@[simp] theorem toViolationWithTags_detail :
     (f.toViolationWithTags b p d s e).detail = f.detail :=
   rfl
 
 /-- Soundness of tag projection: every `TestFinding` maps exclusively to one of the five supplied
     `TypeDoctrine.ViolationTag`s. -/
-theorem toViolationWithTags_tag_mem
-    (b p d s e : TypeDoctrine.ViolationTag) (f : TestFinding) :
+theorem toViolationWithTags_tag_mem :
     (f.toViolationWithTags b p d s e).tag ∈ [b, p, d, s, e] := by
   cases f with
-  | mk kind declName subject detail =>
-    cases kind <;> simp [TestFinding.toViolationWithTags]
+  | mk kind _ _ _ => cases kind <;> simp [TestFinding.toViolationWithTags]
+
+end
 
 @[simp] theorem sortFindings_nil : sortFindings [] = [] := by
   simp [sortFindings]
@@ -1176,56 +908,38 @@ theorem sortFindings_perm (xs : List TestFinding) : (sortFindings xs).Perm xs :=
     (sortFindings xs).length = xs.length :=
   List.length_mergeSort xs
 
-@[simp] theorem checkTestHarnessConfinement_nil
-    (env : Environment) (sysrootModules : Std.HashSet Name) (harnessModules : List NonEmptyText) :
-    checkTestHarnessConfinement env sysrootModules [] harnessModules = [] :=
-  rfl
+section
+variable (env : Environment) (sysrootModules : Std.HashSet Name)
+  (m : NonEmptyText) (ms pureModules shellAndExeModules harnessModules allLocalModules : List NonEmptyText)
+  (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName)
+  (boundarySourceModules explicitBoundaryEnums : List NonEmptyText)
 
-@[simp] theorem checkPureLogicInRuntimeTest_nil
-    (env : Environment) (sysrootModules : Std.HashSet Name)
-    (pureModules shellAndExeModules harnessModules : List NonEmptyText) :
-    checkPureLogicInRuntimeTest env sysrootModules [] pureModules shellAndExeModules harnessModules = [] :=
-  rfl
+@[simp] theorem checkTestHarnessConfinement_nil :
+    checkTestHarnessConfinement env sysrootModules [] harnessModules = [] := rfl
 
-@[simp] theorem checkDuplicateViolationWitnesses_nil
-    (env : Environment) (harnessModules : List NonEmptyText)
-    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName) :
-    checkDuplicateViolationWitnesses env [] harnessModules canonicalCounterexampleDecl = [] :=
-  rfl
+@[simp] theorem checkPureLogicInRuntimeTest_nil :
+    checkPureLogicInRuntimeTest env sysrootModules [] pureModules shellAndExeModules harnessModules = [] := rfl
 
-@[simp] theorem checkSubsumedByKernelProof_nil
-    (env : Environment) (allLocalModules : List NonEmptyText) :
-    checkSubsumedByKernelProof env [] allLocalModules = [] :=
-  rfl
+@[simp] theorem checkDuplicateViolationWitnesses_nil :
+    checkDuplicateViolationWitnesses env [] harnessModules canonicalCounterexampleDecl = [] := rfl
 
-@[simp] theorem checkBoundaryExhaustiveness_nil
-    (env : Environment)
-    (allLocalModules boundarySourceModules explicitBoundaryEnums : List NonEmptyText) :
-    checkBoundaryExhaustiveness env [] allLocalModules boundarySourceModules explicitBoundaryEnums = [] :=
-  rfl
+@[simp] theorem checkSubsumedByKernelProof_nil :
+    checkSubsumedByKernelProof env [] allLocalModules = [] := rfl
 
-@[simp] theorem checkBoundaryExhaustiveness_nil_boundaries
-    (env : Environment) (m : NonEmptyText) (ms allLocalModules : List NonEmptyText) :
-    checkBoundaryExhaustiveness env (m :: ms) allLocalModules [] [] = [] :=
-  rfl
+@[simp] theorem checkBoundaryExhaustiveness_nil :
+    checkBoundaryExhaustiveness env [] allLocalModules boundarySourceModules explicitBoundaryEnums = [] := rfl
 
-@[simp] theorem checkTestDoctrine_nil
-    (env : Environment) (sysrootModules : Std.HashSet Name)
-    (pureModules shellAndExeModules harnessModules allLocalModules : List NonEmptyText)
-    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName)
-    (boundarySourceModules explicitBoundaryEnums : List NonEmptyText) :
+@[simp] theorem checkBoundaryExhaustiveness_nil_boundaries :
+    checkBoundaryExhaustiveness env (m :: ms) allLocalModules [] [] = [] := rfl
+
+@[simp] theorem checkTestDoctrine_nil :
     checkTestDoctrine env sysrootModules [] pureModules shellAndExeModules harnessModules
-      allLocalModules canonicalCounterexampleDecl boundarySourceModules explicitBoundaryEnums = [] :=
-  rfl
+      allLocalModules canonicalCounterexampleDecl boundarySourceModules explicitBoundaryEnums = [] := rfl
 
 /-- Completeness and soundness of the combined entrypoint: when `testModules` is non-empty,
     a finding `f` is emitted by `checkTestDoctrine` if and only if at least one of the five
     detectors emits `f`. -/
-theorem mem_checkTestDoctrine_cons
-    (env : Environment) (sysrootModules : Std.HashSet Name)
-    (m : NonEmptyText) (ms pureModules shellAndExeModules harnessModules allLocalModules : List NonEmptyText)
-    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName)
-    (boundarySourceModules explicitBoundaryEnums : List NonEmptyText) (f : TestFinding) :
+theorem mem_checkTestDoctrine_cons (f : TestFinding) :
     f ∈ checkTestDoctrine env sysrootModules (m :: ms) pureModules shellAndExeModules harnessModules
       allLocalModules canonicalCounterexampleDecl boundarySourceModules explicitBoundaryEnums ↔
       f ∈ checkTestHarnessConfinement env sysrootModules (m :: ms) harnessModules ∨
@@ -1236,12 +950,9 @@ theorem mem_checkTestDoctrine_cons
   simp [checkTestDoctrine, List.mem_append]
 
 /-- Exact finding-count conservation: `checkTestDoctrine` neither drops nor duplicates findings
-    produced by the five detectors. -/
-theorem length_checkTestDoctrine_cons
-    (env : Environment) (sysrootModules : Std.HashSet Name)
-    (m : NonEmptyText) (ms pureModules shellAndExeModules harnessModules allLocalModules : List NonEmptyText)
-    (canonicalCounterexampleDecl : TypeDoctrine.OptionalModuleName)
-    (boundarySourceModules explicitBoundaryEnums : List NonEmptyText) :
+    produced by the five detectors.
+    Enforces: INV-LOGIC-03 -/
+theorem length_checkTestDoctrine_cons :
     (checkTestDoctrine env sysrootModules (m :: ms) pureModules shellAndExeModules harnessModules
       allLocalModules canonicalCounterexampleDecl boundarySourceModules explicitBoundaryEnums).length =
       (checkTestHarnessConfinement env sysrootModules (m :: ms) harnessModules).length +
@@ -1250,5 +961,7 @@ theorem length_checkTestDoctrine_cons
       (checkSubsumedByKernelProof env (m :: ms) allLocalModules).length +
       (checkBoundaryExhaustiveness env (m :: ms) allLocalModules boundarySourceModules explicitBoundaryEnums).length := by
   simp [checkTestDoctrine, List.length_append, Nat.add_assoc]
+
+end
 
 end AspergillusV2.TestDoctrine

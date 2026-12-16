@@ -2,6 +2,7 @@ import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Domain
+import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 
 /-!
@@ -78,16 +79,11 @@ private def roleLabel : ModuleSourceRole → String
   | .prodCoreOrShell => "production"
   | .metaLib         => "meta-library"
 
-private def toNonEmptyText (fallback : NonEmptyText) (s : String) : NonEmptyText :=
-  match NonEmptyText.parse s with
-  | .ok ne => ne
-  | .error _ => fallback
-
 private def mkFinding (kind : SourceFindingKind) (modName : NonEmptyText) (detail : String) :
     SourceFinding :=
   { kind    := kind
     modName := modName
-    detail  := toNonEmptyText (NonEmptyText.ofLiteral "source doctrine violation") detail }
+    detail  := NonEmptyText.ofOr "source doctrine violation" detail }
 
 private def stripWeakChars : List Char → List Char
   | 'w' :: 'e' :: 'a' :: 'k' :: '.' :: rest => stripWeakChars rest
@@ -522,117 +518,105 @@ private def checkLexicalWord (role : ModuleSourceRole) (modName : NonEmptyText)
     `.prodCoreOrShell`) `macro`/`macro_rules`/`elab`/`elab_rules`.
     Terminates structurally on remaining bytes (`bs.size - i`, zero arbitrary fuel). -/
 private def scanSourceForRole (role : ModuleSourceRole) (modName : NonEmptyText)
-    (bs : ByteArray) (i : Nat) (mode : ScanMode) (depth : Nat)
-    (interpStack : List Nat) (acc : List SourceFinding) : List SourceFinding :=
-  if h : i < bs.size then
-    let b := bs[i]
-    match mode with
-    | .lineComment =>
-      if b == '\n'.toUInt8 then scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      else scanSourceForRole role modName bs (i + 1) .lineComment 0 interpStack acc
-    | .blockComment =>
-      if byteIs bs i '-' && byteIs bs (i + 1) '/' then
-        if depth ≤ 1 then scanSourceForRole role modName bs (i + 2) .code 0 interpStack acc
-        else scanSourceForRole role modName bs (i + 2) .blockComment (depth - 1) interpStack acc
-      else if byteIs bs i '/' && byteIs bs (i + 1) '-' then
-        scanSourceForRole role modName bs (i + 2) .blockComment (depth + 1) interpStack acc
-      else scanSourceForRole role modName bs (i + 1) .blockComment depth interpStack acc
-    | .string =>
-      match classifyCodeByte b with
-      | .backslash => scanSourceForRole role modName bs (i + 2) .string 0 interpStack acc
-      | .dquote    => scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | _          => scanSourceForRole role modName bs (i + 1) .string 0 interpStack acc
-    | .interpString =>
-      match classifyCodeByte b with
-      | .backslash => scanSourceForRole role modName bs (i + 2) .interpString 0 interpStack acc
-      | .dquote    => scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .lbrace    => scanSourceForRole role modName bs (i + 1) .code 0 (0 :: interpStack) acc
-      | _          => scanSourceForRole role modName bs (i + 1) .interpString 0 interpStack acc
-    | .rawString =>
-      if b == '"'.toUInt8 && (List.range depth).all (fun k => byteIs bs (i + 1 + k) '#') then
-        scanSourceForRole role modName bs (i + 1 + depth) .code 0 interpStack acc
-      else scanSourceForRole role modName bs (i + 1) .rawString depth interpStack acc
-    | .charEscape =>
-      if b == '\''.toUInt8 then scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      else scanSourceForRole role modName bs (i + 1) .charEscape 0 interpStack acc
-    | .guillemetIdent =>
-      if b == 0xC2 && bs[i + 1]? == some 0xBB then
-        scanSourceForRole role modName bs (i + 2) .code 0 interpStack acc
-      else scanSourceForRole role modName bs (i + 1) .guillemetIdent 0 interpStack acc
-    | .code =>
-      match classifyCodeByte b with
-      | .dash =>
-        if byteIs bs (i + 1) '-' then
-          scanSourceForRole role modName bs (i + 2) .lineComment 0 interpStack acc
-        else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .slash =>
-        if byteIs bs (i + 1) '-' then
-          scanSourceForRole role modName bs (i + 2) .blockComment 1 interpStack acc
-        else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .backslash =>
-        scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .lbrace =>
-        match interpStack with
-        | d :: rest => scanSourceForRole role modName bs (i + 1) .code 0 ((d + 1) :: rest) acc
-        | []        => scanSourceForRole role modName bs (i + 1) .code 0 [] acc
-      | .rbrace =>
-        match interpStack with
-        | 0 :: rest       => scanSourceForRole role modName bs (i + 1) .interpString 0 rest acc
-        | (d + 1) :: rest => scanSourceForRole role modName bs (i + 1) .code 0 (d :: rest) acc
-        | []              => scanSourceForRole role modName bs (i + 1) .code 0 [] acc
-      | .bang =>
-        if prevIsAsciiIdent bs i && byteIs bs (i + 1) '"' then
-          scanSourceForRole role modName bs (i + 2) .interpString 0 interpStack acc
-        else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .dquote =>
-        scanSourceForRole role modName bs (i + 1) .string 0 interpStack acc
-      | .squote =>
-        if !prevIsIdent bs i then
-          if byteIs bs (i + 1) '\\' then
-            scanSourceForRole role modName bs (i + 3) .charEscape 0 interpStack acc
-          else
-            match bs[i + 1]? with
-            | some lead =>
-              if byteIs bs (i + 1 + utf8Width lead) '\'' then
-                scanSourceForRole role modName bs (i + 2 + utf8Width lead) .code 0 interpStack acc
-              else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-            | none => scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-        else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .rawPrefix =>
-        if !prevIsIdent bs i && byteIs bs (i + 1 + hashRun bs (i + 1)) '"' then
-          let hashes := hashRun bs (i + 1)
-          scanSourceForRole role modName bs (i + 2 + hashes) .rawString hashes interpStack acc
-        else if !prevIsIdent bs i then
-          let hits := checkLexicalWord role modName bs i
-          scanSourceForRole role modName bs (i + 1) .code 0 interpStack (hits.reverse ++ acc)
-        else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .hash =>
-        match bs[i + 1]? with
-        | some c =>
-          if isAsciiLetter c then
-            let e := wordEnd bs (i + 1)
-            let w := wordText bs (i + 1) e
-            if w == "v" && byteIs bs e '[' then
-              scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
+    (bs : ByteArray) : List SourceFinding :=
+  let rec go (i : Nat) (mode : ScanMode) (depth : Nat)
+      (interpStack : List Nat) (acc : List SourceFinding) : List SourceFinding :=
+    if h : i < bs.size then
+      let b := bs[i]
+      match mode with
+      | .lineComment =>
+        go (i + 1) (if b == '\n'.toUInt8 then .code else .lineComment) 0 interpStack acc
+      | .blockComment =>
+        if byteIs bs i '-' && byteIs bs (i + 1) '/' then
+          if depth ≤ 1 then go (i + 2) .code 0 interpStack acc
+          else go (i + 2) .blockComment (depth - 1) interpStack acc
+        else if byteIs bs i '/' && byteIs bs (i + 1) '-' then
+          go (i + 2) .blockComment (depth + 1) interpStack acc
+        else go (i + 1) .blockComment depth interpStack acc
+      | .string =>
+        match classifyCodeByte b with
+        | .backslash => go (i + 2) .string 0 interpStack acc
+        | .dquote    => go (i + 1) .code 0 interpStack acc
+        | _          => go (i + 1) .string 0 interpStack acc
+      | .interpString =>
+        match classifyCodeByte b with
+        | .backslash => go (i + 2) .interpString 0 interpStack acc
+        | .dquote    => go (i + 1) .code 0 interpStack acc
+        | .lbrace    => go (i + 1) .code 0 (0 :: interpStack) acc
+        | _          => go (i + 1) .interpString 0 interpStack acc
+      | .rawString =>
+        if b == '"'.toUInt8 && (List.range depth).all (fun k => byteIs bs (i + 1 + k) '#') then
+          go (i + 1 + depth) .code 0 interpStack acc
+        else go (i + 1) .rawString depth interpStack acc
+      | .charEscape =>
+        go (i + 1) (if b == '\''.toUInt8 then .code else .charEscape) 0 interpStack acc
+      | .guillemetIdent =>
+        if b == 0xC2 && bs[i + 1]? == some 0xBB then go (i + 2) .code 0 interpStack acc
+        else go (i + 1) .guillemetIdent 0 interpStack acc
+      | .code =>
+        match classifyCodeByte b with
+        | .dash =>
+          if byteIs bs (i + 1) '-' then go (i + 2) .lineComment 0 interpStack acc
+          else go (i + 1) .code 0 interpStack acc
+        | .slash =>
+          if byteIs bs (i + 1) '-' then go (i + 2) .blockComment 1 interpStack acc
+          else go (i + 1) .code 0 interpStack acc
+        | .lbrace =>
+          let stk' := match interpStack with | d :: rest => (d + 1) :: rest | [] => []
+          go (i + 1) .code 0 stk' acc
+        | .rbrace =>
+          match interpStack with
+          | 0 :: rest       => go (i + 1) .interpString 0 rest acc
+          | (d + 1) :: rest => go (i + 1) .code 0 (d :: rest) acc
+          | []              => go (i + 1) .code 0 [] acc
+        | .bang =>
+          if prevIsAsciiIdent bs i && byteIs bs (i + 1) '"' then
+            go (i + 2) .interpString 0 interpStack acc
+          else go (i + 1) .code 0 interpStack acc
+        | .dquote => go (i + 1) .string 0 interpStack acc
+        | .squote =>
+          if !prevIsIdent bs i then
+            if byteIs bs (i + 1) '\\' then go (i + 3) .charEscape 0 interpStack acc
             else
-              let hit := mkFinding .disallowedCommand modName
-                s!"command token '#{w}' (byte {i}) is not allowed in a {roleLabel role} module"
-              scanSourceForRole role modName bs (i + 1) .code 0 interpStack (hit :: acc)
-          else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-        | none => scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .utf8C2 =>
-        if bs[i + 1]? == some 0xAB then
-          scanSourceForRole role modName bs (i + 2) .guillemetIdent 0 interpStack acc
-        else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .alpha =>
-        if !prevIsIdent bs i then
-          let hits := checkLexicalWord role modName bs i
-          scanSourceForRole role modName bs (i + 1) .code 0 interpStack (hits.reverse ++ acc)
-        else scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-      | .other =>
-        scanSourceForRole role modName bs (i + 1) .code 0 interpStack acc
-  else acc
-termination_by bs.size - i
+              match bs[i + 1]? with
+              | some lead =>
+                if byteIs bs (i + 1 + utf8Width lead) '\'' then
+                  go (i + 2 + utf8Width lead) .code 0 interpStack acc
+                else go (i + 1) .code 0 interpStack acc
+              | none => go (i + 1) .code 0 interpStack acc
+          else go (i + 1) .code 0 interpStack acc
+        | .rawPrefix =>
+          if !prevIsIdent bs i && byteIs bs (i + 1 + hashRun bs (i + 1)) '"' then
+            let hashes := hashRun bs (i + 1)
+            go (i + 2 + hashes) .rawString hashes interpStack acc
+          else if !prevIsIdent bs i then
+            go (i + 1) .code 0 interpStack ((checkLexicalWord role modName bs i).reverse ++ acc)
+          else go (i + 1) .code 0 interpStack acc
+        | .hash =>
+          let acc' :=
+            match bs[i + 1]? with
+            | some c =>
+              if isAsciiLetter c then
+                let e := wordEnd bs (i + 1)
+                let w := wordText bs (i + 1) e
+                if w == "v" && byteIs bs e '[' then acc
+                else mkFinding .disallowedCommand modName
+                  s!"command token '#{w}' (byte {i}) is not allowed in a {roleLabel role} module" :: acc
+              else acc
+            | none => acc
+          go (i + 1) .code 0 interpStack acc'
+        | .utf8C2 =>
+          if bs[i + 1]? == some 0xAB then go (i + 2) .guillemetIdent 0 interpStack acc
+          else go (i + 1) .code 0 interpStack acc
+        | .alpha =>
+          let acc' :=
+            if !prevIsIdent bs i then (checkLexicalWord role modName bs i).reverse ++ acc
+            else acc
+          go (i + 1) .code 0 interpStack acc'
+        | .backslash | .other => go (i + 1) .code 0 interpStack acc
+    else acc
+  termination_by bs.size - i
+  go 0 .code 0 [] []
 
 /-! ### Section 5: Role-Aware Source Command Entrypoint -/
 
@@ -645,7 +629,7 @@ def checkSourceCommandsForRole (role : ModuleSourceRole) (env : Lean.Environment
   let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
   let bytes := inputCtx.inputString.toUTF8
   let totalBytes := bytes.size
-  let lexical := (scanSourceForRole role modName bytes 0 .code 0 [] []).reverse
+  let lexical := (scanSourceForRole role modName bytes).reverse
   let rec go (st : Lean.Parser.ModuleParserState) (acc : List SourceFinding) : List SourceFinding :=
     if _hlt : st.pos.byteIdx < totalBytes then
       let (cmd, st', msgs) := Lean.Parser.parseCommand inputCtx pmctx st {}

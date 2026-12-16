@@ -2,6 +2,7 @@ import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Domain
+import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 
 /-!
@@ -25,6 +26,7 @@ open Lean
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
+open AspergillusV2.KernelEnv
 open AspergillusV2.TypeDoctrine
 
 /-! ### Section 1: Closed Domain Types (Zero Raw Primitives) -/
@@ -137,17 +139,6 @@ def isDynamicStringApi (n : Name) : Bool :=
 
 /-! ### Section 3: Auxiliary Declaration Filtering & Environment Helpers -/
 
-private def userName (nm : Name) : Name :=
-  match privateToUserName? nm with
-  | some u => u
-  | none => nm
-
-private def nameToNonEmpty (fallbackPrefix : String) (nm : Name)
-    (h : fallbackPrefix ≠ "" := by decide) : NonEmptyText :=
-  match NonEmptyText.parse nm.toString with
-  | .ok ne => ne
-  | .error _ => NonEmptyText.prependLiteral fallbackPrefix nm.toString h
-
 private def isNumberedAux (pre s : String) : Bool :=
   let rest := s.toList.drop pre.length
   s.startsWith pre && !rest.isEmpty && rest.all fun c => c.isDigit || c == '_'
@@ -173,12 +164,6 @@ private def hasInternalAuxComponent : Name → Bool
   | .num _ _ => true
   | .str p s => isInternalAuxComponent s || hasInternalAuxComponent p
 
-private def isMatchAuxDecl (env : Environment) (nm : Name) : Bool :=
-  match env.getModuleIdxFor? nm with
-  | some modIdx =>
-    (Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).any (·.name == nm)
-  | none => false
-
 /-- Skip compiler-generated helper declarations (`._cstage*`, `.match_*`, `._proof_*`, `._unsafe_rec`,
     recursors, projections, matchers) so each real declaration produces at most one clean finding. -/
 private def isCompilerInternalAux (env : Environment) (nm : Name) : Bool :=
@@ -189,62 +174,12 @@ private def isCompilerInternalAux (env : Environment) (nm : Name) : Bool :=
   Lean.isAuxRecursor env nm ||
   isMatchAuxDecl env nm
 
-private def envConstMap (env : Environment) : Std.HashMap Name ConstantInfo :=
-  if env.constants.map₂.isEmpty then env.constants.map₁
-  else env.constants.map₂.foldl (fun m n c => m.insert n c) env.constants.map₁
-
 private def isSysrootModule (env : Environment) (sysrootModules : Std.HashSet Name) (nm : Name) : Bool :=
-  match TypeDoctrine.moduleNameOf env nm with
+  match moduleNameOf env nm with
   | some mn => sysrootModules.contains mn
   | none => false
 
-/-! ### Section 4: Proved-Terminating `Std.HashSet` Cardinality Measure -/
-
-/-- Inserting an unvisited constant `cur ∈ m` into `visited ⊆ m` strictly reduces the remaining
-    unvisited constant cardinality `m.size - visited.size`. Eliminates arbitrary fuel. -/
-private theorem hashSet_insert_measure_lt {m : Std.HashMap Name ConstantInfo}
-    {visited : Std.HashSet Name} {cur : Name}
-    (hsub : ∀ n ∈ visited, n ∈ m) (hmem : cur ∈ m) (hnot : cur ∉ visited) :
-    m.size - (visited.insert cur).size < m.size - visited.size := by
-  have hlen : ∀ (xs ys : List Name), xs.Nodup → (∀ x ∈ xs, x ∈ ys) → xs.length ≤ ys.length := by
-    intro xs
-    induction xs with
-    | nil => intro _ _ _; exact Nat.zero_le _
-    | cons x xs ih =>
-      intro ys hnd hxy
-      have hx : x ∈ ys := hxy x List.mem_cons_self
-      have hnd' : xs.Nodup := (List.nodup_cons.mp hnd).2
-      have hnotx : x ∉ xs := (List.nodup_cons.mp hnd).1
-      have hsub' : ∀ z ∈ xs, z ∈ ys.erase x := fun z hz =>
-        (List.mem_erase_of_ne (fun h => hnotx (by subst h; exact hz))).mpr
-          (hxy z (List.mem_cons_of_mem _ hz))
-      have hle := ih (ys.erase x) hnd' hsub'
-      have herase : (ys.erase x).length + 1 = ys.length := by
-        rw [List.length_erase_of_mem hx]
-        have : 0 < ys.length := List.length_pos_of_mem hx
-        omega
-      simp only [List.length_cons]
-      omega
-  have hsubIns : ∀ n ∈ (visited.insert cur).toList, n ∈ m.keys := fun n hn => by
-    have hn' : n ∈ visited.insert cur := Std.HashSet.mem_toList.mp hn
-    rcases Std.HashSet.mem_insert.mp hn' with hbeq | hold
-    · have heq : cur = n := beq_iff_eq.mp hbeq
-      exact Std.HashMap.mem_keys.mpr (heq ▸ hmem)
-    · exact Std.HashMap.mem_keys.mpr (hsub n hold)
-  have hndIns : (visited.insert cur).toList.Nodup := by
-    have hp := Std.HashSet.distinct_toList (m := visited.insert cur)
-    exact hp.imp fun hne heq => by
-      subst heq
-      simp at hne
-  have hle : (visited.insert cur).size ≤ m.size := by
-    have h1 := hlen (visited.insert cur).toList m.keys hndIns hsubIns
-    rw [Std.HashSet.length_toList, Std.HashMap.length_keys] at h1
-    exact h1
-  have hsize : (visited.insert cur).size = visited.size + 1 := by
-    simp [Std.HashSet.size_insert, hnot]
-  omega
-
-/-! ### Section 5: Structural Elaborator/Macro Type Classification & Call-Graph Walk -/
+/-! ### Section 4: Structural Elaborator/Macro Type Classification & Call-Graph Walk -/
 
 /-- Closed optional constant name (replaces raw `Option Name` in pure records). -/
 private inductive FoundName where
@@ -252,50 +187,15 @@ private inductive FoundName where
   | found (name : Name)
   deriving Repr, BEq, DecidableEq
 
-private def peelMData : Expr → Expr
-  | .mdata _ inner => peelMData inner
-  | e => e
-
-private def returnTypeOf : Expr → Expr
-  | .mdata _ inner => returnTypeOf inner
-  | .forallE _ _ body _ => returnTypeOf body
-  | e => e
-
-/-- Unfold `.defnInfo` type aliases at the return-type head of `e` until reaching an
-    elaborator/macro type constant (`isElabOrMacroTypeName`) or a non-alias head. Terminates
-    structurally on `constMap.size - visited.size`. -/
-private def elabOrMacroTypeGo (constMap : Std.HashMap Name ConstantInfo)
-    (visited : Std.HashSet Name) (hsub : ∀ n ∈ visited, n ∈ constMap) (e : Expr) : FoundName :=
-  let ret := peelMData (returnTypeOf e)
-  match ret.getAppFn with
-  | .const nm lvls =>
-    if isElabOrMacroTypeName nm then .found nm
-    else
-      match hfind : constMap[nm]? with
-      | some (.defnInfo dv) =>
-        if hseen : visited.contains nm then .absent
-        else
-          have _hnot : nm ∉ visited := fun h => hseen (Std.HashSet.contains_iff_mem.mpr h)
-          have hmem : nm ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-          have hsub' : ∀ n ∈ visited.insert nm, n ∈ constMap := fun n hn =>
-            match Std.HashSet.mem_insert.mp hn with
-            | .inl hbeq => (beq_iff_eq.mp hbeq) ▸ hmem
-            | .inr hold => hsub n hold
-          let body := dv.value.instantiateLevelParams dv.levelParams lvls
-          let reduced := ret.getAppArgs.foldl (init := body) fun fn arg =>
-            match peelMData fn with
-            | .lam _ _ b _ => b.instantiate1 arg
-            | other => .app other arg
-          elabOrMacroTypeGo constMap (visited.insert nm) hsub' reduced
-      | _ => .absent
-  | _ => .absent
-termination_by constMap.size - visited.size
-decreasing_by
-  simp_wf
-  exact hashSet_insert_measure_lt hsub ‹_› ‹_›
-
+/-- Unfold `.defnInfo` type aliases at the return-type head of `ty` until reaching an
+    elaborator/macro type constant (`isElabOrMacroTypeName`) or a non-alias head. -/
 private def elabOrMacroTypeOf (constMap : Std.HashMap Name ConstantInfo) (ty : Expr) : FoundName :=
-  elabOrMacroTypeGo constMap {} (fun _ h => by simp at h) ty
+  unfoldTypeAliasHead constMap (fun x => peelMData (returnTypeOf x))
+    (fun ret =>
+      match ret.getAppFn with
+      | .const nm _ => if isElabOrMacroTypeName nm then .stop (.found nm) else .unfold
+      | _ => .stop .absent)
+    (fun _ => .absent) ty
 
 /-- Direct computational callees of `cur` from its body (plus `@[implemented_by]` and compiler
     `._unsafe_rec` bodies so recursive `partial def` elaborators are walked accurately). -/
@@ -321,7 +221,7 @@ private def isStopApi (n : Name) : Bool :=
     total instead of re-walking expression trees per target declaration. -/
 private def buildReverseCallGraph (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
     (sysrootModules : Std.HashSet Name) : Std.HashMap Name (List Name) :=
-  TypeDoctrine.foldConstants env ({} : Std.HashMap Name (List Name)) fun rev nm ci =>
+  foldConstants env ({} : Std.HashMap Name (List Name)) fun rev nm ci =>
     match ci with
     | .defnInfo _ | .opaqueInfo _ =>
       if isSysrootModule env sysrootModules nm || isStopApi nm then rev
@@ -331,51 +231,18 @@ private def buildReverseCallGraph (env : Environment) (constMap : Std.HashMap Na
           m.insert callee (nm :: existing)
     | _ => rev
 
-/-- Single-pass reverse reachability walk over `revAdj`, mapping every non-sysroot constant that
-    transitively calls some API in `seeds` to a witness API name in `seeds`. Terminates
-    structurally on `(constMap.size - visited.size, queue.length)` with zero arbitrary fuel and
-    zero `partial`. -/
-private def reverseReachGo (constMap : Std.HashMap Name ConstantInfo)
-    (revAdj : Std.HashMap Name (List Name))
-    (visited : Std.HashSet Name) (hsub : ∀ n ∈ visited, n ∈ constMap)
-    (witness : Std.HashMap Name Name) (queue : List (Name × Name)) :
-    Std.HashMap Name Name :=
-  match queue with
-  | [] => witness
-  | (cur, originApi) :: rest =>
-    if hseen : visited.contains cur then
-      reverseReachGo constMap revAdj visited hsub witness rest
-    else
-      match hfind : constMap[cur]? with
-      | none =>
-        reverseReachGo constMap revAdj visited hsub witness rest
-      | some _ =>
-        have _hnot : cur ∉ visited := fun h => hseen (Std.HashSet.contains_iff_mem.mpr h)
-        have hmem : cur ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-        have hsub' : ∀ n ∈ visited.insert cur, n ∈ constMap := fun n hn =>
-          match Std.HashSet.mem_insert.mp hn with
-          | .inl hbeq => (beq_iff_eq.mp hbeq) ▸ hmem
-          | .inr hold => hsub n hold
-        let visited' := visited.insert cur
-        let witness' := witness.insert cur originApi
-        let parents := match revAdj[cur]? with | some ps => ps | none => []
-        let nextQueue := parents.foldl (init := rest) fun q p =>
-          if visited'.contains p then q else (p, originApi) :: q
-        reverseReachGo constMap revAdj visited' hsub' witness' nextQueue
-termination_by (constMap.size - visited.size, queue.length)
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | exact Prod.Lex.left _ _ (hashSet_insert_measure_lt hsub ‹_› ‹_›)
-    | exact Prod.Lex.right _ (by simp)
-
 private def computeApiWitnesses (constMap : Std.HashMap Name ConstantInfo)
     (revAdj : Std.HashMap Name (List Name)) (seeds : List Name) : Std.HashMap Name Name :=
   let initQueue : List (Name × Name) :=
     seeds.foldl (init := []) fun acc api =>
       let callers := match revAdj[api]? with | some cs => cs | none => []
       callers.foldl (init := acc) fun q caller => (caller, api) :: q
-  reverseReachGo constMap revAdj {} (fun _ h => by simp at h) {} initQueue
+  walkConstGraph constMap {} initQueue ({} : Std.HashMap Name Name) fun originApi cur info? witness =>
+    match info? with
+    | none => .cont witness []
+    | some _ =>
+      let parents := match revAdj[cur]? with | some ps => ps | none => []
+      .cont (witness.insert cur originApi) parents
 
 private def inspectDeclaration (constMap : Std.HashMap Name ConstantInfo)
     (parserWitness codegenWitness dynStrWitness : Std.HashMap Name Name)
@@ -391,9 +258,9 @@ private def inspectDeclaration (constMap : Std.HashMap Name ConstantInfo)
         | some _ => .stringConcatParserCall
         | none   => .dynamicParserInElaborator
       some {
-        declName           := nameToNonEmpty "<decl>:" (userName nm)
-        parserCallee       := nameToNonEmpty "<parser>:" parserNm
-        elabOrFormatCallee := nameToNonEmpty "<elab>:" codegenNm
+        declName           := NonEmptyText.ofOr "<decl>:" (userName nm).toString
+        parserCallee       := NonEmptyText.ofOr "<parser>:" parserNm.toString
+        elabOrFormatCallee := NonEmptyText.ofOr "<elab>:" codegenNm.toString
         reason             := reason
       }
     | none, .found elabTyNm =>
@@ -402,9 +269,9 @@ private def inspectDeclaration (constMap : Std.HashMap Name ConstantInfo)
         | some fmtNm => (.stringConcatParserCall, fmtNm)
         | none       => (.dynamicParserInElaborator, elabTyNm)
       some {
-        declName           := nameToNonEmpty "<decl>:" (userName nm)
-        parserCallee       := nameToNonEmpty "<parser>:" parserNm
-        elabOrFormatCallee := nameToNonEmpty "<elab>:" secondCallee
+        declName           := NonEmptyText.ofOr "<decl>:" (userName nm).toString
+        parserCallee       := NonEmptyText.ofOr "<parser>:" parserNm.toString
+        elabOrFormatCallee := NonEmptyText.ofOr "<elab>:" secondCallee.toString
         reason             := reason
       }
     | none, .absent => none
@@ -427,10 +294,10 @@ def checkStringSplicedCodegen (env : Environment) (sysrootModules : Std.HashSet 
     let codegenWitness := computeApiWitnesses constMap revAdj codegenExecApiNames
     let dynStrWitness := computeApiWitnesses constMap revAdj dynamicStringApiNames
     let targetSet : Std.HashSet String := targetModules.foldl (fun s m => s.insert m.raw) {}
-    let findings := TypeDoctrine.foldConstants env ([] : List StringSpliceFinding) fun acc nm ci =>
+    let findings := foldConstants env ([] : List StringSpliceFinding) fun acc nm ci =>
       match ci with
       | .defnInfo _ | .opaqueInfo _ =>
-        match TypeDoctrine.moduleNameOf env nm with
+        match moduleNameOf env nm with
         | some mn =>
           if targetSet.contains mn.toString && !isCompilerInternalAux env nm then
             match inspectDeclaration constMap parserWitness codegenWitness dynStrWitness nm ci with

@@ -2,6 +2,7 @@ import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Domain
+import AspergillusV2.KernelEnv
 
 /-!
   Pure Lean 4 `TypeDoctrine` engine (`AspergillusV2.TypeDoctrine`, `docs/writing-lean.md`).
@@ -45,8 +46,10 @@ open Lean
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
+open AspergillusV2.KernelEnv
 
-/-- Closed diagnostic tag for every `TypeDoctrine` refusal class. -/
+/-- Closed diagnostic tag for every `TypeDoctrine` refusal class.
+    Enforces: INV-CORE-03 -/
 inductive ViolationTag where
   | sorryInDeclaration
   | unsafeInPureCore
@@ -86,6 +89,9 @@ inductive ViolationTag where
   | untestedBoundaryConstructor
   -- Prescriptive module-role declaration/form allowlist (`AspergillusV2.ModuleRoleAllowlist`).
   | disallowedFormForModuleRole
+  -- Transitive `Main.main` reachability and invariant-ledger coverage (`AspergillusV2.ReachabilityAndLedger`).
+  | unreachableRuntimeDecl
+  | incompleteInvariantLedger
   deriving Repr, BEq, DecidableEq
 
 namespace ViolationTag
@@ -125,6 +131,8 @@ def code : ViolationTag → String
   | .subsumedByKernelProof           => "subsumedByKernelProof"
   | .untestedBoundaryConstructor     => "untestedBoundaryConstructor"
   | .disallowedFormForModuleRole     => "disallowedFormForModuleRole"
+  | .unreachableRuntimeDecl          => "unreachableRuntimeDecl"
+  | .incompleteInvariantLedger       => "incompleteInvariantLedger"
 
 def all : List ViolationTag := [
   .sorryInDeclaration,
@@ -160,7 +168,9 @@ def all : List ViolationTag := [
   .duplicateViolationWitness,
   .subsumedByKernelProof,
   .untestedBoundaryConstructor,
-  .disallowedFormForModuleRole
+  .disallowedFormForModuleRole,
+  .unreachableRuntimeDecl,
+  .incompleteInvariantLedger
 ]
 
 theorem mem_all (t : ViolationTag) : t ∈ all := by cases t <;> simp [all]
@@ -168,7 +178,11 @@ theorem mem_all (t : ViolationTag) : t ∈ all := by cases t <;> simp [all]
 theorem all_nodup : all.Nodup := by decide
 
 theorem code_injective (a b : ViolationTag) (h : a.code = b.code) : a = b := by
-  cases a <;> cases b <;> first | rfl | (exfalso; revert h; decide)
+  have hfind : ∀ x ∈ all, all.find? (fun y => y.code == x.code) = some x := by decide
+  have ha := hfind a (mem_all a)
+  have hb := hfind b (mem_all b)
+  rw [h] at ha
+  exact Option.some.inj (ha.symm.trans hb)
 
 end ViolationTag
 
@@ -191,12 +205,8 @@ end ViolationKind
 
 def mkViol (tag : ViolationTag) (target : String) (detail : String) : ViolationKind :=
   { tag    := tag
-    target := match NonEmptyText.parse target with
-      | .ok ne => ne
-      | .error _ => NonEmptyText.prependLiteral "<target>:" target
-    detail := match NonEmptyText.parse detail with
-      | .ok ne => ne
-      | .error _ => NonEmptyText.prependLiteral "violation: " detail }
+    target := NonEmptyText.ofOr "<target>:" target
+    detail := NonEmptyText.ofOr "violation: " detail }
 
 @[simp] theorem mkViol_tag (tag : ViolationTag) (target detail : String) :
     (mkViol tag target detail).tag = tag := rfl
@@ -242,31 +252,46 @@ def isEmpty (flags : NativeBuildFlags) : Bool :=
 
 end NativeBuildFlags
 
+/-- Closed `[exophial]` configuration bundle decoded from `lakefile.toml` (zero raw primitives). -/
+structure ExophialConfig where
+  inspectionLib               : PackageName        := .unnamed
+  shellLib                    : PackageName        := .unnamed
+  metaLib                     : PackageName        := .unnamed
+  testLib                     : PackageName        := .unnamed
+  chartModule                 : OptionalModuleName := .none
+  trampolineModule            : OptionalModuleName := .none
+  emitterLibs                 : List NonEmptyText  := []
+  testHarnessModule           : OptionalModuleName := .none
+  canonicalCounterexampleDecl : OptionalModuleName := .none
+  boundaryEnums               : List NonEmptyText  := []
+  deriving Repr, BEq
+
+/-- Shared Lean compile, flag, and native-build configuration for a Lake package, library, or
+    executable target (zero raw primitives). -/
+structure TargetBuildConfig where
+  leanOptions    : List DecodedLeanOption := []
+  moreLeanArgs   : List NonEmptyText      := []
+  weakLeanArgs   : List NonEmptyText      := []
+  nativeFlags    : NativeBuildFlags       := {}
+  precompileMode : PrecompileMode         := .disabled
+  nativeExtras   : List NonEmptyText      := []
+  deriving Repr, BEq
+
 /-- One decoded `[[lean_lib]]` target from Lake's TOML config + resolved modules under `srcDir`. -/
 structure LibTargetSnapshot where
   name            : NonEmptyText
   roots           : List NonEmptyText
   modules         : List NonEmptyText
-  leanOptions     : List DecodedLeanOption
-  moreLeanArgs    : List NonEmptyText
-  weakLeanArgs    : List NonEmptyText
-  nativeFlags     : NativeBuildFlags := {}
-  precompileMode  : PrecompileMode := .disabled
+  buildConfig     : TargetBuildConfig := {}
   extraDepTargets : List NonEmptyText := []
-  nativeExtras    : List NonEmptyText := []
   deriving Repr, BEq
 
 /-- One decoded `[[lean_exe]]` target from Lake's TOML config + resolved modules under `srcDir`. -/
 structure ExeTargetSnapshot where
-  name           : NonEmptyText
-  root           : NonEmptyText
-  modules        : List NonEmptyText
-  leanOptions    : List DecodedLeanOption
-  moreLeanArgs   : List NonEmptyText
-  weakLeanArgs   : List NonEmptyText
-  nativeFlags    : NativeBuildFlags := {}
-  precompileMode : PrecompileMode := .disabled
-  nativeExtras   : List NonEmptyText := []
+  name        : NonEmptyText
+  root        : NonEmptyText
+  modules     : List NonEmptyText
+  buildConfig : TargetBuildConfig := {}
   deriving Repr, BEq
 
 /-- Closed snapshot of `lakefile.toml` decoded strictly by Lake's own config decoders. -/
@@ -274,29 +299,15 @@ structure BuildGraphSnapshot where
   packageName        : PackageName
   defaultTargets     : List NonEmptyText
   testDriver         : PackageName
-  inspectionLib      : PackageName
-  shellLib           : PackageName
-  pkgLeanOptions     : List DecodedLeanOption
-  pkgMoreLeanArgs    : List NonEmptyText
-  pkgWeakLeanArgs    : List NonEmptyText
+  exophial           : ExophialConfig    := {}
+  buildConfig        : TargetBuildConfig := {}
   libs               : List LibTargetSnapshot
   exes               : List ExeTargetSnapshot
   orphanLeanFiles    : List NonEmptyText := []
   depShellRoots      : List NonEmptyText := []
   depShellModules    : List NonEmptyText := []
-  nativeFlags        : NativeBuildFlags := {}
-  pkgPrecompileMode  : PrecompileMode := .disabled
   pkgExtraDepTargets : List NonEmptyText := []
-  pkgNativeExtras    : List NonEmptyText := []
   externLibs         : List NonEmptyText := []
-  chartModule        : OptionalModuleName := .none
-  trampolineModule   : OptionalModuleName := .none
-  metaLib                     : PackageName := .unnamed
-  testLib                     : PackageName := .unnamed
-  emitterLibs                 : List NonEmptyText := []
-  testHarnessModule           : OptionalModuleName := .none
-  canonicalCounterexampleDecl : OptionalModuleName := .none
-  boundaryEnums               : List NonEmptyText := []
   deriving Repr, BEq
 
 /-- Resolved architectural classification computed from `BuildGraphSnapshot` and `Lean.Environment`. -/
@@ -493,6 +504,14 @@ def checkExeShimMoreLinkArgs (scope : String) (flags : List NonEmptyText) :
 @[simp] theorem checkSmuggledNativeBuildFlags_empty (scope : String) :
     checkSmuggledNativeBuildFlags scope NativeBuildFlags.empty = [] := rfl
 
+private theorem checkSmuggledNativeBuildFlags_moreLeancArgs_head {scope d : String}
+    {xs : List NonEmptyText} {tail : List ViolationKind}
+    (h : checkSmuggledNativeFlagList scope "moreLeancArgs" xs = mkViol .weakBuildOption scope d :: tail) :
+    ∃ v ∈ checkSmuggledNativeBuildFlags scope { moreLeancArgs := xs }, v.tag = .weakBuildOption :=
+  ⟨mkViol .weakBuildOption scope d,
+    List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (by rw [h]; exact List.mem_cons_self))),
+    rfl⟩
+
 theorem checkSmuggledNativeBuildFlags_include_rejected (scope : String)
     (rest : List NonEmptyText) :
     ∃ v ∈ checkSmuggledNativeBuildFlags scope
@@ -503,20 +522,13 @@ theorem checkSmuggledNativeBuildFlags_include_rejected (scope : String)
       trimAsciiChars (NonEmptyText.ofLiteral "-include").raw == "-L".toList) = false := by decide
   cases rest with
   | nil =>
-    refine ⟨mkViol .weakBuildOption scope
-      "forbidden compiler/linker flag in `moreLeancArgs`: '-include' (INV-ARCH-24)", ?_, rfl⟩
-    simp only [checkSmuggledNativeBuildFlags, checkSmuggledNativeFlagList, checkNativeFlagListWith,
-      hSmug, ↓reduceIte, List.append_nil, List.mem_singleton]
-    rfl
+    exact checkSmuggledNativeBuildFlags_moreLeancArgs_head
+      (by simp only [checkSmuggledNativeFlagList, checkNativeFlagListWith, hSmug, ↓reduceIte]; rfl)
   | cons next tail =>
     have hTwo : isTwoTokenHostPathFlag (NonEmptyText.ofLiteral "-include") next = false := by
-      unfold isTwoTokenHostPathFlag
-      simp only [hNotI, Bool.false_and]
-    refine ⟨mkViol .weakBuildOption scope
-      "forbidden compiler/linker flag in `moreLeancArgs`: '-include' (INV-ARCH-24)", ?_, rfl⟩
-    simp only [checkSmuggledNativeBuildFlags, checkSmuggledNativeFlagList, checkNativeFlagListWith,
-      hTwo, Bool.false_eq_true, ↓reduceIte, hSmug, List.append_nil, List.mem_cons]
-    left; rfl
+      unfold isTwoTokenHostPathFlag; simp only [hNotI, Bool.false_and]
+    exact checkSmuggledNativeBuildFlags_moreLeancArgs_head
+      (by simp only [checkSmuggledNativeFlagList, checkNativeFlagListWith, hTwo, Bool.false_eq_true, ↓reduceIte, hSmug]; rfl)
 
 theorem checkSmuggledNativeBuildFlags_twoToken_hostInclude_rejected (scope : String)
     (rest : List NonEmptyText) :
@@ -525,11 +537,8 @@ theorem checkSmuggledNativeBuildFlags_twoToken_hostInclude_rejected (scope : Str
       v.tag = .weakBuildOption := by
   have hTwo : isTwoTokenHostPathFlag (NonEmptyText.ofLiteral "-I") (NonEmptyText.ofLiteral "/usr/include") = true := by
     decide
-  refine ⟨mkViol .weakBuildOption scope
-    "forbidden compiler/linker flag in `moreLeancArgs`: '-I /usr/include' (INV-ARCH-24)", ?_, rfl⟩
-  simp only [checkSmuggledNativeBuildFlags, checkSmuggledNativeFlagList, checkNativeFlagListWith,
-    hTwo, ↓reduceIte, List.append_nil, List.mem_cons]
-  left; rfl
+  exact checkSmuggledNativeBuildFlags_moreLeancArgs_head
+    (by simp only [checkSmuggledNativeFlagList, checkNativeFlagListWith, hTwo, ↓reduceIte]; rfl)
 
 theorem checkExeShimMoreLinkArgs_exophialSys_clean (scope : String) :
     checkExeShimMoreLinkArgs scope [NonEmptyText.ofLiteral "-lexophial_sys"] = [] := by
@@ -547,231 +556,272 @@ private def checkForbiddenPrecompile (scope : String) (mode : PrecompileMode) : 
 def rootsOverlap (a b : String) : Bool :=
   a == b || a.startsWith (b ++ ".") || b.startsWith (a ++ ".")
 
+private def isNamedLib (pkg : PackageName) (l : LibTargetSnapshot) : Bool :=
+  match pkg with
+  | .named s => l.name == s
+  | .unnamed => false
+
+private def checkBaseTargetConfig (scope : String) (cfg : TargetBuildConfig) : List ViolationKind :=
+  checkTargetOptionsWeakening scope cfg.leanOptions ++
+  checkLeanArgsWeakening scope (cfg.moreLeanArgs ++ cfg.weakLeanArgs) ++
+  checkForbiddenPrecompile scope cfg.precompileMode
+
+private def checkTargetBuildConfig (snap : BuildGraphSnapshot) : List ViolationKind :=
+  let pkgCfg := snap.buildConfig
+  let pkgReq :=
+    checkRequiredPkgOption pkgCfg.leanOptions "autoImplicit" "false" ++
+    checkRequiredPkgOption pkgCfg.leanOptions "relaxedAutoImplicit" "false" ++
+    checkRequiredPkgOption pkgCfg.leanOptions "warningAsError" "true" ++
+    checkBaseTargetConfig "lakefile.toml [package]" pkgCfg ++
+    checkForbiddenNativeBuildFlags "lakefile.toml [package]" pkgCfg.nativeFlags ++
+    checkForbiddenNativeFlagList "lakefile.toml [package]" "extraDepTargets" snap.pkgExtraDepTargets ++
+    checkForbiddenNativeFlagList "lakefile.toml [package]" "native/plugin/dynlib" pkgCfg.nativeExtras
+  let libOptViols := snap.libs.foldl (init := []) fun acc l =>
+    let scope := s!"[[lean_lib]] {l.name.raw}"
+    let cfg := l.buildConfig
+    let nativeViols :=
+      if isNamedLib snap.exophial.shellLib l then
+        -- Shell libraries may link controlled C shims (`moreLeancArgs` / `moreLinkArgs` / `extern_lib`),
+        -- while smuggled compiler/linker flags (INV-ARCH-24) and compiler plugins remain forbidden.
+        checkSmuggledNativeBuildFlags scope cfg.nativeFlags ++
+        (cfg.nativeExtras.filter fun x => x.raw.startsWith "plugins:").map fun item =>
+          mkViol .weakBuildOption scope s!"forbidden compiler plugin '{item.raw}' on shell library (INV-ARCH-08)"
+      else
+        checkForbiddenNativeBuildFlags scope cfg.nativeFlags ++
+        checkForbiddenNativeFlagList scope "extraDepTargets" l.extraDepTargets ++
+        checkForbiddenNativeFlagList scope "native/plugin/dynlib" cfg.nativeExtras
+    acc ++ checkBaseTargetConfig scope cfg ++ nativeViols
+  let exeOptViols := snap.exes.foldl (init := []) fun acc e =>
+    let scope := s!"[[lean_exe]] {e.name.raw}"
+    let cfg := e.buildConfig
+    let exeNativeViols :=
+      match snap.exophial.shellLib with
+      | .unnamed => checkForbiddenNativeBuildFlags scope cfg.nativeFlags
+      | .named _ =>
+        checkForbiddenNativeFlagList scope "moreLeancArgs" cfg.nativeFlags.moreLeancArgs ++
+        checkForbiddenNativeFlagList scope "weakLeancArgs" cfg.nativeFlags.weakLeancArgs ++
+        checkExeShimMoreLinkArgs scope cfg.nativeFlags.moreLinkArgs ++
+        checkForbiddenNativeFlagList scope "weakLinkArgs" cfg.nativeFlags.weakLinkArgs
+    acc ++ checkBaseTargetConfig scope cfg ++ exeNativeViols ++
+      checkForbiddenNativeFlagList scope "native/plugin/dynlib" cfg.nativeExtras
+  pkgReq ++ libOptViols ++ exeOptViols
+
+private def checkExternLibScoping (snap : BuildGraphSnapshot) (shellLibs : List LibTargetSnapshot) :
+    List ViolationKind :=
+  let shellDepSet : Std.HashSet String :=
+    shellLibs.foldl (init := {}) fun s l =>
+      (l.extraDepTargets ++ l.buildConfig.nativeExtras).foldl (fun s2 x => s2.insert x.raw) s
+  snap.externLibs.flatMap fun ex =>
+    match snap.exophial.shellLib with
+    | .unnamed =>
+      [mkViol .weakBuildOption s!"[[extern_lib]] {ex.raw}"
+        "extern_lib is forbidden without a declared [exophial].shellLib boundary (INV-ARCH-02/08)"]
+    | .named _ =>
+      if shellDepSet.contains ex.raw ||
+         shellLibs.any (fun l => l.buildConfig.nativeExtras.any fun x => x.raw.endsWith (":" ++ ex.raw)) then []
+      else
+        [mkViol .weakBuildOption s!"[[extern_lib]] {ex.raw}"
+          "extern_lib must be scoped explicitly to [exophial].shellLib and cannot link into pure targets (INV-ARCH-02/08)"]
+
+private def checkTestDriver (snap : BuildGraphSnapshot) : List ViolationKind :=
+  let exeNames := snap.exes.map (·.name.raw)
+  match snap.testDriver with
+  | .unnamed => []
+  | .named td =>
+    let missingExe :=
+      if exeNames.contains td.raw then []
+      else [mkViol .invalidBuildGraph "lakefile.toml" s!"testDriver '{td.raw}' does not match any declared [[lean_exe]]"]
+    let tdProdExes := snap.exes.filter (fun e => e.name.raw != td.raw)
+    let soleExe :=
+      if !snap.exes.isEmpty && tdProdExes.isEmpty then
+        [mkViol .invalidBuildGraph "lakefile.toml"
+          s!"testDriver '{td.raw}' excludes the sole [[lean_exe]] from production doctrine inspection"]
+      else []
+    let sameAsPkg :=
+      match snap.packageName with
+      | .named pkg =>
+        if pkg.raw == td.raw then
+          [mkViol .invalidBuildGraph "lakefile.toml"
+            s!"testDriver '{td.raw}' cannot name the package's primary executable '{pkg.raw}'"]
+        else []
+      | .unnamed => []
+    let libRootsSet : Std.HashSet String :=
+      snap.libs.foldl (init := {}) fun s l => l.roots.foldl (fun s2 r => s2.insert r.raw) s
+    let tdExeViols :=
+      (snap.exes.filter (fun e => e.name.raw == td.raw)).flatMap fun te =>
+        (if te.root.raw == "Main" then
+          [mkViol .invalidBuildGraph "lakefile.toml"
+            s!"testDriver '{td.raw}' cannot use production entrypoint root 'Main'"]
+         else []) ++
+        (if !(te.root.raw == "Tests" || te.root.raw.startsWith "Tests.") then
+          [mkViol .invalidBuildGraph "lakefile.toml"
+            s!"testDriver '{td.raw}' root '{te.root.raw}' must be under the 'Tests.*' namespace"]
+         else []) ++
+        (if libRootsSet.contains te.root.raw then
+          [mkViol .invalidBuildGraph "lakefile.toml"
+            s!"testDriver '{td.raw}' root '{te.root.raw}' collides with a declared library root"]
+         else [])
+    missingExe ++ soleExe ++ sameAsPkg ++ tdExeViols
+
+private def checkRoleExists (label : String) (libNames : List String) (pkg : PackageName) :
+    List ViolationKind :=
+  match pkg with
+  | .unnamed => []
+  | .named nm =>
+    if libNames.contains nm.raw then []
+    else [mkViol .invalidBuildGraph "lakefile.toml"
+      s!"[exophial].{label} '{nm.raw}' is not a declared [[lean_lib]]"]
+
+private def checkRoleDisjoint (lblA lblB : String) (a b : PackageName) : List ViolationKind :=
+  match a, b with
+  | .named x, .named y =>
+    if x == y then
+      [mkViol .invalidBuildGraph "lakefile.toml"
+        s!"[exophial].{lblA} and {lblB} cannot both be '{x.raw}'"]
+    else []
+  | _, _ => []
+
+private def checkRoleConsistency (snap : BuildGraphSnapshot)
+    (shellLibs pureLibs : List LibTargetSnapshot) : List ViolationKind :=
+  let ex := snap.exophial
+  let libNames := snap.libs.map (·.name.raw)
+  let emitterViols :=
+    let allLibModNames : Std.HashSet String :=
+      snap.libs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
+    ex.emitterLibs.filterMap fun e =>
+      if libNames.contains e.raw || allLibModNames.contains e.raw then none
+      else some (mkViol .invalidBuildGraph "lakefile.toml"
+        s!"[exophial].emitterLibs entry '{e.raw}' is not a declared [[lean_lib]] or module")
+  let chartTrampViols :=
+    match ex.chartModule, ex.trampolineModule with
+    | .none, .none => []
+    | .some cm, .none =>
+      [mkViol .invalidBuildGraph "lakefile.toml"
+        s!"[exophial].chartModule '{cm.raw}' requires paired [exophial].trampolineModule"]
+    | .none, .some tm =>
+      [mkViol .invalidBuildGraph "lakefile.toml"
+        s!"[exophial].trampolineModule '{tm.raw}' requires paired [exophial].chartModule"]
+    | .some cm, .some tm =>
+      let needShell :=
+        match ex.shellLib with
+        | .named _ => []
+        | .unnamed =>
+          [mkViol .invalidBuildGraph "lakefile.toml"
+            s!"[exophial].trampolineModule '{tm.raw}' requires [exophial].shellLib"]
+      let shellModSet : Std.HashSet String :=
+        shellLibs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
+      let pureModSet : Std.HashSet String :=
+        pureLibs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
+      let chartInShell :=
+        if shellModSet.contains cm.raw then
+          [mkViol .invalidBuildGraph cm.raw
+            s!"[exophial].chartModule '{cm.raw}' belongs to shellLib instead of pure core"]
+        else []
+      let trampInPure :=
+        if pureModSet.contains tm.raw then
+          [mkViol .invalidBuildGraph tm.raw
+            s!"[exophial].trampolineModule '{tm.raw}' belongs to pure core instead of shellLib"]
+        else []
+      let sameMod :=
+        if cm == tm then
+          [mkViol .invalidBuildGraph "lakefile.toml"
+            s!"[exophial].chartModule and trampolineModule cannot both be '{cm.raw}'"]
+        else []
+      needShell ++ chartInShell ++ trampInPure ++ sameMod
+  checkRoleExists "inspectionLib" libNames ex.inspectionLib ++
+  checkRoleExists "shellLib" libNames ex.shellLib ++
+  checkRoleExists "metaLib" libNames ex.metaLib ++
+  checkRoleExists "testLib" libNames ex.testLib ++
+  emitterViols ++
+  checkRoleDisjoint "inspectionLib" "shellLib" ex.inspectionLib ex.shellLib ++
+  checkRoleDisjoint "metaLib" "inspectionLib" ex.metaLib ex.inspectionLib ++
+  checkRoleDisjoint "metaLib" "shellLib" ex.metaLib ex.shellLib ++
+  checkRoleDisjoint "metaLib" "testLib" ex.metaLib ex.testLib ++
+  checkRoleDisjoint "testLib" "inspectionLib" ex.testLib ex.inspectionLib ++
+  checkRoleDisjoint "testLib" "shellLib" ex.testLib ex.shellLib ++
+  checkRoleDisjoint "testLib" "testDriver" ex.testLib snap.testDriver ++
+  chartTrampViols
+
+private def checkLibOverlaps (snap : BuildGraphSnapshot)
+    (shellLibs metaLibs testLibs pureLibs : List LibTargetSnapshot)
+    (prodExes : List ExeTargetSnapshot) : List ViolationKind :=
+  let shellAndExeModSet : Std.HashSet String :=
+    let s1 := shellLibs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
+    prodExes.foldl (init := s1) fun s e => e.modules.foldl (fun s2 m => s2.insert m.raw) s
+  let shellAndExeRoots : List String :=
+    (shellLibs.flatMap fun l => l.roots.map (·.raw)) ++ (prodExes.map (·.root.raw))
+  let pureVsShellViols := pureLibs.flatMap fun l =>
+    let modOverlaps := l.modules.filterMap fun m =>
+      if shellAndExeModSet.contains m.raw then
+        some (mkViol .invalidBuildGraph l.name.raw
+          s!"overlappingLibRoots: pure library '{l.name.raw}' module '{m.raw}' overlaps shell/executable target (INV-ARCH-02/03/08)")
+      else none
+    let rootOverlaps := l.roots.flatMap fun r =>
+      shellAndExeRoots.filterMap fun sr =>
+        if rootsOverlap r.raw sr then
+          some (mkViol .invalidBuildGraph l.name.raw
+            s!"overlappingLibRoots: pure library '{l.name.raw}' root '{r.raw}' overlaps shell/executable root '{sr}' (INV-ARCH-02/03/08)")
+        else none
+    modOverlaps ++ rootOverlaps
+  let (_, crossLibViols) :=
+    snap.libs.foldl (init := (({} : Std.HashMap String String), ([] : List ViolationKind))) fun (owner, vs) l =>
+      l.modules.foldl (init := (owner, vs)) fun (own, acc) m =>
+        match own.get? m.raw with
+        | some firstLib =>
+          if firstLib == l.name.raw then (own, acc)
+          else
+            (own, mkViol .invalidBuildGraph l.name.raw
+              s!"overlappingLibRoots: module '{m.raw}' belongs to multiple [[lean_lib]] targets ('{firstLib}' and '{l.name.raw}') (INV-ARCH-02/03/08)" :: acc)
+        | none => (own.insert m.raw l.name.raw, acc)
+  let checkRoleExeOverlaps (roleLbl exeLbl : String) (rl : LibTargetSnapshot)
+      (exes : List ExeTargetSnapshot) : List ViolationKind :=
+    exes.flatMap fun e =>
+      let rOv := rl.roots.filterMap fun r =>
+        if rootsOverlap r.raw e.root.raw then
+          some (mkViol .invalidBuildGraph rl.name.raw
+            s!"overlappingLibRoots: {roleLbl} '{rl.name.raw}' root '{r.raw}' overlaps {exeLbl} '{e.name.raw}' root '{e.root.raw}' (INV-ARCH-02/03/08)")
+        else none
+      let eModSet : Std.HashSet String := e.modules.foldl (fun s m => s.insert m.raw) {}
+      let mOv := rl.modules.filterMap fun m =>
+        if eModSet.contains m.raw then
+          some (mkViol .invalidBuildGraph rl.name.raw
+            s!"overlappingLibRoots: {roleLbl} '{rl.name.raw}' module '{m.raw}' overlaps {exeLbl} '{e.name.raw}' (INV-ARCH-02/03/08)")
+        else none
+      rOv ++ mOv
+  let metaOverlapViols := metaLibs.flatMap fun ml =>
+    let otherLibRootOverlaps := (snap.libs.filter (fun ol => ol.name != ml.name)).flatMap fun ol =>
+      ml.roots.flatMap fun r =>
+        ol.roots.filterMap fun or_ =>
+          if rootsOverlap r.raw or_.raw then
+            some (mkViol .invalidBuildGraph ml.name.raw
+              s!"overlappingLibRoots: metaLib '{ml.name.raw}' root '{r.raw}' overlaps library '{ol.name.raw}' root '{or_.raw}' (INV-ARCH-02/03/08)")
+          else none
+    otherLibRootOverlaps ++ checkRoleExeOverlaps "metaLib" "executable" ml snap.exes
+  let testLibOverlapViols := testLibs.flatMap fun tl =>
+    let prodNonMetaLibs := pureLibs ++ shellLibs
+    let prodLibRootOverlaps := prodNonMetaLibs.flatMap fun pl =>
+      tl.roots.flatMap fun r =>
+        pl.roots.filterMap fun pr =>
+          if rootsOverlap r.raw pr.raw then
+            some (mkViol .invalidBuildGraph tl.name.raw
+              s!"overlappingLibRoots: testLib '{tl.name.raw}' root '{r.raw}' overlaps production library '{pl.name.raw}' root '{pr.raw}' (INV-ARCH-02/03/08)")
+          else none
+    prodLibRootOverlaps ++ checkRoleExeOverlaps "testLib" "production executable" tl prodExes
+  pureVsShellViols ++ metaOverlapViols ++ testLibOverlapViols ++ crossLibViols.reverse
+
 /-- Check all Lake-decoded package and target build options against the closed safe option
-    allowlist and structural target invariants. -/
+    allowlist and structural target invariants.
+    Enforces: INV-ARCH-08 -/
 def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
-  let isShellLib (l : LibTargetSnapshot) : Bool :=
-    match snap.shellLib with
-    | .named s => l.name == s
-    | .unnamed => false
-  let isMetaLib (l : LibTargetSnapshot) : Bool :=
-    match snap.metaLib with
-    | .named m => l.name == m
-    | .unnamed => false
-  let isTestLib (l : LibTargetSnapshot) : Bool :=
-    match snap.testLib with
-    | .named t => l.name == t
-    | .unnamed => false
-  let shellLibs := snap.libs.filter isShellLib
-  let metaLibs := snap.libs.filter (fun l => isMetaLib l && !isShellLib l)
-  let testLibs := snap.libs.filter (fun l => isTestLib l && !isShellLib l && !isMetaLib l)
-  let pureLibs := snap.libs.filter (fun l => !isShellLib l && !isMetaLib l && !isTestLib l)
+  let ex := snap.exophial
+  let shellLibs := snap.libs.filter (isNamedLib ex.shellLib)
+  let metaLibs := snap.libs.filter (fun l => isNamedLib ex.metaLib l && !isNamedLib ex.shellLib l)
+  let testLibs := snap.libs.filter (fun l => isNamedLib ex.testLib l && !isNamedLib ex.shellLib l && !isNamedLib ex.metaLib l)
+  let pureLibs := snap.libs.filter (fun l => !isNamedLib ex.shellLib l && !isNamedLib ex.metaLib l && !isNamedLib ex.testLib l)
   let prodExes :=
     match snap.testDriver with
     | .unnamed => snap.exes
     | .named td => snap.exes.filter (fun e => e.name != td)
-  let pkgReq :=
-    checkRequiredPkgOption snap.pkgLeanOptions "autoImplicit" "false" ++
-    checkRequiredPkgOption snap.pkgLeanOptions "relaxedAutoImplicit" "false" ++
-    checkRequiredPkgOption snap.pkgLeanOptions "warningAsError" "true" ++
-    checkTargetOptionsWeakening "lakefile.toml [package]" snap.pkgLeanOptions ++
-    checkLeanArgsWeakening "lakefile.toml [package]" (snap.pkgMoreLeanArgs ++ snap.pkgWeakLeanArgs) ++
-    checkForbiddenNativeBuildFlags "lakefile.toml [package]" snap.nativeFlags ++
-    checkForbiddenPrecompile "lakefile.toml [package]" snap.pkgPrecompileMode ++
-    checkForbiddenNativeFlagList "lakefile.toml [package]" "extraDepTargets" snap.pkgExtraDepTargets ++
-    checkForbiddenNativeFlagList "lakefile.toml [package]" "native/plugin/dynlib" snap.pkgNativeExtras
-  let libOptViols := snap.libs.foldl (init := []) fun acc l =>
-    let scope := s!"[[lean_lib]] {l.name.raw}"
-    let baseViols :=
-      checkTargetOptionsWeakening scope l.leanOptions ++
-      checkLeanArgsWeakening scope (l.moreLeanArgs ++ l.weakLeanArgs) ++
-      checkForbiddenPrecompile scope l.precompileMode
-    let nativeViols :=
-      if isShellLib l then
-        -- Shell libraries may link controlled C shims (`moreLeancArgs` / `moreLinkArgs` / `extern_lib`),
-        -- while smuggled compiler/linker flags (INV-ARCH-24) and compiler plugins remain forbidden.
-        checkSmuggledNativeBuildFlags scope l.nativeFlags ++
-        (l.nativeExtras.filter fun x => x.raw.startsWith "plugins:").map fun item =>
-          mkViol .weakBuildOption scope s!"forbidden compiler plugin '{item.raw}' on shell library (INV-ARCH-08)"
-      else
-        checkForbiddenNativeBuildFlags scope l.nativeFlags ++
-        checkForbiddenNativeFlagList scope "extraDepTargets" l.extraDepTargets ++
-        checkForbiddenNativeFlagList scope "native/plugin/dynlib" l.nativeExtras
-    acc ++ baseViols ++ nativeViols
-  let exeOptViols := snap.exes.foldl (init := []) fun acc e =>
-    let scope := s!"[[lean_exe]] {e.name.raw}"
-    let exeNativeViols :=
-      match snap.shellLib with
-      | .unnamed => checkForbiddenNativeBuildFlags scope e.nativeFlags
-      | .named _ =>
-        checkForbiddenNativeFlagList scope "moreLeancArgs" e.nativeFlags.moreLeancArgs ++
-        checkForbiddenNativeFlagList scope "weakLeancArgs" e.nativeFlags.weakLeancArgs ++
-        checkExeShimMoreLinkArgs scope e.nativeFlags.moreLinkArgs ++
-        checkForbiddenNativeFlagList scope "weakLinkArgs" e.nativeFlags.weakLinkArgs
-    acc ++ checkTargetOptionsWeakening scope e.leanOptions
-        ++ checkLeanArgsWeakening scope (e.moreLeanArgs ++ e.weakLeanArgs)
-        ++ exeNativeViols
-        ++ checkForbiddenPrecompile scope e.precompileMode
-        ++ checkForbiddenNativeFlagList scope "native/plugin/dynlib" e.nativeExtras
-  let externLibViols :=
-    let shellDepSet : Std.HashSet String :=
-      shellLibs.foldl (init := {}) fun s l =>
-        (l.extraDepTargets ++ l.nativeExtras).foldl (fun s2 x => s2.insert x.raw) s
-    snap.externLibs.flatMap fun ex =>
-      match snap.shellLib with
-      | .unnamed =>
-        [mkViol .weakBuildOption s!"[[extern_lib]] {ex.raw}"
-          "extern_lib is forbidden without a declared [exophial].shellLib boundary (INV-ARCH-02/08)"]
-      | .named _ =>
-        if shellDepSet.contains ex.raw ||
-           shellLibs.any (fun l => l.nativeExtras.any fun x => x.raw.endsWith (":" ++ ex.raw)) then []
-        else
-          [mkViol .weakBuildOption s!"[[extern_lib]] {ex.raw}"
-            "extern_lib must be scoped explicitly to [exophial].shellLib and cannot link into pure targets (INV-ARCH-02/08)"]
-  let libNames := snap.libs.map (·.name.raw)
-  let exeNames := snap.exes.map (·.name.raw)
-  let tdViols :=
-    match snap.testDriver with
-    | .unnamed => []
-    | .named td =>
-      let missingExe :=
-        if exeNames.contains td.raw then []
-        else [mkViol .invalidBuildGraph "lakefile.toml" s!"testDriver '{td.raw}' does not match any declared [[lean_exe]]"]
-      let tdProdExes := snap.exes.filter (fun e => e.name.raw != td.raw)
-      let soleExe :=
-        if !snap.exes.isEmpty && tdProdExes.isEmpty then
-          [mkViol .invalidBuildGraph "lakefile.toml"
-            s!"testDriver '{td.raw}' excludes the sole [[lean_exe]] from production doctrine inspection"]
-        else []
-      let sameAsPkg :=
-        match snap.packageName with
-        | .named pkg =>
-          if pkg.raw == td.raw then
-            [mkViol .invalidBuildGraph "lakefile.toml"
-              s!"testDriver '{td.raw}' cannot name the package's primary executable '{pkg.raw}'"]
-          else []
-        | .unnamed => []
-      let libRootsSet : Std.HashSet String :=
-        snap.libs.foldl (init := {}) fun s l => l.roots.foldl (fun s2 r => s2.insert r.raw) s
-      let tdExeViols :=
-        (snap.exes.filter (fun e => e.name.raw == td.raw)).flatMap fun te =>
-          (if te.root.raw == "Main" then
-            [mkViol .invalidBuildGraph "lakefile.toml"
-              s!"testDriver '{td.raw}' cannot use production entrypoint root 'Main'"]
-           else []) ++
-          (if !(te.root.raw == "Tests" || te.root.raw.startsWith "Tests.") then
-            [mkViol .invalidBuildGraph "lakefile.toml"
-              s!"testDriver '{td.raw}' root '{te.root.raw}' must be under the 'Tests.*' namespace"]
-           else []) ++
-          (if libRootsSet.contains te.root.raw then
-            [mkViol .invalidBuildGraph "lakefile.toml"
-              s!"testDriver '{td.raw}' root '{te.root.raw}' collides with a declared library root"]
-           else [])
-      missingExe ++ soleExe ++ sameAsPkg ++ tdExeViols
-  let roleViols :=
-    (match snap.inspectionLib with
-     | .unnamed => []
-     | .named nm =>
-       if libNames.contains nm.raw then []
-       else [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].inspectionLib '{nm.raw}' is not a declared [[lean_lib]]"]) ++
-    (match snap.shellLib with
-     | .unnamed => []
-     | .named nm =>
-       if libNames.contains nm.raw then []
-       else [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].shellLib '{nm.raw}' is not a declared [[lean_lib]]"]) ++
-    (match snap.metaLib with
-     | .unnamed => []
-     | .named nm =>
-       if libNames.contains nm.raw then []
-       else [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].metaLib '{nm.raw}' is not a declared [[lean_lib]]"]) ++
-    (match snap.testLib with
-     | .unnamed => []
-     | .named nm =>
-       if libNames.contains nm.raw then []
-       else [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].testLib '{nm.raw}' is not a declared [[lean_lib]]"]) ++
-    (let allLibModNames : Std.HashSet String :=
-       snap.libs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
-     snap.emitterLibs.filterMap fun e =>
-       if libNames.contains e.raw || allLibModNames.contains e.raw then none
-       else some (mkViol .invalidBuildGraph "lakefile.toml"
-         s!"[exophial].emitterLibs entry '{e.raw}' is not a declared [[lean_lib]] or module")) ++
-    (match snap.inspectionLib, snap.shellLib with
-     | .named i, .named s =>
-       if i == s then
-         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].inspectionLib and shellLib cannot both be '{i.raw}'"]
-       else []
-     | _, _ => []) ++
-    (match snap.metaLib, snap.inspectionLib with
-     | .named m, .named i =>
-       if m == i then
-         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].metaLib and inspectionLib cannot both be '{m.raw}'"]
-       else []
-     | _, _ => []) ++
-    (match snap.metaLib, snap.shellLib with
-     | .named m, .named s =>
-       if m == s then
-         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].metaLib and shellLib cannot both be '{m.raw}'"]
-       else []
-     | _, _ => []) ++
-    (match snap.metaLib, snap.testLib with
-     | .named m, .named t =>
-       if m == t then
-         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].metaLib and testLib cannot both be '{m.raw}'"]
-       else []
-     | _, _ => []) ++
-    (match snap.testLib, snap.inspectionLib with
-     | .named t, .named i =>
-       if t == i then
-         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].testLib and inspectionLib cannot both be '{t.raw}'"]
-       else []
-     | _, _ => []) ++
-    (match snap.testLib, snap.shellLib with
-     | .named t, .named s =>
-       if t == s then
-         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].testLib and shellLib cannot both be '{t.raw}'"]
-       else []
-     | _, _ => []) ++
-    (match snap.testLib, snap.testDriver with
-     | .named t, .named td =>
-       if t == td then
-         [mkViol .invalidBuildGraph "lakefile.toml" s!"[exophial].testLib and testDriver cannot both be '{t.raw}'"]
-       else []
-     | _, _ => []) ++
-    (match snap.chartModule, snap.trampolineModule with
-     | .none, .none => []
-     | .some cm, .none =>
-       [mkViol .invalidBuildGraph "lakefile.toml"
-         s!"[exophial].chartModule '{cm.raw}' requires paired [exophial].trampolineModule"]
-     | .none, .some tm =>
-       [mkViol .invalidBuildGraph "lakefile.toml"
-         s!"[exophial].trampolineModule '{tm.raw}' requires paired [exophial].chartModule"]
-     | .some cm, .some tm =>
-       let needShell :=
-         match snap.shellLib with
-         | .named _ => []
-         | .unnamed =>
-           [mkViol .invalidBuildGraph "lakefile.toml"
-             s!"[exophial].trampolineModule '{tm.raw}' requires [exophial].shellLib"]
-       let shellModSet : Std.HashSet String :=
-         shellLibs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
-       let pureModSet : Std.HashSet String :=
-         pureLibs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
-       let chartInShell :=
-         if shellModSet.contains cm.raw then
-           [mkViol .invalidBuildGraph cm.raw
-             s!"[exophial].chartModule '{cm.raw}' belongs to shellLib instead of pure core"]
-         else []
-       let trampInPure :=
-         if pureModSet.contains tm.raw then
-           [mkViol .invalidBuildGraph tm.raw
-             s!"[exophial].trampolineModule '{tm.raw}' belongs to pure core instead of shellLib"]
-         else []
-       let sameMod :=
-         if cm == tm then
-           [mkViol .invalidBuildGraph "lakefile.toml"
-             s!"[exophial].chartModule and trampolineModule cannot both be '{cm.raw}'"]
-         else []
-       needShell ++ chartInShell ++ trampInPure ++ sameMod)
   let noLibViols :=
     if snap.libs.isEmpty then
       [mkViol .invalidBuildGraph "lakefile.toml" "must declare at least one pure [[lean_lib]] target"]
@@ -779,85 +829,16 @@ def checkBuildGraphSnapshot (snap : BuildGraphSnapshot) : List ViolationKind :=
       [mkViol .invalidBuildGraph "lakefile.toml"
         "emptyPureCore: must declare at least one non-empty pure [[lean_lib]] target (cannot evade inspection with zero pure modules)"]
     else []
-  let overlapViols :=
-    let shellAndExeModSet : Std.HashSet String :=
-      let s1 := shellLibs.foldl (init := {}) fun s l => l.modules.foldl (fun s2 m => s2.insert m.raw) s
-      prodExes.foldl (init := s1) fun s e => e.modules.foldl (fun s2 m => s2.insert m.raw) s
-    let shellAndExeRoots : List String :=
-      (shellLibs.flatMap fun l => l.roots.map (·.raw)) ++ (prodExes.map (·.root.raw))
-    let pureVsShellViols := pureLibs.flatMap fun l =>
-      let modOverlaps := l.modules.filterMap fun m =>
-        if shellAndExeModSet.contains m.raw then
-          some (mkViol .invalidBuildGraph l.name.raw
-            s!"overlappingLibRoots: pure library '{l.name.raw}' module '{m.raw}' overlaps shell/executable target (INV-ARCH-02/03/08)")
-        else none
-      let rootOverlaps := l.roots.flatMap fun r =>
-        shellAndExeRoots.filterMap fun sr =>
-          if rootsOverlap r.raw sr then
-            some (mkViol .invalidBuildGraph l.name.raw
-              s!"overlappingLibRoots: pure library '{l.name.raw}' root '{r.raw}' overlaps shell/executable root '{sr}' (INV-ARCH-02/03/08)")
-          else none
-      modOverlaps ++ rootOverlaps
-    let (_, crossLibViols) :=
-      snap.libs.foldl (init := (({} : Std.HashMap String String), ([] : List ViolationKind))) fun (owner, vs) l =>
-        l.modules.foldl (init := (owner, vs)) fun (own, acc) m =>
-          match own.get? m.raw with
-          | some firstLib =>
-            if firstLib == l.name.raw then (own, acc)
-            else
-              (own, mkViol .invalidBuildGraph l.name.raw
-                s!"overlappingLibRoots: module '{m.raw}' belongs to multiple [[lean_lib]] targets ('{firstLib}' and '{l.name.raw}') (INV-ARCH-02/03/08)" :: acc)
-          | none => (own.insert m.raw l.name.raw, acc)
-    let metaOverlapViols := metaLibs.flatMap fun ml =>
-      let otherLibRootOverlaps := (snap.libs.filter (fun ol => ol.name != ml.name)).flatMap fun ol =>
-        ml.roots.flatMap fun r =>
-          ol.roots.filterMap fun or_ =>
-            if rootsOverlap r.raw or_.raw then
-              some (mkViol .invalidBuildGraph ml.name.raw
-                s!"overlappingLibRoots: metaLib '{ml.name.raw}' root '{r.raw}' overlaps library '{ol.name.raw}' root '{or_.raw}' (INV-ARCH-02/03/08)")
-            else none
-      let exeOverlaps := snap.exes.flatMap fun e =>
-        let rOv := ml.roots.filterMap fun r =>
-          if rootsOverlap r.raw e.root.raw then
-            some (mkViol .invalidBuildGraph ml.name.raw
-              s!"overlappingLibRoots: metaLib '{ml.name.raw}' root '{r.raw}' overlaps executable '{e.name.raw}' root '{e.root.raw}' (INV-ARCH-02/03/08)")
-          else none
-        let eModSet : Std.HashSet String := e.modules.foldl (fun s m => s.insert m.raw) {}
-        let mOv := ml.modules.filterMap fun m =>
-          if eModSet.contains m.raw then
-            some (mkViol .invalidBuildGraph ml.name.raw
-              s!"overlappingLibRoots: metaLib '{ml.name.raw}' module '{m.raw}' overlaps executable '{e.name.raw}' (INV-ARCH-02/03/08)")
-          else none
-        rOv ++ mOv
-      otherLibRootOverlaps ++ exeOverlaps
-    let testLibOverlapViols := testLibs.flatMap fun tl =>
-      let prodNonMetaLibs := pureLibs ++ shellLibs
-      let prodLibRootOverlaps := prodNonMetaLibs.flatMap fun pl =>
-        tl.roots.flatMap fun r =>
-          pl.roots.filterMap fun pr =>
-            if rootsOverlap r.raw pr.raw then
-              some (mkViol .invalidBuildGraph tl.name.raw
-                s!"overlappingLibRoots: testLib '{tl.name.raw}' root '{r.raw}' overlaps production library '{pl.name.raw}' root '{pr.raw}' (INV-ARCH-02/03/08)")
-            else none
-      let prodExeOverlaps := prodExes.flatMap fun e =>
-        let rOv := tl.roots.filterMap fun r =>
-          if rootsOverlap r.raw e.root.raw then
-            some (mkViol .invalidBuildGraph tl.name.raw
-              s!"overlappingLibRoots: testLib '{tl.name.raw}' root '{r.raw}' overlaps production executable '{e.name.raw}' root '{e.root.raw}' (INV-ARCH-02/03/08)")
-          else none
-        let eModSet : Std.HashSet String := e.modules.foldl (fun s m => s.insert m.raw) {}
-        let mOv := tl.modules.filterMap fun m =>
-          if eModSet.contains m.raw then
-            some (mkViol .invalidBuildGraph tl.name.raw
-              s!"overlappingLibRoots: testLib '{tl.name.raw}' module '{m.raw}' overlaps production executable '{e.name.raw}' (INV-ARCH-02/03/08)")
-          else none
-        rOv ++ mOv
-      prodLibRootOverlaps ++ prodExeOverlaps
-    pureVsShellViols ++ metaOverlapViols ++ testLibOverlapViols ++ crossLibViols.reverse
   let orphanViols := snap.orphanLeanFiles.map fun f =>
     mkViol .invalidBuildGraph f.raw
       "orphan .lean source file does not belong to any declared target or testDriver tree"
-  pkgReq ++ libOptViols ++ exeOptViols ++ externLibViols ++ tdViols ++ roleViols ++ noLibViols ++ overlapViols ++ orphanViols
+  checkTargetBuildConfig snap ++
+  checkExternLibScoping snap shellLibs ++
+  checkTestDriver snap ++
+  checkRoleConsistency snap shellLibs pureLibs ++
+  noLibViols ++
+  checkLibOverlaps snap shellLibs metaLibs testLibs pureLibs prodExes ++
+  orphanViols
 
 private theorem nonEmptyText_beq_self (a : NonEmptyText) : (a == a) = true :=
   beq_self_eq_true a.raw
@@ -869,96 +850,127 @@ private theorem nonEmptyText_beq_eq_false {a b : NonEmptyText} (h : a ≠ b) : (
   apply h
   cases a; cases b; cases hr; rfl
 
+private theorem isNamedLib_eq_false {pkg : PackageName} {l : LibTargetSnapshot}
+    (h : pkg ≠ .named l.name) : isNamedLib pkg l = false := by
+  cases pkg with
+  | unnamed => rfl
+  | named s => exact nonEmptyText_beq_eq_false (fun hEq => h (by rw [hEq]))
+
+private theorem mem_checkRoleExists {label : String} {libNames : List String} {pkg : PackageName}
+    {nm : NonEmptyText} (hPkg : pkg = .named nm) (hMissing : nm.raw ∉ libNames) :
+    mkViol .invalidBuildGraph "lakefile.toml"
+        s!"[exophial].{label} '{nm.raw}' is not a declared [[lean_lib]]" ∈
+      checkRoleExists label libNames pkg := by
+  simp [checkRoleExists, hPkg, hMissing]
+
+private theorem mem_checkRoleDisjoint {lblA lblB : String} {a b : PackageName} {nm : NonEmptyText}
+    (ha : a = .named nm) (hb : b = .named nm) :
+    mkViol .invalidBuildGraph "lakefile.toml"
+        s!"[exophial].{lblA} and {lblB} cannot both be '{nm.raw}'" ∈
+      checkRoleDisjoint lblA lblB a b := by
+  simp [checkRoleDisjoint, ha, hb, nonEmptyText_beq_self]
+
+private theorem mem_checkBuildGraphSnapshot_of_role {snap : BuildGraphSnapshot} {v : ViolationKind}
+    (hv : v ∈ checkRoleConsistency snap
+      (snap.libs.filter (isNamedLib snap.exophial.shellLib))
+      (snap.libs.filter (fun l => !isNamedLib snap.exophial.shellLib l &&
+        !isNamedLib snap.exophial.metaLib l && !isNamedLib snap.exophial.testLib l))) :
+    v ∈ checkBuildGraphSnapshot snap := by
+  unfold checkBuildGraphSnapshot
+  simp only [List.mem_append]
+  exact .inl (.inl (.inl (.inr hv)))
+
+private theorem mem_checkBuildGraphSnapshot_of_overlap {snap : BuildGraphSnapshot} {v : ViolationKind}
+    (hv : v ∈ checkLibOverlaps snap
+      (snap.libs.filter (isNamedLib snap.exophial.shellLib))
+      (snap.libs.filter (fun l => isNamedLib snap.exophial.metaLib l && !isNamedLib snap.exophial.shellLib l))
+      (snap.libs.filter (fun l => isNamedLib snap.exophial.testLib l && !isNamedLib snap.exophial.shellLib l && !isNamedLib snap.exophial.metaLib l))
+      (snap.libs.filter (fun l => !isNamedLib snap.exophial.shellLib l && !isNamedLib snap.exophial.metaLib l && !isNamedLib snap.exophial.testLib l))
+      (match snap.testDriver with | .unnamed => snap.exes | .named td => snap.exes.filter (fun e => e.name != td))) :
+    v ∈ checkBuildGraphSnapshot snap := by
+  unfold checkBuildGraphSnapshot
+  simp only [List.mem_append]
+  exact .inl (.inr hv)
+
 /-- Every `BuildGraphSnapshot` whose `[exophial].metaLib` names an undeclared library
     produces an `.invalidBuildGraph` violation. -/
 theorem checkBuildGraphSnapshot_unknown_metaLib (snap : BuildGraphSnapshot) (nm : NonEmptyText)
-    (hMeta : snap.metaLib = .named nm)
+    (hMeta : snap.exophial.metaLib = .named nm)
     (hMissing : ∀ l ∈ snap.libs, l.name.raw ≠ nm.raw) :
     ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
-  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
-      s!"[exophial].metaLib '{nm.raw}' is not a declared [[lean_lib]]", ?_, rfl⟩
-  simp only [checkBuildGraphSnapshot, List.mem_append]
-  left; left; left; right
-  left; left; left; left; left; left; left; left; left; left; right
-  simp [hMeta]
-  exact hMissing
+  have hNotMem : nm.raw ∉ snap.libs.map (·.name.raw) := by
+    simp only [List.mem_map, not_exists, not_and]
+    exact hMissing
+  refine ⟨_, mem_checkBuildGraphSnapshot_of_role (by
+    unfold checkRoleConsistency
+    simp only [List.mem_append]
+    exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr (mem_checkRoleExists hMeta hNotMem)))))))))))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` whose `[exophial].testLib` names an undeclared library
     produces an `.invalidBuildGraph` violation. -/
 theorem checkBuildGraphSnapshot_unknown_testLib (snap : BuildGraphSnapshot) (nm : NonEmptyText)
-    (hTest : snap.testLib = .named nm)
+    (hTest : snap.exophial.testLib = .named nm)
     (hMissing : ∀ l ∈ snap.libs, l.name.raw ≠ nm.raw) :
     ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
-  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
-      s!"[exophial].testLib '{nm.raw}' is not a declared [[lean_lib]]", ?_, rfl⟩
-  simp only [checkBuildGraphSnapshot, List.mem_append]
-  left; left; left; right
-  left; left; left; left; left; left; left; left; left; right
-  simp [hTest]
-  exact hMissing
+  have hNotMem : nm.raw ∉ snap.libs.map (·.name.raw) := by
+    simp only [List.mem_map, not_exists, not_and]
+    exact hMissing
+  refine ⟨_, mem_checkBuildGraphSnapshot_of_role (by
+    unfold checkRoleConsistency
+    simp only [List.mem_append]
+    exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr (mem_checkRoleExists hTest hNotMem))))))))))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` where `[exophial].metaLib` collides with `[exophial].shellLib`
     produces an `.invalidBuildGraph` violation. -/
 theorem checkBuildGraphSnapshot_metaLib_eq_shellLib (snap : BuildGraphSnapshot) (nm : NonEmptyText)
-    (hMeta : snap.metaLib = .named nm) (hShell : snap.shellLib = .named nm) :
-    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
-  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
-      s!"[exophial].metaLib and shellLib cannot both be '{nm.raw}'", ?_, rfl⟩
-  simp only [checkBuildGraphSnapshot, List.mem_append]
-  left; left; left; right
-  left; left; left; left; left; right
-  simp [hMeta, hShell, nonEmptyText_beq_self]
+    (hMeta : snap.exophial.metaLib = .named nm) (hShell : snap.exophial.shellLib = .named nm) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph :=
+  ⟨_, mem_checkBuildGraphSnapshot_of_role (by
+    unfold checkRoleConsistency
+    simp only [List.mem_append]
+    exact .inl (.inl (.inl (.inl (.inl (.inr (mem_checkRoleDisjoint hMeta hShell))))))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` where `[exophial].testLib` collides with `[exophial].metaLib`
     produces an `.invalidBuildGraph` violation. -/
 theorem checkBuildGraphSnapshot_testLib_eq_metaLib (snap : BuildGraphSnapshot) (nm : NonEmptyText)
-    (hMeta : snap.metaLib = .named nm) (hTest : snap.testLib = .named nm) :
-    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
-  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
-      s!"[exophial].metaLib and testLib cannot both be '{nm.raw}'", ?_, rfl⟩
-  simp only [checkBuildGraphSnapshot, List.mem_append]
-  left; left; left; right
-  left; left; left; left; right
-  simp [hMeta, hTest, nonEmptyText_beq_self]
+    (hMeta : snap.exophial.metaLib = .named nm) (hTest : snap.exophial.testLib = .named nm) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph :=
+  ⟨_, mem_checkBuildGraphSnapshot_of_role (by
+    unfold checkRoleConsistency
+    simp only [List.mem_append]
+    exact .inl (.inl (.inl (.inl (.inr (mem_checkRoleDisjoint hMeta hTest)))))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` where `[exophial].testLib` collides with `testDriver`
     produces an `.invalidBuildGraph` violation. -/
 theorem checkBuildGraphSnapshot_testLib_eq_testDriver (snap : BuildGraphSnapshot) (nm : NonEmptyText)
-    (hTest : snap.testLib = .named nm) (hTd : snap.testDriver = .named nm) :
-    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
-  refine ⟨mkViol .invalidBuildGraph "lakefile.toml"
-      s!"[exophial].testLib and testDriver cannot both be '{nm.raw}'", ?_, rfl⟩
-  simp only [checkBuildGraphSnapshot, List.mem_append]
-  left; left; left; right
-  left; right
-  simp [hTest, hTd, nonEmptyText_beq_self]
+    (hTest : snap.exophial.testLib = .named nm) (hTd : snap.testDriver = .named nm) :
+    ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph :=
+  ⟨_, mem_checkBuildGraphSnapshot_of_role (by
+    unfold checkRoleConsistency
+    simp only [List.mem_append]
+    exact .inl (.inr (mem_checkRoleDisjoint hTest hTd))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` where a `metaLib` root overlaps any other library's root
     produces an `.invalidBuildGraph` violation. -/
 theorem checkBuildGraphSnapshot_metaLib_root_overlap (snap : BuildGraphSnapshot)
     (ml ol : LibTargetSnapshot) (r or_ : NonEmptyText)
     (hMl : ml ∈ snap.libs) (hOl : ol ∈ snap.libs)
-    (hMeta : snap.metaLib = .named ml.name) (hNotShell : snap.shellLib ≠ .named ml.name)
+    (hMeta : snap.exophial.metaLib = .named ml.name) (hNotShell : snap.exophial.shellLib ≠ .named ml.name)
     (hDiff : ol.name ≠ ml.name) (hr : r ∈ ml.roots) (hor : or_ ∈ ol.roots)
     (hOv : rootsOverlap r.raw or_.raw = true) :
     ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
   refine ⟨mkViol .invalidBuildGraph ml.name.raw
       s!"overlappingLibRoots: metaLib '{ml.name.raw}' root '{r.raw}' overlaps library '{ol.name.raw}' root '{or_.raw}' (INV-ARCH-02/03/08)",
-      ?_, rfl⟩
-  have hNotShellBool : (match snap.shellLib with | .named s => ml.name == s | .unnamed => false) = false := by
-    cases hs : snap.shellLib with
-    | unnamed => rfl
-    | named s =>
-      exact nonEmptyText_beq_eq_false (fun hEq => hNotShell (by rw [hs, hEq]))
+      mem_checkBuildGraphSnapshot_of_overlap ?_, rfl⟩
+  have hNotShellBool : isNamedLib snap.exophial.shellLib ml = false := isNamedLib_eq_false hNotShell
   have hOlNe : (ol.name != ml.name) = true := by
     change !(ol.name == ml.name) = true
     rw [nonEmptyText_beq_eq_false hDiff]; rfl
-  simp only [checkBuildGraphSnapshot, List.mem_append, List.mem_flatMap, List.mem_filter,
-    List.mem_filterMap]
-  left; right
+  unfold checkLibOverlaps
+  simp only [List.mem_append, List.mem_flatMap, List.mem_filter, List.mem_filterMap]
   left; left; right
   refine ⟨ml, ⟨hMl, ?_⟩, ?_⟩
-  · simp [hMeta, nonEmptyText_beq_self, hNotShellBool]
+  · rw [hNotShellBool]; simp [isNamedLib, hMeta, nonEmptyText_beq_self]
   · left
     exact ⟨ol, ⟨hOl, hOlNe⟩, r, hr, or_, hor, by simp [hOv]⟩
 
@@ -967,36 +979,29 @@ theorem checkBuildGraphSnapshot_metaLib_root_overlap (snap : BuildGraphSnapshot)
 theorem checkBuildGraphSnapshot_testLib_root_overlap (snap : BuildGraphSnapshot)
     (tl pl : LibTargetSnapshot) (r pr : NonEmptyText)
     (hTl : tl ∈ snap.libs) (hPl : pl ∈ snap.libs)
-    (hTest : snap.testLib = .named tl.name)
-    (hTlNotShell : snap.shellLib ≠ .named tl.name)
-    (hTlNotMeta : snap.metaLib ≠ .named tl.name)
-    (hPlNotMeta : snap.metaLib ≠ .named pl.name)
-    (hPlNotTest : snap.testLib ≠ .named pl.name)
+    (hTest : snap.exophial.testLib = .named tl.name)
+    (hTlNotShell : snap.exophial.shellLib ≠ .named tl.name)
+    (hTlNotMeta : snap.exophial.metaLib ≠ .named tl.name)
+    (hPlNotMeta : snap.exophial.metaLib ≠ .named pl.name)
+    (hPlNotTest : snap.exophial.testLib ≠ .named pl.name)
     (hr : r ∈ tl.roots) (hpr : pr ∈ pl.roots)
     (hOv : rootsOverlap r.raw pr.raw = true) :
     ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph := by
   refine ⟨mkViol .invalidBuildGraph tl.name.raw
       s!"overlappingLibRoots: testLib '{tl.name.raw}' root '{r.raw}' overlaps production library '{pl.name.raw}' root '{pr.raw}' (INV-ARCH-02/03/08)",
-      ?_, rfl⟩
-  have hPkgNe : ∀ (p : PackageName) (x : NonEmptyText), p ≠ .named x →
-      (match p with | .named s => x == s | .unnamed => false) = false := by
-    intro p x h
-    cases p with
-    | unnamed => rfl
-    | named s => exact nonEmptyText_beq_eq_false (fun hEq => h (by rw [hEq]))
-  have hTlShell := hPkgNe snap.shellLib tl.name hTlNotShell
-  have hTlMeta := hPkgNe snap.metaLib tl.name hTlNotMeta
-  have hPlMeta := hPkgNe snap.metaLib pl.name hPlNotMeta
-  have hPlTest := hPkgNe snap.testLib pl.name hPlNotTest
-  simp only [checkBuildGraphSnapshot, List.mem_append, List.mem_flatMap, List.mem_filter,
-    List.mem_filterMap]
-  left; right
+      mem_checkBuildGraphSnapshot_of_overlap ?_, rfl⟩
+  have hTlShell := isNamedLib_eq_false hTlNotShell
+  have hTlMeta := isNamedLib_eq_false hTlNotMeta
+  have hPlMeta := isNamedLib_eq_false hPlNotMeta
+  have hPlTest := isNamedLib_eq_false hPlNotTest
+  unfold checkLibOverlaps
+  simp only [List.mem_append, List.mem_flatMap, List.mem_filter, List.mem_filterMap]
   left; right
   refine ⟨tl, ⟨hTl, ?_⟩, ?_⟩
-  · simp [hTest, nonEmptyText_beq_self, hTlShell, hTlMeta]
+  · rw [hTlShell, hTlMeta]; simp [isNamedLib, hTest, nonEmptyText_beq_self]
   · left
     refine ⟨pl, ?_, r, hr, pr, hpr, by simp [hOv]⟩
-    cases _hPlShell : (match snap.shellLib with | .named s => pl.name == s | .unnamed => false)
+    cases _hPlShell : isNamedLib snap.exophial.shellLib pl
     · left; exact ⟨hPl, by simp [hPlMeta, hPlTest]⟩
     · right; exact ⟨hPl, rfl⟩
 
@@ -1040,26 +1045,16 @@ def dedupNonEmpty (xs : List NonEmptyText) : List NonEmptyText :=
       `roots`, `globs`, `srcDir`, undeclared local imports, or `Std.*`/`Batteries.*` path
       dependencies can NEVER escape inspection.
     - Enforces `INV-ARCH-01`: no pure module may import any shell module (or `Lake.*`), and no
-      domain pure module may import `Lean.*`. -/
+      domain pure module may import `Lean.*`.
+    Enforces: INV-ARCH-01 -/
 def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment)
     (sysrootModules : Std.HashSet Name) : BuildGraphReport :=
   -- Precondition: the caller already ran `checkBuildGraphSnapshot snap` and refused on violations.
-  let isShellLib (l : LibTargetSnapshot) : Bool :=
-    match snap.shellLib with
-    | .named s => l.name == s
-    | .unnamed => false
-  let isInspLib (l : LibTargetSnapshot) : Bool :=
-    match snap.inspectionLib with
-    | .named i => l.name == i
-    | .unnamed => false
-  let isMetaLib (l : LibTargetSnapshot) : Bool :=
-    match snap.metaLib with
-    | .named m => l.name == m
-    | .unnamed => false
-  let isTestLib (l : LibTargetSnapshot) : Bool :=
-    match snap.testLib with
-    | .named t => l.name == t
-    | .unnamed => false
+  let ex := snap.exophial
+  let isShellLib := isNamedLib ex.shellLib
+  let isInspLib := isNamedLib ex.inspectionLib
+  let isMetaLib := isNamedLib ex.metaLib
+  let isTestLib := isNamedLib ex.testLib
   let shellLibs := snap.libs.filter isShellLib
   let inspLibs := snap.libs.filter (fun l => isInspLib l && !isShellLib l)
   let metaLibs := snap.libs.filter (fun l => isMetaLib l && !isShellLib l && !isInspLib l)
@@ -1267,24 +1262,6 @@ def analyzeBuildGraphFromEnv (snap : BuildGraphSnapshot) (env : Environment)
 
 /-! ### Section 3: Structural Kernel Purity, Escape-Hatch, and Type-Discipline Checks -/
 
-/-- Name of the module that defines `n` in `env`, if it is an imported constant. -/
-def moduleNameOf (env : Environment) (n : Name) : Option Name :=
-  match env.getModuleIdxFor? n with
-  | some idx =>
-    if h : idx.toNat < env.header.moduleNames.size then
-      some env.header.moduleNames[idx.toNat]
-    else none
-  | none => none
-
-/-- Fold over every constant of `env` (imported and local) without materialising a list. -/
-def foldConstants {β : Type} (env : Environment) (init : β) (f : β → Name → ConstantInfo → β) : β :=
-  env.constants.fold f init
-
-private def isInModuleSet (env : Environment) (mods : Std.HashSet String) (n : Name) : Bool :=
-  match moduleNameOf env n with
-  | some mn => mods.contains mn.toString
-  | none => false
-
 private def isValuesWrapperModule (allowedPrefixes : List NonEmptyText) (env : Environment) (n : Name) : Bool :=
   match moduleNameOf env n with
   | some mn =>
@@ -1292,8 +1269,14 @@ private def isValuesWrapperModule (allowedPrefixes : List NonEmptyText) (env : E
     allowedPrefixes.any fun p => s == p.raw || s.startsWith (p.raw ++ ".")
   | none => false
 
-private def isStandardAxiom (n : Name) : Bool :=
+def isStandardAxiom (n : Name) : Bool :=
   n == ``propext || n == ``Classical.choice || n == ``Quot.sound
+
+/-- Exact characterization of the closed standard Lean axiom set (`propext`, `Classical.choice`, `Quot.sound`).
+    Enforces: INV-LOGIC-01 -/
+theorem isStandardAxiom_iff (n : Name) :
+    isStandardAxiom n = true ↔ n = ``propext ∨ n = ``Classical.choice ∨ n = ``Quot.sound := by
+  simp [isStandardAxiom, or_assoc]
 
 private def isForbiddenIOMonadName (n : Name) : Bool :=
   let s := n.toString
@@ -1457,19 +1440,12 @@ theorem isUnconditionalEscapeHatch_and_benign_disjoint (n : Name)
     exfalso
     unfold isBenignTotalFallback at hB
     simp only [Bool.or_eq_true, beq_iff_eq] at hB
-    rcases hB with ((h1 | h2) | h3) | h4
-    · subst h1
-      have hF : isUnconditionalEscapeHatch `List.headD = false := rfl
-      rw [hF] at h; cases h
-    · subst h2
-      have hF : isUnconditionalEscapeHatch `List.getLastD = false := rfl
-      rw [hF] at h; cases h
-    · subst h3
-      have hF : isUnconditionalEscapeHatch `Option.getDM = false := rfl
-      rw [hF] at h; cases h
+    rcases hB with ((rfl | rfl) | rfl) | h4
+    · exact absurd h (by decide)
+    · exact absurd h (by decide)
+    · exact absurd h (by decide)
     · cases n with
-      | anonymous => cases h4
-      | num _ _ => cases h4
+      | anonymous | num _ _ => cases h4
       | str p last =>
         have hEq : last = "getD" := eq_of_beq h4
         subst hEq
@@ -1514,66 +1490,6 @@ theorem relaxed_implies_proved_and_benign (isProved : Bool) (n : Name)
     unfold isForbiddenEscapeHatch at hForb
     rw [hAllowed, Bool.false_or] at hForb
     exact ⟨rfl, hForb, hAllowed⟩
-
-/-- Lean emits `<f>._unsafe_rec` with `safety = .partial` for every well-founded recursive
-    total `def f` (`safety = .safe`). It is a legitimate compiler-generated aux iff its parent
-    `<f>` is a `.safe` `.defnInfo` (never when `<f>` is an `.opaqueInfo` from a `partial def`). -/
-private def isCompilerSafeRecAux (env : Environment) (nm : Name) : Bool :=
-  match nm with
-  | .str parent "_unsafe_rec" =>
-    match env.find? parent with
-    | some (.defnInfo pdv) => pdv.safety == .safe
-    | _ => false
-  | _ => false
-
-/-- Number of constants in `env` (bounds every definition-unfolding chain exactly). -/
-private def constantCount (env : Environment) : Nat :=
-  env.constants.map₂.foldl (fun n _ _ => n + 1) env.constants.map₁.size
-
-/-- Constants referenced by the type or value of `ci`. -/
-private def usedConstants (ci : ConstantInfo) : List Name :=
-  ci.getUsedConstantsAsSet.foldl (init := []) fun acc c => c :: acc
-
-/-- Finite pigeonhole bound: any duplicate-free list whose elements all lie in `ys` is no longer
-    than `ys`. Used to prove termination of constant unfolding over `Std.HashMap` with zero fuel. -/
-private theorem nodup_subset_length_le {α : Type} [DecidableEq α] :
-    ∀ (xs ys : List α), xs.Nodup → (∀ x ∈ xs, x ∈ ys) → xs.length ≤ ys.length
-  | [], _, _, _ => Nat.zero_le _
-  | x :: xs, ys, hnd, hsub => by
-    have hx : x ∈ ys := hsub x List.mem_cons_self
-    have hnd' : xs.Nodup := (List.nodup_cons.mp hnd).2
-    have hnot : x ∉ xs := (List.nodup_cons.mp hnd).1
-    have hsub' : ∀ z ∈ xs, z ∈ ys.erase x := fun z hz =>
-      (List.mem_erase_of_ne (fun h => hnot (by subst h; exact hz))).mpr (hsub z (List.mem_cons_of_mem _ hz))
-    have hle := nodup_subset_length_le xs (ys.erase x) hnd' hsub'
-    have herase : (ys.erase x).length + 1 = ys.length := by
-      rw [List.length_erase_of_mem hx]
-      have : 0 < ys.length := List.length_pos_of_mem hx
-      omega
-    simp only [List.length_cons]
-    omega
-
-/-- Unfolding a fresh constant `nm ∈ m` strictly reduces the remaining unvisited cardinality
-    `m.size - unfolded.length`. -/
-private theorem unfold_measure_lt {m : Std.HashMap Name ConstantInfo} {unfolded : List Name} {nm : Name}
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m) (hmem : nm ∈ m) (hnot : nm ∉ unfolded) :
-    m.size - (nm :: unfolded).length < m.size - unfolded.length := by
-  have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-  have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m.keys := fun n hn =>
-    Std.HashMap.mem_keys.mpr (match List.mem_cons.mp hn with
-      | .inl h => h ▸ hmem
-      | .inr h => hsub n h)
-  have hle : (nm :: unfolded).length ≤ m.size := by
-    have h1 := nodup_subset_length_le (nm :: unfolded) m.keys hnd' hsub'
-    rwa [Std.HashMap.length_keys] at h1
-  simp only [List.length_cons] at hle ⊢
-  omega
-
-/-- Constant table of `env` as a single `Std.HashMap`. For imported environments (`map₂` empty),
-    this returns `env.constants.map₁` in `O(1)` time with zero allocation. -/
-private def envConstMap (env : Environment) : Std.HashMap Name ConstantInfo :=
-  if env.constants.map₂.isEmpty then env.constants.map₁
-  else env.constants.map₂.foldl (fun m n c => m.insert n c) env.constants.map₁
 
 /-- Local De Bruijn closure stack for reducing `letE`, applied lambdas, and type binders
     without duplicating subterms or introducing arbitrary fuel. -/
@@ -1831,60 +1747,86 @@ private def structFieldType? (m : Std.HashMap Name ConstantInfo) (structName : N
     | _ => none
   | _ => none
 
-/-- Determine whether `(expr, locals)` applied to `stack` reduces to a sort matching `pred`.
-    Instantiates universe level parameters when unfolding `.defnInfo`, instantiates `forallE` and
-    `lam` arguments from `stack`, resolves `bvar`/`letE`/`proj` via `ValEnv`, and unfolds
-    `.defnInfo` constants without duplicating work. Terminates structurally on
-    `(m.size - |unfolded|, totalWeight locals expr stack)`. -/
-private def isSortGo (pred : SortPred) (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m)
-    (locals : ValEnv) (expr : Expr) (stack : List ElimFrame) : Bool :=
+/-- Reduction mode for the unified Krivine spine evaluator `whnfSpineGo`. -/
+private inductive SpineMode where
+  | evalSort
+  | findForall
+  | higherTypeSort
+  | dataFieldType
+
+/-- Weak-head normal form returned by `whnfSpineGo` (zero raw primitives: projection tags use
+    `.num structName idx`). -/
+private inductive SpineWhnf where
+  | sort        (u : Level)
+  | forallE     (dom body : Expr) (locals : ValEnv)
+  | boundBinder (ty : Expr) (te : ValEnv) (stack : List ElimFrame)
+  | constHead   (nm : Name) (lvls : List Level) (stack : List ElimFrame)
+  | projHead    (tag : Name) (afterProj : List ElimFrame)
+  | stuck
+
+/-- Unified Krivine spine reducer replacing `isSortGo`, `hasHigherTypeSortGo`, `whnfForallGo`,
+    and `isDataFieldTypeGo`. Instantiates universe level parameters when unfolding `.defnInfo`,
+    beta-reduces `lam`/`forallE` against `stack`, resolves `bvar`/`letE`/`proj` via `ValEnv`,
+    and terminates structurally on `(m.size - |unfolded|, spineTotalWeight locals expr stack)`. -/
+private def whnfSpineGo (mode : SpineMode) (m : Std.HashMap Name ConstantInfo)
+    (unfolded : List Name) (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m)
+    (locals : ValEnv) (expr : Expr) (stack : List ElimFrame) : SpineWhnf :=
   match expr with
-  | .sort u => sortPredMatches pred u
+  | .sort u => .sort u
   | .mdata _ inner =>
-    isSortGo pred m unfolded hnd hsub locals inner stack
+    whnfSpineGo mode m unfolded hnd hsub locals inner stack
   | .app f a =>
-    isSortGo pred m unfolded hnd hsub locals f (.app a locals :: stack)
+    whnfSpineGo mode m unfolded hnd hsub locals f (.app a locals :: stack)
   | .proj structName idx s =>
-    isSortGo pred m unfolded hnd hsub locals s (.proj (.num structName idx) :: stack)
+    whnfSpineGo mode m unfolded hnd hsub locals s (.proj (.num structName idx) :: stack)
   | .letE _ _ val body _ =>
-    isSortGo pred m unfolded hnd hsub (.val val locals locals) body stack
+    whnfSpineGo mode m unfolded hnd hsub (.val val locals locals) body stack
   | .bvar k =>
     match hlk : locals.lookup k with
     | .boundVal v ve =>
       have hwt : locals.spineWeights[k]? = some (spineWeight ve.spineWeights v) := ValEnv.lookup_val_spineWeight hlk
       have hlt : spineTotalWeight ve v stack < spineTotalWeight locals (.bvar k) stack := by
         simp only [spineTotalWeight, spineWeight, hwt]; omega
-      isSortGo pred m unfolded hnd hsub ve v stack
-    | .boundBinder _ _ _ | .freeVar => false
+      whnfSpineGo mode m unfolded hnd hsub ve v stack
+    | .boundBinder ty te _ => .boundBinder ty te stack
+    | .freeVar => .stuck
   | .lam _ dom body _ =>
     match stack with
     | .app a ae :: rest =>
       let nextEnv := ValEnv.val a ae locals
       if hlt : spineTotalWeight nextEnv body rest < spineTotalWeight locals (.lam .anonymous dom body .default) (.app a ae :: rest) then
-        isSortGo pred m unfolded hnd hsub nextEnv body rest
+        whnfSpineGo mode m unfolded hnd hsub nextEnv body rest
       else
-        isSortGo pred m unfolded hnd hsub (.binder dom locals locals) body rest
+        whnfSpineGo mode m unfolded hnd hsub (.binder dom locals locals) body rest
     | [] =>
-      isSortGo pred m unfolded hnd hsub (.binder dom locals locals) body []
-    | .proj _ :: _ => false
+      match mode with
+      | .evalSort | .higherTypeSort =>
+        whnfSpineGo mode m unfolded hnd hsub (.binder dom locals locals) body []
+      | .findForall | .dataFieldType => .stuck
+    | .proj _ :: _ => .stuck
   | .forallE _ dom body _ =>
     match stack with
-    | .app a ae :: rest =>
-      let nextEnv := ValEnv.val a ae locals
-      if hlt : spineTotalWeight nextEnv body rest < spineTotalWeight locals (.forallE .anonymous dom body .default) (.app a ae :: rest) then
-        isSortGo pred m unfolded hnd hsub nextEnv body rest
-      else
-        isSortGo pred m unfolded hnd hsub (.binder dom locals locals) body rest
     | [] =>
-      isSortGo pred m unfolded hnd hsub (.binder dom locals locals) body []
-    | .proj _ :: _ => false
+      match mode with
+      | .findForall => .forallE dom body locals
+      | .evalSort | .higherTypeSort | .dataFieldType =>
+        whnfSpineGo mode m unfolded hnd hsub (.binder dom locals locals) body []
+    | .app a ae :: rest =>
+      match mode with
+      | .dataFieldType => .stuck
+      | .evalSort | .findForall | .higherTypeSort =>
+        let nextEnv := ValEnv.val a ae locals
+        if hlt : spineTotalWeight nextEnv body rest < spineTotalWeight locals (.forallE .anonymous dom body .default) (.app a ae :: rest) then
+          whnfSpineGo mode m unfolded hnd hsub nextEnv body rest
+        else
+          whnfSpineGo mode m unfolded hnd hsub (.binder dom locals locals) body rest
+    | .proj _ :: _ => .stuck
   | .const nm lvls =>
-    match hfind : m[nm]? with
-    | some (.ctorInfo cv) =>
-      let hsw := splitLeadingApps_spineWeight stack
-      match hsp : splitLeadingApps stack with
-      | (apps, .proj (.num _ idx) :: afterProj) =>
+    let hsw := splitLeadingApps_spineWeight stack
+    match hsp : splitLeadingApps stack with
+    | (apps, .proj (.num structName idx) :: afterProj) =>
+      match hfind : m[nm]? with
+      | some (.ctorInfo cv) =>
         match hget : apps[cv.numParams + idx]? with
         | some (fa, fe) =>
           have hmem : (fa, fe) ∈ apps := List.mem_of_getElem? hget
@@ -1893,314 +1835,98 @@ private def isSortGo (pred : SortPred) (m : Std.HashMap Name ConstantInfo) (unfo
             rw [hsp] at hsw
             simp only [spineTotalWeight, spineWeight, spineStackWeight, spineFrameWeight] at hsw ⊢
             omega
-          isSortGo pred m unfolded hnd hsub fe fa afterProj
-        | none => false
-      | _ => false
-    | some (.defnInfo dv) =>
-      if hnot : nm ∉ unfolded then
-        have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-        have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-        have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
-          match List.mem_cons.mp hn with
-          | .inl h => h ▸ hmem
-          | .inr h => hsub n h
-        isSortGo pred m (nm :: unfolded) hnd' hsub' .nil (dv.value.instantiateLevelParams dv.levelParams lvls) stack
-      else false
-    | _ => false
-  | _ => false
+          whnfSpineGo mode m unfolded hnd hsub fe fa afterProj
+        | none => .stuck
+      | some (.defnInfo dv) =>
+        if hnot : nm ∉ unfolded then
+          have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
+          have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
+          have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
+            match List.mem_cons.mp hn with
+            | .inl h => h ▸ hmem
+            | .inr h => hsub n h
+          whnfSpineGo mode m (nm :: unfolded) hnd' hsub' .nil
+            (dv.value.instantiateLevelParams dv.levelParams lvls) stack
+        else .stuck
+      | _ => .projHead (.num structName idx) afterProj
+    | (_, _) =>
+      match mode with
+      | .higherTypeSort | .dataFieldType => .constHead nm lvls stack
+      | .evalSort | .findForall =>
+        match hfind : m[nm]? with
+        | some (.defnInfo dv) =>
+          if hnot : nm ∉ unfolded then
+            have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
+            have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
+            have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
+              match List.mem_cons.mp hn with
+              | .inl h => h ▸ hmem
+              | .inr h => hsub n h
+            whnfSpineGo mode m (nm :: unfolded) hnd' hsub' .nil
+              (dv.value.instantiateLevelParams dv.levelParams lvls) stack
+          else .stuck
+        | _ => .stuck
+  | _ => .stuck
 termination_by (m.size - unfolded.length, spineTotalWeight locals expr stack)
 decreasing_by
   all_goals simp_wf
   all_goals first
-    | exact Prod.Lex.left _ _ (unfold_measure_lt hnd hsub ‹_› ‹_›)
+    | exact Prod.Lex.left _ _ (visitedCardMeasure_lt m unfolded nm hnd hsub ‹_› ‹_›)
     | exact Prod.Lex.right _ ‹_›
     | exact Prod.Lex.right _ (by simp_all [spineTotalWeight, spineWeight, spineStackWeight, spineFrameWeight, ValEnv.spineWeights]; try omega)
 
+private def whnfSpine (mode : SpineMode) (m : Std.HashMap Name ConstantInfo)
+    (locals : ValEnv) (e : Expr) (stack : List ElimFrame := []) : SpineWhnf :=
+  whnfSpineGo mode m [] List.nodup_nil (fun _ h => nomatch h) locals e stack
+
+private def isSortWith (pred : SortPred) (m : Std.HashMap Name ConstantInfo)
+    (locals : ValEnv) (e : Expr) (stack : List ElimFrame := []) : Bool :=
+  match whnfSpine .evalSort m locals e stack with
+  | .sort u => sortPredMatches pred u
+  | _ => false
+
 private def isTypeSortInEnv (m : Std.HashMap Name ConstantInfo) (locals : ValEnv) (e : Expr)
     (stack : List ElimFrame := []) : Bool :=
-  isSortGo .nonPropSort m [] List.nodup_nil (fun _ h => nomatch h) locals e stack
+  isSortWith .nonPropSort m locals e stack
 
 private def isTypeSortMap (m : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
   isTypeSortInEnv m .nil e []
 
 private def isTypeFormerDomainInEnv (m : Std.HashMap Name ConstantInfo) (locals : ValEnv) (dom : Expr) : Bool :=
-  isSortGo .anySort m [] List.nodup_nil (fun _ h => nomatch h) locals dom []
+  isSortWith .anySort m locals dom []
 
-private def isHigherSortInEnv (m : Std.HashMap Name ConstantInfo) (locals : ValEnv) (e : Expr)
-    (stack : List ElimFrame := []) : Bool :=
-  isSortGo .higherType m [] List.nodup_nil (fun _ h => nomatch h) locals e stack
-
-/-- Determine whether `(expr, locals)` applied to `stack` is a type living in a higher universe
-    (`Sort l` with `levelMinNat l ≥ 2`, i.e., `Type 1` or higher) — the exact Lean CIC class of
-    every type that can package or return a `Type` (such as `PProd Type Type`, `Prod Type Type`,
-    `List Type`, `Option Type`, `Sigma (fun _ => Type)`, `Subtype (fun T : Type => ...)`, or any
-    custom `structure Box where ty : Type`). Ordinary data types (`Nat`, `Bool`, `Fin 5`,
-    `BEq Key`, `List Nat`) live in `Sort 1` (`Type 0`) and return `false`. -/
-private def hasHigherTypeSortGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m)
-    (locals : ValEnv) (expr : Expr) (stack : List ElimFrame) : Bool :=
-  match expr with
-  | .sort u => levelMinNat u ≥ 1
-  | .mdata _ inner => hasHigherTypeSortGo m unfolded hnd hsub locals inner stack
-  | .app f a => hasHigherTypeSortGo m unfolded hnd hsub locals f (.app a locals :: stack)
-  | .proj structName idx s =>
-    hasHigherTypeSortGo m unfolded hnd hsub locals s (.proj (.num structName idx) :: stack)
-  | .letE _ _ val body _ =>
-    hasHigherTypeSortGo m unfolded hnd hsub (.val val locals locals) body stack
-  | .forallE _ dom body _ =>
-    match stack with
-    | .app a ae :: rest =>
-      let nextEnv := ValEnv.val a ae locals
-      if hlt : spineTotalWeight nextEnv body rest < spineTotalWeight locals (.forallE .anonymous dom body .default) (.app a ae :: rest) then
-        hasHigherTypeSortGo m unfolded hnd hsub nextEnv body rest
-      else
-        hasHigherTypeSortGo m unfolded hnd hsub (.binder dom locals locals) body rest
-    | [] =>
-      hasHigherTypeSortGo m unfolded hnd hsub (.binder dom locals locals) body []
-    | .proj _ :: _ => false
-  | .lam _ dom body _ =>
-    match stack with
-    | .app a ae :: rest =>
-      let nextEnv := ValEnv.val a ae locals
-      if hlt : spineTotalWeight nextEnv body rest < spineTotalWeight locals (.lam .anonymous dom body .default) (.app a ae :: rest) then
-        hasHigherTypeSortGo m unfolded hnd hsub nextEnv body rest
-      else
-        hasHigherTypeSortGo m unfolded hnd hsub (.binder dom locals locals) body rest
-    | [] =>
-      hasHigherTypeSortGo m unfolded hnd hsub (.binder dom locals locals) body []
-    | .proj _ :: _ => false
-  | .bvar k =>
-    match hlk : locals.lookup k with
-    | .boundVal v ve =>
-      have hwt : locals.spineWeights[k]? = some (spineWeight ve.spineWeights v) := ValEnv.lookup_val_spineWeight hlk
-      have hlt : spineTotalWeight ve v stack < spineTotalWeight locals (.bvar k) stack := by
-        simp only [spineTotalWeight, spineWeight, hwt]; omega
-      hasHigherTypeSortGo m unfolded hnd hsub ve v stack
-    | .boundBinder ty te _ =>
-      match splitLeadingApps stack with
-      | (_, .proj (.num structName idx) :: afterProj) =>
-        match structFieldType? m structName idx with
-        | some fty => isHigherSortInEnv m .nil fty afterProj
-        | none => false
-      | _ => isHigherSortInEnv m te ty stack
-    | .freeVar => false
-  | .const nm lvls =>
-    let hsw := splitLeadingApps_spineWeight stack
-    match hsp : splitLeadingApps stack with
-    | (apps, .proj (.num structName idx) :: afterProj) =>
-      match hfind : m[nm]? with
-      | some (.ctorInfo cv) =>
-        match hget : apps[cv.numParams + idx]? with
-        | some (fa, fe) =>
-          have hmem : (fa, fe) ∈ apps := List.mem_of_getElem? hget
-          have hfa : spineWeight fe.spineWeights fa < spineAppsWeight apps := mem_spineAppsWeight_lt hmem
-          have hlt : spineTotalWeight fe fa afterProj < spineTotalWeight locals (.const nm lvls) stack := by
-            rw [hsp] at hsw
-            simp only [spineTotalWeight, spineWeight, spineStackWeight, spineFrameWeight] at hsw ⊢
-            omega
-          hasHigherTypeSortGo m unfolded hnd hsub fe fa afterProj
-        | none => false
-      | some (.defnInfo dv) =>
-        if hnot : nm ∉ unfolded then
-          have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-          have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-          have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
-            match List.mem_cons.mp hn with
-            | .inl h => h ▸ hmem
-            | .inr h => hsub n h
-          hasHigherTypeSortGo m (nm :: unfolded) hnd' hsub' .nil
-            (dv.value.instantiateLevelParams dv.levelParams lvls) stack
-        else false
-      | _ =>
-        match structFieldType? m structName idx with
-        | some fty => isHigherSortInEnv m .nil fty afterProj
-        | none => false
-    | (_, _) =>
-      match m[nm]? with
-      | some ci => isHigherSortInEnv m .nil (ci.instantiateTypeLevelParams lvls) stack
-      | none => false
-  | _ => false
-termination_by (m.size - unfolded.length, spineTotalWeight locals expr stack)
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | exact Prod.Lex.left _ _ (unfold_measure_lt hnd hsub ‹_› ‹_›)
-    | exact Prod.Lex.right _ ‹_›
-    | exact Prod.Lex.right _ (by simp_all [spineTotalWeight, spineWeight, spineStackWeight, spineFrameWeight, ValEnv.spineWeights]; try omega)
+private def evalBinderOrConstSort (pred : SortPred) (onStuck : Bool)
+    (m : Std.HashMap Name ConstantInfo) : SpineWhnf → Bool
+  | .sort u => match pred with | .higherType => levelMinNat u ≥ 1 | _ => true
+  | .boundBinder ty te stack =>
+    match splitLeadingApps stack with
+    | (_, .proj (.num structName idx) :: afterProj) =>
+      match structFieldType? m structName idx with
+      | some fty => isSortWith pred m .nil fty afterProj
+      | none => onStuck
+    | _ => isSortWith pred m te ty stack
+  | .projHead (.num structName idx) afterProj =>
+    match structFieldType? m structName idx with
+    | some fty => isSortWith pred m .nil fty afterProj
+    | none => onStuck
+  | .constHead nm lvls stack =>
+    match m[nm]? with
+    | some ci => isSortWith pred m .nil (ci.instantiateTypeLevelParams lvls) stack
+    | none => onStuck
+  | _ => onStuck
 
 private def isTypeCarryingDomainInEnv (m : Std.HashMap Name ConstantInfo) (locals : ValEnv) (dom : Expr) : Bool :=
   isTypeSortInEnv m locals dom ||
-  hasHigherTypeSortGo m [] List.nodup_nil (fun _ h => nomatch h) locals dom []
-
-/-- Reduce `(expr, locals)` with `stack` to expose its leading `forallE` binder `(dom, body, bodyEnv)`.
-    Used by `filterStackByType` to inspect parameter domains through type aliases and projections. -/
-private def whnfForallGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m)
-    (locals : ValEnv) (expr : Expr) (stack : List ElimFrame) : Option (Expr × Expr × ValEnv) :=
-  match expr with
-  | .forallE _ dom body _ =>
-    match stack with
-    | [] => some (dom, body, locals)
-    | .app a ae :: rest =>
-      let nextEnv := ValEnv.val a ae locals
-      if hlt : spineTotalWeight nextEnv body rest < spineTotalWeight locals (.forallE .anonymous dom body .default) (.app a ae :: rest) then
-        whnfForallGo m unfolded hnd hsub nextEnv body rest
-      else
-        whnfForallGo m unfolded hnd hsub (.binder dom locals locals) body rest
-    | .proj _ :: _ => none
-  | .mdata _ inner => whnfForallGo m unfolded hnd hsub locals inner stack
-  | .app f a => whnfForallGo m unfolded hnd hsub locals f (.app a locals :: stack)
-  | .proj structName idx s =>
-    whnfForallGo m unfolded hnd hsub locals s (.proj (.num structName idx) :: stack)
-  | .letE _ _ val body _ =>
-    whnfForallGo m unfolded hnd hsub (.val val locals locals) body stack
-  | .bvar k =>
-    match hlk : locals.lookup k with
-    | .boundVal v ve =>
-      have hwt : locals.spineWeights[k]? = some (spineWeight ve.spineWeights v) := ValEnv.lookup_val_spineWeight hlk
-      have hlt : spineTotalWeight ve v stack < spineTotalWeight locals (.bvar k) stack := by
-        simp only [spineTotalWeight, spineWeight, hwt]; omega
-      whnfForallGo m unfolded hnd hsub ve v stack
-    | .boundBinder _ _ _ | .freeVar => none
-  | .lam _ dom body _ =>
-    match stack with
-    | .app a ae :: rest =>
-      let nextEnv := ValEnv.val a ae locals
-      if hlt : spineTotalWeight nextEnv body rest < spineTotalWeight locals (.lam .anonymous dom body .default) (.app a ae :: rest) then
-        whnfForallGo m unfolded hnd hsub nextEnv body rest
-      else
-        whnfForallGo m unfolded hnd hsub (.binder dom locals locals) body rest
-    | _ => none
-  | .const nm lvls =>
-    match hfind : m[nm]? with
-    | some (.ctorInfo cv) =>
-      let hsw := splitLeadingApps_spineWeight stack
-      match hsp : splitLeadingApps stack with
-      | (apps, .proj (.num _ idx) :: afterProj) =>
-        match hget : apps[cv.numParams + idx]? with
-        | some (fa, fe) =>
-          have hmem : (fa, fe) ∈ apps := List.mem_of_getElem? hget
-          have hfa : spineWeight fe.spineWeights fa < spineAppsWeight apps := mem_spineAppsWeight_lt hmem
-          have hlt : spineTotalWeight fe fa afterProj < spineTotalWeight locals (.const nm lvls) stack := by
-            rw [hsp] at hsw
-            simp only [spineTotalWeight, spineWeight, spineStackWeight, spineFrameWeight] at hsw ⊢
-            omega
-          whnfForallGo m unfolded hnd hsub fe fa afterProj
-        | none => none
-      | _ => none
-    | some (.defnInfo dv) =>
-      if hnot : nm ∉ unfolded then
-        have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-        have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-        have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
-          match List.mem_cons.mp hn with
-          | .inl h => h ▸ hmem
-          | .inr h => hsub n h
-        whnfForallGo m (nm :: unfolded) hnd' hsub' .nil (dv.value.instantiateLevelParams dv.levelParams lvls) stack
-      else none
-    | _ => none
-  | _ => none
-termination_by (m.size - unfolded.length, spineTotalWeight locals expr stack)
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | exact Prod.Lex.left _ _ (unfold_measure_lt hnd hsub ‹_› ‹_›)
-    | exact Prod.Lex.right _ ‹_›
-    | exact Prod.Lex.right _ (by simp_all [spineTotalWeight, spineWeight, spineStackWeight, spineFrameWeight, ValEnv.spineWeights]; try omega)
+  evalBinderOrConstSort .higherType false m (whnfSpine .higherTypeSort m locals dom [])
 
 private def whnfForall? (m : Std.HashMap Name ConstantInfo) (locals : ValEnv) (e : Expr) :
     Option (Expr × Expr × ValEnv) :=
-  whnfForallGo m [] List.nodup_nil (fun _ h => nomatch h) locals e []
-
-/-- Determine whether `(expr, locals)` applied to `stack` is a `Type`-level type (a data field)
-    rather than a proposition (`Prop`). Instantiates application arguments into polymorphic
-    `forallE` binders via `ValEnv`, so `id String` is classified as `Type` (`true`) while
-    `Function.const String True raw` is classified as `Prop` (`false`). -/
-private def isDataFieldTypeGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m)
-    (locals : ValEnv) (expr : Expr) (stack : List ElimFrame) : Bool :=
-  match expr with
-  | .sort _ => true
-  | .mdata _ inner => isDataFieldTypeGo m unfolded hnd hsub locals inner stack
-  | .app f a => isDataFieldTypeGo m unfolded hnd hsub locals f (.app a locals :: stack)
-  | .proj structName idx s =>
-    isDataFieldTypeGo m unfolded hnd hsub locals s (.proj (.num structName idx) :: stack)
-  | .letE _ _ val body _ =>
-    isDataFieldTypeGo m unfolded hnd hsub (.val val locals locals) body stack
-  | .forallE _ dom body _ =>
-    match stack with
-    | [] => isDataFieldTypeGo m unfolded hnd hsub (.binder dom locals locals) body []
-    | _ => true
-  | .lam _ dom body _ =>
-    match stack with
-    | .app a ae :: rest =>
-      let nextEnv := ValEnv.val a ae locals
-      if hlt : spineTotalWeight nextEnv body rest < spineTotalWeight locals (.lam .anonymous dom body .default) (.app a ae :: rest) then
-        isDataFieldTypeGo m unfolded hnd hsub nextEnv body rest
-      else
-        isDataFieldTypeGo m unfolded hnd hsub (.binder dom locals locals) body rest
-    | _ => true
-  | .bvar k =>
-    match hlk : locals.lookup k with
-    | .boundVal v ve =>
-      have hwt : locals.spineWeights[k]? = some (spineWeight ve.spineWeights v) := ValEnv.lookup_val_spineWeight hlk
-      have hlt : spineTotalWeight ve v stack < spineTotalWeight locals (.bvar k) stack := by
-        simp only [spineTotalWeight, spineWeight, hwt]; omega
-      isDataFieldTypeGo m unfolded hnd hsub ve v stack
-    | .boundBinder ty te _ =>
-      match splitLeadingApps stack with
-      | (_, .proj (.num structName idx) :: afterProj) =>
-        match structFieldType? m structName idx with
-        | some fty => isTypeSortInEnv m .nil fty afterProj
-        | none => true
-      | _ => isTypeSortInEnv m te ty stack
-    | .freeVar => true
-  | .const nm lvls =>
-    let hsw := splitLeadingApps_spineWeight stack
-    match hsp : splitLeadingApps stack with
-    | (apps, .proj (.num structName idx) :: afterProj) =>
-      match hfind : m[nm]? with
-      | some (.ctorInfo cv) =>
-        match hget : apps[cv.numParams + idx]? with
-        | some (fa, fe) =>
-          have hmem : (fa, fe) ∈ apps := List.mem_of_getElem? hget
-          have hfa : spineWeight fe.spineWeights fa < spineAppsWeight apps := mem_spineAppsWeight_lt hmem
-          have hlt : spineTotalWeight fe fa afterProj < spineTotalWeight locals (.const nm lvls) stack := by
-            rw [hsp] at hsw
-            simp only [spineTotalWeight, spineWeight, spineStackWeight, spineFrameWeight] at hsw ⊢
-            omega
-          isDataFieldTypeGo m unfolded hnd hsub fe fa afterProj
-        | none => true
-      | some (.defnInfo dv) =>
-        if hnot : nm ∉ unfolded then
-          have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-          have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-          have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
-            match List.mem_cons.mp hn with
-            | .inl h => h ▸ hmem
-            | .inr h => hsub n h
-          isDataFieldTypeGo m (nm :: unfolded) hnd' hsub' .nil
-            (dv.value.instantiateLevelParams dv.levelParams lvls) stack
-        else true
-      | _ =>
-        match structFieldType? m structName idx with
-        | some fty => isTypeSortInEnv m .nil fty afterProj
-        | none => true
-    | (_, _) =>
-      match m[nm]? with
-      | some ci => isTypeSortInEnv m .nil (ci.instantiateTypeLevelParams lvls) stack
-      | none => true
-  | _ => true
-termination_by (m.size - unfolded.length, spineTotalWeight locals expr stack)
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | exact Prod.Lex.left _ _ (unfold_measure_lt hnd hsub ‹_› ‹_›)
-    | exact Prod.Lex.right _ ‹_›
-    | exact Prod.Lex.right _ (by simp_all [spineTotalWeight, spineWeight, spineStackWeight, spineFrameWeight, ValEnv.spineWeights]; try omega)
+  match whnfSpine .findForall m locals e [] with
+  | .forallE dom body env => some (dom, body, env)
+  | _ => none
 
 private def isDataFieldTypeInEnv (m : Std.HashMap Name ConstantInfo) (locals : ValEnv) (e : Expr) : Bool :=
-  isDataFieldTypeGo m [] List.nodup_nil (fun _ h => nomatch h) locals e []
+  evalBinderOrConstSort .nonPropSort true m (whnfSpine .dataFieldType m locals e [])
 
 private def isDataFieldType (m : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
   isDataFieldTypeInEnv m .nil e
@@ -2394,7 +2120,7 @@ termination_by (m.size - unfolded.length, totalWeight locals expr stack)
 decreasing_by
   all_goals simp_wf
   all_goals first
-    | exact Prod.Lex.left _ _ (unfold_measure_lt hnd hsub ‹_› ‹_›)
+    | exact Prod.Lex.left _ _ (visitedCardMeasure_lt m unfolded nm hnd hsub ‹_› ‹_›)
     | exact Prod.Lex.right _ ‹_›
     | exact Prod.Lex.right _ (by simp_all [totalWeight, exprWeight, stackWeight, frameWeight, ValEnv.weights]; try omega)
 
@@ -2504,24 +2230,24 @@ private def reducePropGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Na
     let body' := reducePropGo m unfolded hnd hsub (outDepth + 1) (.binder dom locals locals) body []
     applyMaterializedStack outDepth (.forallE n dom' body' bi) stack
   | .const nm lvls =>
+    let fallback := applyMaterializedStack outDepth (.const nm lvls) stack
     if isProtectedPropHead nm then
       match stack with
       | [.app p pe] =>
         if nm == ``Not || nm == ``Bool.not then
           .app (.const nm lvls) (reducePropGo m unfolded hnd hsub outDepth pe p [])
-        else
-          applyMaterializedStack outDepth (.const nm lvls) stack
+        else fallback
       | [.app p pe, .app q qe] =>
         if nm == ``And || nm == ``Or || nm == ``Iff || nm == ``Bool.and || nm == ``Bool.or then
-          let p' := reducePropGo m unfolded hnd hsub outDepth pe p []
-          let q' := reducePropGo m unfolded hnd hsub outDepth qe q []
-          .app (.app (.const nm lvls) p') q'
+          .app (.app (.const nm lvls) (reducePropGo m unfolded hnd hsub outDepth pe p []))
+            (reducePropGo m unfolded hnd hsub outDepth qe q [])
         else if nm == ``Exists then
           let ty' := materializeExpr outDepth pe p
           match hq : q with
           | .lam n dom body bi =>
-            let body' := reducePropGo m unfolded hnd hsub (outDepth + 1) (.binder dom qe qe) body []
-            .app (.app (.const nm lvls) ty') (.lam n (materializeExpr outDepth qe dom) body' bi)
+            .app (.app (.const nm lvls) ty')
+              (.lam n (materializeExpr outDepth qe dom)
+                (reducePropGo m unfolded hnd hsub (outDepth + 1) (.binder dom qe qe) body []) bi)
           | _ =>
             let body' :=
               if hlt : totalWeight qe q [.app (.bvar 0) (.binder p pe qe)] <
@@ -2531,20 +2257,16 @@ private def reducePropGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Na
                 .app (materializeExpr (outDepth + 1) qe q) (.bvar 0)
             .app (.app (.const nm lvls) ty') (.lam .anonymous ty' body' .default)
         else if nm == ``decide then
-          let p' := reducePropGo m unfolded hnd hsub outDepth pe p []
-          .app (.app (.const nm lvls) p') (materializeExpr outDepth qe q)
-        else
-          applyMaterializedStack outDepth (.const nm lvls) stack
+          .app (.app (.const nm lvls) (reducePropGo m unfolded hnd hsub outDepth pe p []))
+            (materializeExpr outDepth qe q)
+        else fallback
       | [.app ty tye, .app lhs lhse, .app rhs rhse] =>
         if nm == ``Eq || nm == ``Ne then
-          let ty' := materializeExpr outDepth tye ty
-          let lhs' := reducePropGo m unfolded hnd hsub outDepth lhse lhs []
-          let rhs' := reducePropGo m unfolded hnd hsub outDepth rhse rhs []
-          .app (.app (.app (.const nm lvls) ty') lhs') rhs'
-        else
-          applyMaterializedStack outDepth (.const nm lvls) stack
-      | _ =>
-        applyMaterializedStack outDepth (.const nm lvls) stack
+          .app (.app (.app (.const nm lvls) (materializeExpr outDepth tye ty))
+            (reducePropGo m unfolded hnd hsub outDepth lhse lhs []))
+            (reducePropGo m unfolded hnd hsub outDepth rhse rhs [])
+        else fallback
+      | _ => fallback
     else
       match hfind : m[nm]? with
       | some (.ctorInfo cv) =>
@@ -2560,8 +2282,8 @@ private def reducePropGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Na
               simp only [totalWeight, exprWeight, stackWeight, frameWeight] at hsw ⊢
               omega
             reducePropGo m unfolded hnd hsub outDepth fe fa afterProj
-          | none => applyMaterializedStack outDepth (.const nm lvls) stack
-        | _ => applyMaterializedStack outDepth (.const nm lvls) stack
+          | none => fallback
+        | _ => fallback
       | some (.defnInfo dv) =>
         if hnot : nm ∉ unfolded then
           have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
@@ -2571,16 +2293,15 @@ private def reducePropGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Na
             | .inl h => h ▸ hmem
             | .inr h => hsub n h
           reducePropGo m (nm :: unfolded) hnd' hsub' outDepth .nil dv.value stack
-        else
-          applyMaterializedStack outDepth (.const nm lvls) stack
-      | _ => applyMaterializedStack outDepth (.const nm lvls) stack
+        else fallback
+      | _ => fallback
   | other =>
     applyMaterializedStack outDepth (materializeExpr outDepth locals other) stack
 termination_by (m.size - unfolded.length, totalWeight locals expr stack)
 decreasing_by
   all_goals simp_wf
   all_goals first
-    | exact Prod.Lex.left _ _ (unfold_measure_lt hnd hsub ‹_› ‹_›)
+    | exact Prod.Lex.left _ _ (visitedCardMeasure_lt m unfolded nm hnd hsub ‹_› ‹_›)
     | exact Prod.Lex.right _ ‹_›
     | exact Prod.Lex.right _ (by simp_all [totalWeight, exprWeight, stackWeight, frameWeight, ValEnv.weights]; try omega)
 
@@ -2653,10 +2374,6 @@ private def isBoolFalseConst : Expr → Bool
   | .mdata _ b => isBoolFalseConst b
   | .const nm _ => nm == ``Bool.false
   | _ => false
-
-private def peelMData : Expr → Expr
-  | .mdata _ inner => peelMData inner
-  | e => e
 
 private def isBoundVarAt (depth : Nat) (e : Expr) : Bool :=
   match peelMData e with
@@ -2902,31 +2619,16 @@ private def checkInductiveTypeDiscipline (env : Environment)
 
 /-! #### Visit-once constant walks -/
 
-/-- Visit-once multi-source traversal of the constants of `env`. `marked` constants count as already
-    visited (their own checks ran elsewhere); `seeds` are visited first. `visit payload cur info`
-    returns the violations at `cur` and the constants to descend into. Every constant is visited at
-    most once, so `|constants| + |marked| + |seeds| + 1` visits are exact; the final arm cannot be
-    reached and fails closed. -/
+/-- Visit-once multi-source traversal of the constants of `env` via `KernelEnv.walkConstGraph`.
+    `marked` constants count as already visited; `seeds` are visited once each; terminates
+    structurally on `(constMap.size - visited.length, queue.length)` with zero fuel. -/
 private def walkConstants {α : Type} (env : Environment) (marked seeds : List (Name × α))
-    (visit : α → Name → Option ConstantInfo → List ViolationKind × List Name)
-    (exhausted : α → Name → ViolationKind) : List ViolationKind :=
-  let fuel := constantCount env + marked.length + seeds.length + 1
-  let seen0 := marked.foldl (fun s (n, _) => s.insert n) ({} : Std.HashSet Name)
-  let (seen1, queue0) :=
-    seeds.foldl (init := (seen0, ([] : List (Name × α)))) fun (s, q) (n, a) =>
-      if s.contains n then (s, q) else (s.insert n, (n, a) :: q)
-  let rec go (rem : Nat) (seen : Std.HashSet Name) (viols : List ViolationKind) :
-      List (Name × α) → List ViolationKind
-    | [] => viols
-    | (cur, a) :: queue =>
-      match rem with
-      | 0 => exhausted a cur :: viols
-      | r + 1 =>
-        let (vs, next) := visit a cur (env.find? cur)
-        let (seen', queue') := next.foldl (init := (seen, queue)) fun (s, q) c =>
-          if s.contains c then (s, q) else (s.insert c, (c, a) :: q)
-        go r seen' (vs ++ viols) queue'
-  go fuel seen1 [] queue0
+    (visit : α → Name → Option ConstantInfo → List ViolationKind × List Name) :
+    List ViolationKind :=
+  let markedSet := marked.foldl (fun s (n, _) => s.insert n) ({} : Std.HashSet Name)
+  walkConstGraph (envConstMap env) markedSet seeds [] fun a cur info? viols =>
+    let (vs, next) := visit a cur info?
+    .cont (vs ++ viols) next
 
 /-- Non-standard axioms, `sorryAx` (direct or inherited through ANY imported non-sysroot module),
     and unresolved constants reachable from `roots`, attributed to their root.
@@ -2953,8 +2655,7 @@ private def checkReachableAxiomsBatch (env : Environment) (roots : List Name)
         ([], [])
       else
         ([], usedConstants ci)
-  walkConstants env [] (roots.map fun r => (r, r)) visit fun root cur =>
-    mkViol .unresolvedConstant root.toString s!"axiom traversal exceeded environment size at '{cur}'"
+  walkConstants env [] (roots.map fun r => (r, r)) visit
 
 /-! ### `@[csimp]` and compiler macro/elaborator extensions (`.olean` module entries) -/
 
@@ -3055,93 +2756,336 @@ private def compilerExtViolationsInModules (env : Environment) (mods : Std.HashS
   checkInitAttr "@[init]" Lean.regularInitAttr ++
   checkInitAttr "@[builtin_init]" Lean.builtinInitAttr
 
-private def returnTypeOf : Expr → Expr
-  | .mdata _ inner => returnTypeOf inner
-  | .forallE _ _ body _ => returnTypeOf body
-  | e => e
+private def isSortExprLocal : Expr → Bool
+  | .sort _ => true
+  | .mdata _ b => isSortExprLocal b
+  | _ => false
 
-/-- Unfold type aliases (`.defnInfo` with zero or more applied args) at the head of a parameter
-    type, terminating on `m.size - unfolded.length`. -/
-private def unfoldTypeHeadGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m) (e : Expr) : Expr :=
-  let e' := peelMData e
-  match e'.getAppFn with
-  | .const nm lvls =>
-    match hfind : m[nm]? with
-    | some (.defnInfo dv) =>
-      if hnot : nm ∉ unfolded then
-        have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-        have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-        have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
-          match List.mem_cons.mp hn with
-          | .inl h => h ▸ hmem
-          | .inr h => hsub n h
-        let body := dv.value.instantiateLevelParams dv.levelParams lvls
-        let reduced := e'.getAppArgs.foldl (init := body) fun fn arg =>
-          match peelMData fn with
-          | .lam _ _ b _ => b.instantiate1 arg
-          | other => .app other arg
-        unfoldTypeHeadGo m (nm :: unfolded) hnd' hsub' reduced
-      else e'
-    | _ => e'
-  | _ => e'
-termination_by m.size - unfolded.length
-decreasing_by
-  simp_wf
-  exact unfold_measure_lt hnd hsub ‹_› ‹_›
+private def isStructureDefaultFn (env : Environment) (nm : Name) : Bool :=
+  match nm with
+  | .str (.str structNm fieldStr) _ =>
+    Lean.getDefaultFnForField? env structNm (.mkSimple fieldStr) == some nm
+  | _ => false
 
-private def unfoldTypeHead (m : Std.HashMap Name ConstantInfo) (e : Expr) : Expr :=
-  unfoldTypeHeadGo m [] List.nodup_nil (fun _ h => nomatch h) e
+private def parentConst? (env : Environment) (nm : Name) : Option (Name × ConstantInfo) :=
+  let p := nm.getPrefix
+  match env.find? p with
+  | some ci => some (p, ci)
+  | none =>
+    match Lean.privateToUserName? nm with
+    | some u =>
+      let up := u.getPrefix
+      (env.find? up).map (up, ·)
+    | none => none
 
-private def isNumberedSuffixOf (pfx s : String) : Bool :=
-  if s.startsWith pfx then
-    let rest := (s.drop pfx.length).toString
-    !rest.isEmpty && rest.toList.all Char.isDigit
-  else false
+/-- True iff `ty` is a motive-polymorphic eliminator/induction type:
+    `∀ ... (motive : ... → Sort u) ..., motive ...` where the return head is a `.bvar`
+    pointing to a `Sort`-returning binder. -/
+private def isMotiveEliminatorType (ty : Expr) : Bool :=
+  let rec collect (depth : Nat) (motiveBinders : List Nat) : Expr → Bool
+    | .mdata _ b => collect depth motiveBinders b
+    | .forallE _ dom body _ =>
+      let isMotiveDom := isSortExprLocal (returnTypeOf dom)
+      let mb' := if isMotiveDom then depth :: motiveBinders else motiveBinders
+      collect (depth + 1) mb' body
+    | ret =>
+      match ret.getAppFn with
+      | .bvar idx =>
+        if idx < depth then
+          let binderPos := depth - 1 - idx
+          motiveBinders.contains binderPos
+        else false
+      | _ => false
+  collect 0 [] ty
 
-private def trampolineAuxExactComponents : List String :=
-  ["eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases", "below", "ibelow",
-   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "ctorIdx",
-   "toCtorIdx", "ctorElim", "ctorElimType", "mutual", "unary", "redArg", "boxed"]
+private def isMotiveOverInductive (indName : Name) (ty : Expr) : Bool :=
+  let rec go : Expr → Bool
+    | .mdata _ b => go b
+    | .forallE _ dom body _ =>
+      let takesInd := match dom with
+        | .forallE _ d _ _ => isSortExprLocal (returnTypeOf dom) && d.getAppFn.isConstOf indName
+        | _ => false
+      takesInd || go body
+    | _ => false
+  go ty
 
-private def isTrampolineAuxComponent (c : String) : Bool :=
-  c.startsWith "_" || c.endsWith "ctorIdx" ||
-  isNumberedSuffixOf "eq_" c || isNumberedSuffixOf "proof_" c || isNumberedSuffixOf "match_" c ||
-  isNumberedSuffixOf "sizeOf_" c || isNumberedSuffixOf "brecOn_" c || isNumberedSuffixOf "below_" c ||
-  isNumberedSuffixOf "binductionOn_" c || isNumberedSuffixOf "ibelow_" c ||
-  trampolineAuxExactComponents.contains c
+/-- True iff `val` (after `stripLams`) is Lean's kernel-synthesized `ctorIdx` body for
+    `indName`: raw kernel `Expr.lit (.natVal 0)` for a 1-ctor inductive, or `indName.casesOn`
+    with raw kernel `Expr.lit (.natVal i)` branches in exact constructor order. -/
+private def isSynthesizedCtorIdxBody (env : Environment) (indName : Name)
+    (iv : InductiveVal) (val : Expr) : Bool :=
+  let body := stripLams val
+  match iv.ctors with
+  | [_] =>
+    match body with
+    | .lit (.natVal 0) => true
+    | _ => false
+  | _ =>
+    match body.getAppFn with
+    | .const h _ =>
+      if Lean.isAuxRecursor env h && h.getPrefix == indName then
+        let args := body.getAppArgs.toList
+        let branches := args.drop (iv.numParams + 1 + iv.numIndices + 1)
+        branches.length == iv.ctors.length &&
+        branches.zipIdx.all fun (b, i) =>
+          match stripLams b with
+          | .lit (.natVal k) => k == i
+          | _ => false
+      else false
+    | _ => false
 
-private def hasTrampolineAuxComponent : Name → Bool
-  | .anonymous => false
-  | .num _ _ => true
-  | .str p s => isTrampolineAuxComponent s || hasTrampolineAuxComponent p
+private def isEnumInductive (env : Environment) (iv : InductiveVal) : Bool :=
+  iv.numParams == 0 && iv.numIndices == 0 && !iv.ctors.isEmpty &&
+  iv.ctors.all fun c =>
+    match env.find? c with
+    | some (.ctorInfo cv) => cv.numFields == 0
+    | _ => false
 
-private def isMatchAuxDecl (env : Environment) (nm : Name) : Bool :=
-  match env.getModuleIdxFor? nm with
-  | some modIdx =>
-    (Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).any (·.name == nm)
+/-- True iff `val` is Lean's synthesized enum `ofNat` body (`cond` tree over `Nat.ble` selecting
+    constructors of `indName`, or the sole constructor of a 1-ctor enum). -/
+private def isSynthesizedEnumOfNatBody (indName : Name) (iv : InductiveVal) (val : Expr) : Bool :=
+  let rec checkCond : Expr → Bool
+    | .mdata _ b => checkCond b
+    | .const c _ => iv.ctors.contains c
+    | .app (.app (.app (.app (.const h _) ty) test) tBranch) fBranch =>
+      h == ``cond &&
+      ty.isConstOf indName &&
+      test.getAppFn.isConstOf ``Nat.ble &&
+      checkCond tBranch &&
+      checkCond fBranch
+    | _ => false
+  checkCond (stripLams val)
+
+private def isRecInfoOf (env : Environment) (indName : Name) (nm : Name) : Bool :=
+  match env.find? nm with
+  | some (.recInfo rv) => rv.all.contains indName
+  | _ => false
+
+/-- True iff `nm` is referenced by a `SizeOf indName` instance in `indName`'s `.olean`
+    `instanceExtension` entries (directly or through a 1-hop helper under `indName`). -/
+private def isReferencedBySizeOfInstance (env : Environment) (indName : Name) (nm : Name) : Bool :=
+  match env.getModuleIdxFor? indName with
   | none => false
+  | some modIdx =>
+    (Lean.Meta.instanceExtension.ext.getModuleEntries env modIdx).any fun se =>
+      let entry := match se with | .global e => e | .scoped _ e => e
+      match entry.globalName? with
+      | none => false
+      | some instNm =>
+        match env.find? instNm with
+        | some (.defnInfo idv) =>
+          let ret := returnTypeOf idv.type
+          let isSizeOfInd :=
+            ret.getAppFn.isConstOf ``SizeOf &&
+            (match ret.getAppArgs.toList with
+             | [arg] => arg.getAppFn.isConstOf indName
+             | _ => false)
+          if !isSizeOfInd then false
+          else
+            let used := idv.value.getUsedConstantsAsSet
+            used.contains nm ||
+            used.any fun h =>
+              h.getPrefix == indName &&
+              match env.find? h with
+              | some (.defnInfo hdv) => hdv.value.getUsedConstantsAsSet.contains nm
+              | _ => false
+        | _ => false
+
+/-- True iff `indName`'s module declares a synthesized equation theorem equating `nm` to
+    `SizeOf.sizeOf` (covers nested inductive `_sizeOf_2`). -/
+private def isReferencedBySizeOfEqThm (env : Environment) (indName : Name) (nm : Name) : Bool :=
+  match env.getModuleIdxFor? indName with
+  | none => false
+  | some modIdx =>
+    match env.header.moduleData[modIdx]? with
+    | none => false
+    | some md =>
+      (md.constNames.zip md.constants).any fun (cn, cci) =>
+        cn.getPrefix == indName &&
+        match cci with
+        | .thmInfo tv =>
+          let concl := returnTypeOf tv.type
+          match concl.getAppFn, concl.getAppArgs.toList with
+          | .const ``Eq _, [_, lhs, rhs] =>
+            lhs.getAppFn.isConstOf nm && rhs.getAppFn.isConstOf ``SizeOf.sizeOf
+          | _, _ => false
+        | _ => false
+
+/-- True iff `nm` is referenced by a `Lean.isNoConfusion` declaration under `indName`. -/
+private def isReferencedByNoConfusion (env : Environment) (indName : Name) (nm : Name) : Bool :=
+  match env.getModuleIdxFor? indName with
+  | none => false
+  | some modIdx =>
+    match env.header.moduleData[modIdx]? with
+    | none => false
+    | some md =>
+      (md.constNames.zip md.constants).any fun (cn, cci) =>
+        cn.getPrefix == indName && Lean.isNoConfusion env cn &&
+        cci.getUsedConstantsAsSet.contains nm
+
+private def isEqConclusionWithLhsHead (pred : Name → Bool) (ty : Expr) : Bool :=
+  let concl := returnTypeOf ty
+  match concl.getAppFn, concl.getAppArgs.toList with
+  | .const ``Eq _, [_, lhs, _] =>
+    match lhs.getAppFn with
+    | .const h _ => pred h
+    | _ => false
+  | _, _ => false
+
+private def isReferencedBySiblingUnderParent (env : Environment) (parentName : Name) (nm : Name) : Bool :=
+  let uParent := userName parentName
+  match env.getModuleIdxFor? nm with
+  | none => false
+  | some modIdx =>
+    match env.header.moduleData[modIdx]? with
+    | none => false
+    | some md =>
+      (md.constNames.zip md.constants).any fun (cn, cci) =>
+        cn != nm &&
+        (cn == parentName || cn.getPrefix == parentName || (userName cn).getPrefix == uParent) &&
+        cci.getUsedConstantsAsSet.contains nm
+
+private def hasBinderMacroScopes : Expr → Bool
+  | .forallE n d b _ => n.hasMacroScopes || hasBinderMacroScopes d || hasBinderMacroScopes b
+  | .lam n d b _ => n.hasMacroScopes || hasBinderMacroScopes d || hasBinderMacroScopes b
+  | .letE n t v b _ => n.hasMacroScopes || hasBinderMacroScopes t || hasBinderMacroScopes v || hasBinderMacroScopes b
+  | .app f a => hasBinderMacroScopes f || hasBinderMacroScopes a
+  | .mdata _ b => hasBinderMacroScopes b
+  | .proj _ _ b => hasBinderMacroScopes b
+  | _ => false
+
+private def isWellFoundedRecursiveDef (env : Environment) (pdv : DefinitionVal) : Bool :=
+  pdv.value.getUsedConstants.any fun c =>
+    c == ``WellFounded.fix || c == ``WellFounded.Nat.fix ||
+    match env.find? c with
+    | some (.defnInfo cdv) =>
+      cdv.value.getUsedConstants.any fun d =>
+        d == ``WellFounded.fix || d == ``WellFounded.Nat.fix
+    | _ => false
+
+private def isTerminationOrderConclusion (ty : Expr) : Bool :=
+  match (returnTypeOf ty).getAppFn with
+  | .const h _ =>
+    h == ``LT.lt || h == ``LE.le || h == ``Nat.lt || h == ``Nat.le ||
+    h == ``Prod.Lex || h == ``InvImage || h == ``WellFounded
+  | _ => false
+
+/-- Single authoritative structural classifier for Lean 4 compiler- and kernel-synthesized
+    auxiliary declarations. Uses ZERO string-suffix or component-name skip lists and is
+    strictly `loadExts := false`-safe (inspects only `env.constants`, `env.header`,
+    `env.getModuleIdxFor?`, and `.olean` module entries).
+
+    Adversarial user declarations bearing auxiliary-looking names (e.g. `Fake.eq_1`,
+    `Fake.match_1`, `Fake.ctorIdx`, `Fake._proof_1`) return `false` unless anchored to a
+    genuine kernel/extension declaration and matching its exact structural shape. -/
+def isStructuralAuxDecl (env : Environment) (nm : Name) : Bool :=
+  match env.find? nm with
+  | none => false
+  | some ci =>
+    match ci with
+    | .ctorInfo _ | .recInfo _ | .quotInfo _ => true
+    | _ =>
+      if nm.hasMacroScopes ||
+         Lean.isAuxRecursor env nm ||
+         Lean.isNoConfusion env nm ||
+         env.isProjectionFn nm ||
+         isMatchAuxDecl env nm ||
+         isCompilerSafeRecAux env nm ||
+         isStructureDefaultFn env nm then
+        true
+      else
+        match parentConst? env nm with
+        | none => false
+        | some (p, pci) =>
+          if Lean.isAuxRecursor env p || Lean.isNoConfusion env p || isMatchAuxDecl env p then
+            match ci with
+            | .thmInfo tv =>
+              tv.type.getUsedConstants.contains p || pci.getUsedConstantsAsSet.contains nm
+            | .defnInfo dv =>
+              pci.getUsedConstantsAsSet.contains nm ||
+              (isMatchAuxDecl env p && isMotiveEliminatorType dv.type)
+            | _ => false
+          else
+            match pci, ci with
+            | .ctorInfo _, .defnInfo dv =>
+              (stripLams dv.value).getAppFn.isConstOf p
+            | .ctorInfo _, .thmInfo tv =>
+              tv.type.getUsedConstants.contains p
+            | .inductInfo iv, .defnInfo dv =>
+              let ret := returnTypeOf dv.type
+              let bodyHead := (stripLams dv.value).getAppFn
+              if ret.getAppFn.isConstOf ``SizeOf && bodyHead.isConstOf ``SizeOf.mk then true
+              else if ret.isConstOf ``Nat &&
+                (match bodyHead with | .const h _ => isRecInfoOf env p h | _ => false) &&
+                (isReferencedBySizeOfInstance env p nm || isReferencedBySizeOfEqThm env p nm) then true
+              else if ret.isConstOf ``Nat && isSynthesizedCtorIdxBody env p iv dv.value then true
+              else if isSortExprLocal ret && (
+                bodyHead.isConstOf `noConfusionTypeEnum ||
+                (match bodyHead with | .const h _ => Lean.isAuxRecursor env h && h.getPrefix == p | _ => false) ||
+                isMotiveOverInductive p dv.type ||
+                isReferencedByNoConfusion env p nm
+              ) then true
+              else if isEnumInductive env iv &&
+                (match dv.type with | .forallE _ (.const ``Nat _) (.const r _) _ => r == p | _ => false) &&
+                isSynthesizedEnumOfNatBody p iv dv.value then true
+              else false
+            | .inductInfo iv, .thmInfo tv =>
+              isEqConclusionWithLhsHead (fun h =>
+                h.getPrefix == p &&
+                match env.find? h with
+                | some (.defnInfo hdv) =>
+                  let hret := returnTypeOf hdv.type
+                  let hbody := (stripLams hdv.value).getAppFn
+                  (isEnumInductive env iv && isSynthesizedEnumOfNatBody p iv hdv.value) ||
+                  (hret.isConstOf ``Nat && (match hbody with | .const bh _ => isRecInfoOf env p bh | _ => false))
+                | _ => false) tv.type
+            | .defnInfo pdv, .defnInfo dv =>
+              let parentUsesChild := pci.getUsedConstantsAsSet.contains nm
+              let ret := returnTypeOf dv.type
+              let bodyHead := (stripLams dv.value).getAppFn
+              if isMotiveEliminatorType dv.type &&
+                 (match bodyHead with
+                  | .const h _ =>
+                    Lean.isAuxRecursor env h ||
+                    (match env.find? h with | some (.recInfo _) => true | _ => false)
+                  | _ => false) then true
+              else if parentUsesChild then
+                if ret.getAppFn.isConstOf ``Lean.Syntax then true
+                else if bodyHead.isConstOf ``WellFounded.fix || bodyHead.isConstOf ``WellFounded.Nat.fix then true
+                else if pdv.value.getUsedConstants.any (fun c => Lean.isAuxRecursor env c) &&
+                  dv.type.getUsedConstants.any (fun c => Lean.isAuxRecursor env c) then true
+                else false
+              else
+                dv.type.eqv pdv.type &&
+                pdv.value.getUsedConstants.any (fun c =>
+                  Lean.isAuxRecursor env c || c == ``WellFounded.fix || c == ``WellFounded.Nat.fix) &&
+                (dv.value.getUsedConstants.contains p ||
+                 pdv.value.getUsedConstants.any fun c =>
+                   c.getPrefix == p &&
+                   match env.find? c with
+                   | some (.defnInfo hdv) =>
+                     dv.value.getUsedConstants.any fun d =>
+                       d != p && hdv.value.getUsedConstantsAsSet.contains d &&
+                       env.getModuleIdxFor? d == env.getModuleIdxFor? p
+                   | _ => false)
+            | .defnInfo pdv, .thmInfo tv =>
+              if isEqConclusionWithLhsHead (· == p) tv.type then true
+              else if isMotiveEliminatorType tv.type && tv.type.getUsedConstants.contains p then true
+              else if pci.getUsedConstantsAsSet.contains nm then true
+              else if isReferencedBySiblingUnderParent env p nm then true
+              else if hasBinderMacroScopes tv.type then true
+              else isWellFoundedRecursiveDef env pdv && isTerminationOrderConclusion tv.type
+            | .thmInfo ptv, .defnInfo dv =>
+              let parentUsesChild := pci.getUsedConstantsAsSet.contains nm
+              let ret := returnTypeOf dv.type
+              parentUsesChild &&
+              (ret.getAppFn.isConstOf ``Lean.Syntax ||
+               (ptv.value.getUsedConstants.any (fun c => Lean.isAuxRecursor env c) &&
+                dv.type.getUsedConstants.any (fun c => Lean.isAuxRecursor env c)))
+            | .thmInfo _, .thmInfo _ => true
+            | _, _ => false
 
 /-! #### Structural Kernel-Anchored `CoreObligation` Certificate Verification -/
-
-/-- Closed architectural class of pure-core proof obligation certificate archetypes.
-    Matched structurally across ANY repository/namespace (never hardwired to one repo). -/
-inductive CoreObligationArchetype where
-  | strictDecoder
-  | exactLookup
-  | failClosedMachine
-  | soundChecker
-  deriving Repr, BEq, DecidableEq
-
-private def coreObligationArchetypeOfName? (n : Name) : Option CoreObligationArchetype :=
-  match n with
-  | .str _ last =>
-    if last.endsWith "StrictDecoderCert" then some .strictDecoder
-    else if last.endsWith "ExactLookupCert" then some .exactLookup
-    else if last.endsWith "FailClosedMachineCert" then some .failClosedMachine
-    else if last.endsWith "SoundCheckerCert" then some .soundChecker
-    else none
-  | _ => none
 
 private def isPropReturnType (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
   match peelMData (unfoldTypeHead constMap (returnTypeOf e)) with
@@ -3217,14 +3161,23 @@ private def isNonTrivialSpecPredicate (constMap : Std.HashMap Name ConstantInfo)
         | _ => true
       | _ => true
 
-/-- Structurally validate that `certName` is a non-recursive, single-constructor `Prop` structure
-    matching one of the four `CoreObligation` archetypes with non-trivial `Prop` proof fields that
-    genuinely reference the target parameter(s) (and `Spec`/`ValidOut` predicate where applicable).
+/-- Structurally classify ANY non-recursive, single-constructor `Prop` structure purely by its
+    elaborated parameter telescope and non-trivial `Prop` proof fields (ZERO dependency on the
+    structure's name or suffix).
+    Recognizes all four pure-core obligation certificate shapes:
+    - Spec-predicate checker (`SoundChecker`): `nParams ≥ 3`, `ntFields ≥ 1`, data-fn target
+      at `nParams - 2`, `Prop` predicate at `nParams - 1`, both genuinely referenced.
+    - Spec-predicate machine (`FailClosedMachine`): `nParams ≥ 2`, `ntFields ≥ 1`, data target
+      at `nParams - 2`, `Prop` predicate at `nParams - 1`, both genuinely referenced.
+    - Paired codec (`StrictDecoder`): `nParams ≥ 3`, `ntFields ≥ 2`, data-fn targets at
+      `nParams - 2` and `nParams - 1`, both genuinely referenced.
+    - Exact table lookup (`ExactLookup`): `nParams ≥ 3`, `ntFields ≥ 2`, data table at
+      `nParams - 2`, data-fn lookup at `nParams - 1`, both genuinely referenced.
     Returns `(numParams, targetParamIndices, specParamIdxAndDom?)` on success. -/
-private def validCoreObligationCertStruct (constMap : Std.HashMap Name ConstantInfo)
+private def classifyCoreObligationCert? (constMap : Std.HashMap Name ConstantInfo)
     (certName : Name) : Option (Nat × List Nat × Option (Nat × Expr)) :=
-  match coreObligationArchetypeOfName? certName, constMap[certName]? with
-  | some arch, some (.inductInfo indVal) =>
+  match constMap[certName]? with
+  | some (.inductInfo indVal) =>
     if indVal.isRec || indVal.numIndices != 0 || !isPropReturnType constMap indVal.type then
       none
     else
@@ -3252,38 +3205,30 @@ private def validCoreObligationCertStruct (constMap : Std.HashMap Name ConstantI
               match paramDoms[k]? with
               | some (dom, _) => if isPropPredicateType constMap dom then some dom else none
               | none => none
-            match arch with
-            | .strictDecoder =>
+            match paramDomPropPred? (nParams - 1) with
+            | some specDom =>
+              if nParams ≥ 3 && ntFields.length ≥ 1 &&
+                 paramDomIsDataFn (nParams - 2) &&
+                 paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
+                some (nParams, [nParams - 2], some (nParams - 1, specDom))
+              else if nParams ≥ 2 && ntFields.length ≥ 1 &&
+                 paramDomIsData (nParams - 2) &&
+                 paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
+                some (nParams, [nParams - 2], some (nParams - 1, specDom))
+              else none
+            | none =>
               if nParams ≥ 3 && ntFields.length ≥ 2 &&
                  paramDomIsDataFn (nParams - 2) && paramDomIsDataFn (nParams - 1) &&
                  paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
                 some (nParams, [nParams - 2, nParams - 1], none)
-              else none
-            | .exactLookup =>
-              if nParams ≥ 3 && ntFields.length ≥ 2 &&
-                 paramDomIsDataFn (nParams - 1) &&
+              else if nParams ≥ 3 && ntFields.length ≥ 2 &&
+                 paramDomIsData (nParams - 2) && paramDomIsDataFn (nParams - 1) &&
                  paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
                 some (nParams, [nParams - 1], none)
               else none
-            | .failClosedMachine =>
-              if nParams ≥ 2 && ntFields.length ≥ 1 &&
-                 paramDomIsData (nParams - 2) &&
-                 paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
-                match paramDomPropPred? (nParams - 1) with
-                | some specDom => some (nParams, [nParams - 2], some (nParams - 1, specDom))
-                | none => none
-              else none
-            | .soundChecker =>
-              if nParams ≥ 3 && ntFields.length ≥ 1 &&
-                 paramDomIsDataFn (nParams - 2) &&
-                 paramReferenced (nParams - 2) && paramReferenced (nParams - 1) then
-                match paramDomPropPred? (nParams - 1) with
-                | some specDom => some (nParams, [nParams - 2], some (nParams - 1, specDom))
-                | none => none
-              else none
         | _ => none
       | _ => none
-  | _, _ => none
+  | _ => none
 
 /-- Peel leading universally-quantified data binders of a candidate certificate theorem.
     Refuses any `Prop` hypothesis binder (so conditional lemmas like `(h : False) → Cert ...` or
@@ -3330,32 +3275,25 @@ private def allBindersUsedInTargets (numBinders : Nat) (targetArgs : List Expr) 
     in `domainSet` reached in the proof) on success, or `none` (fail closed) on any violation. -/
 private def theoremStandardAxiomProofCone? (env : Environment) (domainSet : Std.HashSet String)
     (thmName : Name) : Option (Std.HashSet Name) :=
-  let fuel := constantCount env + 2
-  let rec go (rem : Nat) (seen : Std.HashSet Name) (thms : Std.HashSet Name) :
-      List Name → Option (Std.HashSet Name)
-    | [] => some thms
-    | cur :: queue =>
-      match rem with
-      | 0 => none
-      | r + 1 =>
-        match env.find? cur with
-        | none => none
+  walkConstGraph (envConstMap env) {} [(thmName, ())] (some ({} : Std.HashSet Name))
+    fun _ cur info? acc =>
+      match acc with
+      | none => .stop none
+      | some thms =>
+        match info? with
+        | none => .stop none
         | some (.axiomInfo _) =>
-          if isStandardAxiom cur then go r seen thms queue
-          else none
+          if isStandardAxiom cur then .cont (some thms) []
+          else .stop none
         | some ci =>
-          if ci.isUnsafe then none
+          if ci.isUnsafe then .stop none
           else
             let thms' :=
               match ci with
               | .thmInfo _ =>
                 if isInModuleSet env domainSet cur then thms.insert cur else thms
               | _ => thms
-            let next := usedConstants ci
-            let (seen', queue') := next.foldl (init := (seen, queue)) fun (s, q) c =>
-              if s.contains c then (s, q) else (s.insert c, c :: q)
-            go r seen' thms' queue'
-  go fuel (({} : Std.HashSet Name).insert thmName) {} [thmName]
+            .cont (some thms') (usedConstants ci)
 
 /-- Collect from the compiled `Lean.Environment`:
     1. `provedCoreTargets`: the set of safe `coreLib` (`domainSet`) `.defnInfo` functions
@@ -3381,7 +3319,7 @@ def collectKernelProvedCoreObligationTargets (env : Environment)
           let ret' := peelMData (unfoldTypeHead constMap ret)
           match ret'.getAppFn with
           | .const certName _ =>
-            match validCoreObligationCertStruct constMap certName with
+            match classifyCoreObligationCert? constMap certName with
             | none => acc
             | some (nParams, targetIndices, specInfo?) =>
               let args := ret'.getAppArgs
@@ -3429,28 +3367,47 @@ private def hasProvedTargetPrefix (provedCoreTargets : Std.HashSet Name) : Name 
   | .num p _ => provedCoreTargets.contains p || hasProvedTargetPrefix provedCoreTargets p
   | .str p _ => provedCoreTargets.contains p || hasProvedTargetPrefix provedCoreTargets p
 
-private def hasProvedTargetAuxPrefix (provedCoreTargets : Std.HashSet Name) : Name → Bool
-  | .anonymous => false
-  | .num p _ => provedCoreTargets.contains p || hasProvedTargetAuxPrefix provedCoreTargets p
-  | .str p s =>
-    isTrampolineAuxComponent s &&
-    (provedCoreTargets.contains p || hasProvedTargetAuxPrefix provedCoreTargets p)
-
-private def isBenignFallbackEqnAux : Name → Bool
-  | .str p s =>
-    isTrampolineAuxComponent s &&
-    (isBenignTotalFallback p || isBenignFallbackEqnAux p)
-  | _ => false
+private def isEquationalOrUnfoldingThmFor (isTargetHead : Name → Bool) (ty : Expr) : Bool :=
+  let concl := returnTypeOf ty
+  let headMatch : Bool :=
+    match concl.getAppFn, concl.getAppArgs.toList with
+    | .const fn _, args =>
+      if fn == ``Eq then
+        match args with
+        | [_, lhs, _] =>
+          match lhs.getAppFn with
+          | .const h _ => isTargetHead h
+          | _ => false
+        | _ => false
+      else if fn == ``Iff then
+        match args with
+        | [lhs, _] =>
+          match lhs.getAppFn with
+          | .const h _ => isTargetHead h
+          | _ => false
+        | _ => false
+      else if fn == ``Exists then
+        match args with
+        | [_, pred] =>
+          match (stripLams pred).getAppFn with
+          | .const h _ => isTargetHead h
+          | _ => false
+        | _ => false
+      else false
+    | _, _ => false
+  headMatch || (isMotiveEliminatorType ty && ty.getUsedConstants.any isTargetHead)
 
 /-- True iff `root` is eligible for scoped relaxation of `isBenignTotalFallback`
     (NEVER `isUnconditionalEscapeHatch`!):
     1. `root` is a kernel-proved `CoreObligation` target function in `coreLib`, OR
-    2. `root` is a compiler-generated auxiliary of a proved target (`_unsafe_rec` with safe parent
-       in `provedCoreTargets`, or a `Match.Extension` matcher under a proved target), OR
+    2. `root` is a structural compiler-generated auxiliary of a proved target (`_unsafe_rec`
+       with safe parent in `provedCoreTargets`, a `Match.Extension` matcher under a proved
+       target, or a structural recursion helper under a proved target), OR
     3. `root` is a `.thmInfo` inside the standard-axiom proof cone of a valid `CoreObligation`
-       certificate theorem, a compiler-generated equational/induction `.thmInfo` of a proved target,
-       or a compiler-materialized equational `.thmInfo` of a benign fallback helper (e.g.
-       `Option.getDM.eq_1` lazily generated by `simp` when proving a `CoreObligation` certificate).
+       certificate theorem, or a structural compiler-generated equational/unfolding/induction
+       `.thmInfo` whose elaborated LHS head is a proved target (or a benign fallback helper
+       when `provedCoreTargets` is non-empty, e.g. `Option.getDM.eq_1` lazily materialized
+       by `simp` when proving a certificate).
     Unproved `coreLib` defs, `inspectionLib`, `shellLib`, `metaLib`, and executables ALWAYS
     return `false`. -/
 private def isScopedBenignFallbackAllowed (env : Environment)
@@ -3465,10 +3422,18 @@ private def isScopedBenignFallbackAllowed (env : Environment)
     hasProvedTargetPrefix provedCoreTargets root
   else
     match info with
-    | .thmInfo _ =>
-      certProofTheorems.contains root ||
-      hasProvedTargetAuxPrefix provedCoreTargets root ||
-      (!provedCoreTargets.isEmpty && isBenignFallbackEqnAux root)
+    | .thmInfo tv =>
+      if certProofTheorems.contains root then true
+      else if isStructuralAuxDecl env root then
+        let isAllowedTarget (h : Name) : Bool :=
+          provedCoreTargets.contains h ||
+          (isMatchAuxDecl env h && hasProvedTargetPrefix provedCoreTargets h) ||
+          (!provedCoreTargets.isEmpty && isBenignTotalFallback h)
+        isEquationalOrUnfoldingThmFor isAllowedTarget tv.type ||
+        hasProvedTargetPrefix provedCoreTargets root
+      else false
+    | .defnInfo _ =>
+      isStructuralAuxDecl env root && hasProvedTargetPrefix provedCoreTargets root
     | _ => false
 
 /-- Direct purity checks of one pure declaration: `unsafe`, `partial`/`opaque` (`.opaqueInfo` and
@@ -3581,10 +3546,10 @@ private def checkTransitivePureSafetyBatch (env : Environment) (constMap : Std.H
            else [mkViol .unsafeInPureCore root.toString s!"reaches @[implemented_by {impl}] override on '{cur}'"]
          | none => [])
       (viols, if trusted || inImpureStd then [] else usedConstants ci)
-  directViols ++ walkConstants env marked seeds visit fun (root, _) cur =>
-    mkViol .unresolvedConstant root.toString s!"purity traversal exceeded environment size at '{cur}'"
+  directViols ++ walkConstants env marked seeds visit
 
-/-- Inspect all declarations belonging to pure library modules in `env` in `O(V + E)` time. -/
+/-- Inspect all declarations belonging to pure library modules in `env` in `O(V + E)` time.
+    Enforces: INV-ARCH-02, INV-ARCH-03 -/
 def checkEnvironment (env : Environment) (sysrootModules : Std.HashSet Name)
     (domainPureMods : List NonEmptyText) (inspectionPureMods : List NonEmptyText)
     (allowedValuesPrefixes : List NonEmptyText) : DoctrineReport :=
@@ -3603,9 +3568,7 @@ def checkEnvironment (env : Environment) (sysrootModules : Std.HashSet Name)
         let allowLean := match moduleNameOf env nm with
           | some mn => inspSet.contains mn.toString && !domainSet.contains mn.toString
           | none => false
-        let nameNE := match NonEmptyText.parse nm.toString with
-          | .ok ne => ne
-          | .error _ => NonEmptyText.prependLiteral "<decl>:" nm.toString
+        let nameNE := NonEmptyText.ofOr "<decl>:" nm.toString
         let decls' := nameNE :: decls
         let (thms', axiomViols) :=
           match ci with
@@ -3678,11 +3641,6 @@ mutual
     | other => allDirectSpawnCallsHaveLiteralCmd other
 end
 
-private def collectParamDomains : Expr → List Expr
-  | .mdata _ inner => collectParamDomains inner
-  | .forallE _ dom body _ => dom :: collectParamDomains body
-  | _ => []
-
 /-- Closed classification of a parameter type on a subprocess-invoking declaration inside an
     authorized `*.ExternalTool` module (`INV-ARCH-10`). -/
 private inductive ToolParamKind where
@@ -3728,7 +3686,8 @@ private def classifyToolParam (env : Environment) (m : Std.HashMap Name Constant
     `*.ExternalTool` modules across all shell libraries and production executables, AND enforce
     `INV-ARCH-10` inside `authorizedToolModules` so no subprocess-spawning declaration accepts an
     unclosed raw `String`/`System.FilePath`/`IO.Process.SpawnArgs` executable command parameter
-    (dynamic spawns must be parameterized by a closed pure-domain inductive such as `ExternalTool`). -/
+    (dynamic spawns must be parameterized by a closed pure-domain inductive such as `ExternalTool`).
+    Enforces: INV-ARCH-04 -/
 def checkShellSubprocessConfinement (env : Environment) (sysrootModules : Std.HashSet Name)
     (shellAndExeMods : List NonEmptyText) (authorizedToolMods : List NonEmptyText)
     (pureMods : List NonEmptyText := []) (valuesPrefixes : List NonEmptyText := []) :
@@ -3831,60 +3790,23 @@ def checkShellSubprocessConfinement (env : Environment) (sysrootModules : Std.Ha
         if !isInModuleSet env authSet cur then ([], [])
         else ([], usedConstants ci)
   let authTransitiveViols :=
-    walkConstants env [] (authPublicWithRawParam.map fun r => (r, r)) visitAuthPublic fun root cur =>
-      mkViol .unresolvedConstant root.toString s!"authorized ExternalTool traversal exceeded environment size at '{cur}'"
+    walkConstants env [] (authPublicWithRawParam.map fun r => (r, r)) visitAuthPublic
   ffiViols ++ authDirectViols ++ authTransitiveViols ++
-    walkConstants env [] (roots.map fun r => (r, r)) visit fun root cur =>
-      mkViol .unresolvedConstant root.toString s!"subprocess traversal exceeded environment size at '{cur}'"
+    walkConstants env [] (roots.map fun r => (r, r)) visit
 
 private def envHasModule (env : Environment) (modName : Name) : Bool :=
   (env.header.moduleNames.idxOf? modName).isSome
 
-private def lastNameComponent : Name → String
-  | .str _ s => s
-  | _ => ""
-
-private def isCompilerAuxDecl (env : Environment) (nm : Name) : Bool :=
-  Lean.isPrivateName nm ||
-  nm.hasMacroScopes ||
-  hasTrampolineAuxComponent nm ||
-  env.isProjectionFn nm ||
-  isMatchAuxDecl env nm ||
-  Lean.isAuxRecursor env nm ||
-  isCompilerSafeRecAux env nm
-
-private def isIOReturnTypeGo (m : Std.HashMap Name ConstantInfo) (unfolded : List Name)
-    (hnd : unfolded.Nodup) (hsub : ∀ n ∈ unfolded, n ∈ m) (e : Expr) : Bool :=
-  let ret := peelMData (returnTypeOf e)
-  match ret.getAppFn with
-  | .const nm lvls =>
-    if isForbiddenIOMonadName nm then true
-    else
-      match hfind : m[nm]? with
-      | some (.defnInfo dv) =>
-        if hnot : nm ∉ unfolded then
-          have hmem : nm ∈ m := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
-          have hnd' : (nm :: unfolded).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
-          have hsub' : ∀ n ∈ nm :: unfolded, n ∈ m := fun n hn =>
-            match List.mem_cons.mp hn with
-            | .inl h => h ▸ hmem
-            | .inr h => hsub n h
-          let body := dv.value.instantiateLevelParams dv.levelParams lvls
-          let reduced := ret.getAppArgs.foldl (init := body) fun fn arg =>
-            match peelMData fn with
-            | .lam _ _ b _ => b.instantiate1 arg
-            | other => .app other arg
-          isIOReturnTypeGo m (nm :: unfolded) hnd' hsub' reduced
-        else false
-      | _ => false
-  | _ => false
-termination_by m.size - unfolded.length
-decreasing_by
-  simp_wf
-  exact unfold_measure_lt hnd hsub ‹_› ‹_›
+private def isStructuralCompilerAuxInTrampoline (env : Environment) (nm : Name) : Bool :=
+  Lean.isPrivateName nm || isStructuralAuxDecl env nm
 
 private def isIOReturnType (m : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
-  isIOReturnTypeGo m [] List.nodup_nil (fun _ h => nomatch h) e
+  unfoldTypeAliasHead m (fun x => peelMData (returnTypeOf x))
+    (fun ret =>
+      match ret.getAppFn with
+      | .const nm _ => if isForbiddenIOMonadName nm then .stop true else .unfold
+      | _ => .stop false)
+    (fun _ => false) e
 
 /-- Visit-once reachability search over `env`'s constant dependency graph, descending only into
     non-theorem constants whose defining module lies in `walkableMods` (and never descending past
@@ -3892,33 +3814,17 @@ private def isIOReturnType (m : Std.HashMap Name ConstantInfo) (e : Expr) : Bool
 private def findReachableConst (env : Environment)
     (walkableMods : Std.HashSet Name) (stopMods : Std.HashSet Name)
     (hit : Name → Bool) (seeds : List Name) : Option Name :=
-  let fuel := constantCount env + seeds.length + 1
-  let (seen0, queue0) :=
-    seeds.foldl (init := (({} : Std.HashSet Name), ([] : List Name))) fun (s, q) n =>
-      if s.contains n then (s, q) else (s.insert n, n :: q)
-  let rec go (rem : Nat) (seen : Std.HashSet Name) : List Name → Option Name
-    | [] => none
-    | cur :: queue =>
-      match rem with
-      | 0 => none
-      | r + 1 =>
-        if hit cur then some cur
+  walkConstGraph (envConstMap env) {} (seeds.map (·, ())) none fun _ cur info? _ =>
+    if hit cur then .stop (some cur)
+    else
+      match moduleNameOf env cur with
+      | some mn =>
+        if stopMods.contains mn || !walkableMods.contains mn then .cont none []
         else
-          match moduleNameOf env cur with
-          | some mn =>
-            if stopMods.contains mn || !walkableMods.contains mn then
-              go r seen queue
-            else
-              match env.find? cur with
-              | none => go r seen queue
-              | some (.thmInfo _) => go r seen queue
-              | some ci =>
-                let next := usedConstants ci
-                let (seen', queue') := next.foldl (init := (seen, queue)) fun (s, q) c =>
-                  if s.contains c then (s, q) else (s.insert c, c :: q)
-                go r seen' queue'
-          | none => go r seen queue
-  go fuel seen0 queue0
+          match info? with
+          | none | some (.thmInfo _) => .cont none []
+          | some ci => .cont none (usedConstants ci)
+      | none => .cont none []
 
 /-- Enforce `Region`-driven shell entrypoint confinement when a repository declares
     `[exophial].chartModule` and `[exophial].trampolineModule`:
@@ -3938,7 +3844,7 @@ private def findReachableConst (env : Environment)
        modules directly. -/
 def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
     (pureMods shellMods exeMods : List Name) : List ViolationKind :=
-  match snap.chartModule, snap.trampolineModule with
+  match snap.exophial.chartModule, snap.exophial.trampolineModule with
   | .none, .none => []
   | .some cm, .none =>
     [mkViol .invalidBuildGraph "lakefile.toml"
@@ -4003,7 +3909,7 @@ def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
           exeSet.fold (fun s m => s.insert m) shellSet
         let trampStopSet : Std.HashSet Name := ({} : Std.HashSet Name).insert trampName
         let authToolMod? : Option Name :=
-          match snap.shellLib with
+          match snap.exophial.shellLib with
           | .named s => some (s.raw ++ ".ExternalTool").toName
           | .unnamed => none
         let (trampDecls, trampPublicIORunners, mainDecls) :=
@@ -4012,18 +3918,11 @@ def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
             | some mn =>
               if mn == trampName then
                 match ci with
-                | .defnInfo dv =>
-                  let td' := nm :: td
+                | .defnInfo _ | .opaqueInfo _ =>
                   let ioR' :=
-                    if !isCompilerAuxDecl env nm && isIOReturnType constMap dv.type then nm :: ioR
+                    if !isStructuralCompilerAuxInTrampoline env nm && isIOReturnType constMap ci.type then nm :: ioR
                     else ioR
-                  (td', ioR', md)
-                | .opaqueInfo ov =>
-                  let td' := nm :: td
-                  let ioR' :=
-                    if !isCompilerAuxDecl env nm && isIOReturnType constMap ov.type then nm :: ioR
-                    else ioR
-                  (td', ioR', md)
+                  (nm :: td, ioR', md)
                 | _ => (td, ioR, md)
               else if exeSet.contains mn then
                 match ci with
@@ -4072,7 +3971,8 @@ def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
 /-- Enforce production safety (`sorry`, `unsafe`, `partial`/`opaque` outside `@[extern]` in
     authorized `ExternalTool` modules, `partial_fixpoint`, non-standard axioms, `Init.Util` debug
     trace escapes, compiler extensions, and structural `!`/`getD`/panic/`pathExists`/`isDir` escape
-    hatches) across all shell libraries and production executables in `O(V + E)` time. -/
+    hatches) across all shell libraries and production executables in `O(V + E)` time.
+    Enforces: INV-ARCH-05 -/
 def checkProdSafety (env : Environment) (sysrootModules : Std.HashSet Name)
     (shellAndExeMods : List NonEmptyText) (authorizedToolMods : List NonEmptyText)
     (allowCompilerExtMods : List NonEmptyText := []) :
@@ -4205,7 +4105,8 @@ def extractAndCheckConceptDocstrings (env : Environment) (pureMods : List NonEmp
     repo modules, undeclared transitive local modules, `Batteries.*`, and all `[[require]]` deps),
     paired with the deduplicated names of the verified sysroot modules they import directly.
     The shell imports strictly those verified sysroot modules into a clean base environment and
-    replays every non-sysroot constant against it (`Lean.Kernel.Environment.replay`). -/
+    replays every non-sysroot constant against it (`Lean.Kernel.Environment.replay`).
+    Enforces: INV-ARCH-09 -/
 def localReplayInputs (env : Environment) (sysrootModules : Std.HashSet Name)
     (localMods : List NonEmptyText) :
     Std.HashMap Name ConstantInfo × List Name :=

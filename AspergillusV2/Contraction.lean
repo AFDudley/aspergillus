@@ -262,62 +262,40 @@ theorem reharvest_rank_decreases (st : ContractionState) (shrunk : SourceBytes)
       (contractionRank st) :=
   Prod.Lex.left _ _ hShrink
 
+private theorem stepContraction_cases (oracle : SourceBytes → Bool) (st : ContractionState) :
+    (match stepContraction oracle st with
+     | .done finalState => finalState = st
+     | .stepped next =>
+       next.remainingCandidates.length + 1 = st.remainingCandidates.length ∧
+       ((next.currentSource.size < st.currentSource.size ∧
+           next.acceptedEdits.length = st.acceptedEdits.length + 1) ∨
+        (next.currentSource = st.currentSource ∧
+           next.acceptedEdits.length = st.acceptedEdits.length))) := by
+  unfold stepContraction
+  cases hRem : st.remainingCandidates with
+  | nil => rfl
+  | cons edit rest =>
+    dsimp only
+    by_cases hInBounds : edit.anchor.span.endByte.val ≤ st.currentSource.size
+    · rw [dite_eq_left hInBounds]
+      cases oracle (applySpanEditSource st.currentSource edit hInBounds) with
+      | true =>
+        exact ⟨rfl, Or.inl ⟨applySpanEditSource_strictly_shrinks st.currentSource edit hInBounds, rfl⟩⟩
+      | false => exact ⟨rfl, Or.inr ⟨rfl, rfl⟩⟩
+    · rw [dite_eq_right hInBounds]
+      exact ⟨rfl, Or.inr ⟨rfl, rfl⟩⟩
+
 /-- Every non-terminal contraction step strictly decreases the well-founded lexicographic rank
     (`INV-TEMP-03`). -/
 theorem stepContraction_rank_decreases (oracle : SourceBytes → Bool)
     (st next : ContractionState) (hStep : stepContraction oracle st = .stepped next) :
     Prod.Lex (· < ·) (· < ·) (contractionRank next) (contractionRank st) := by
-  unfold stepContraction at hStep
-  cases hRem : st.remainingCandidates with
-  | nil =>
-    simp [hRem] at hStep
-  | cons edit rest =>
-    simp only [hRem] at hStep
-    split at hStep
-    · rename_i hInBounds
-      cases hOracle : oracle (applySpanEditSource st.currentSource edit hInBounds) with
-      | true =>
-        simp only [hOracle, StepOutcome.stepped.injEq] at hStep
-        subst hStep
-        exact Prod.Lex.left _ _ (applySpanEditSource_strictly_shrinks st.currentSource edit hInBounds)
-      | false =>
-        simp only [hOracle, StepOutcome.stepped.injEq] at hStep
-        subst hStep
-        simp only [contractionRank, hRem]
-        exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
-    · simp only [StepOutcome.stepped.injEq] at hStep
-      subst hStep
-      simp only [contractionRank, hRem]
-      exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
-
-private theorem stepContraction_progress (oracle : SourceBytes → Bool)
-    (st next : ContractionState) (hStep : stepContraction oracle st = .stepped next) :
-    next.remainingCandidates.length + 1 = st.remainingCandidates.length ∧
-    next.currentSource.size ≤ st.currentSource.size ∧
-    (next.acceptedEdits.length > st.acceptedEdits.length → next.currentSource.size < st.currentSource.size) ∧
-    (next.acceptedEdits.length = st.acceptedEdits.length ∨ next.acceptedEdits.length = st.acceptedEdits.length + 1) := by
-  unfold stepContraction at hStep
-  cases hRem : st.remainingCandidates with
-  | nil => simp [hRem] at hStep
-  | cons edit rest =>
-    simp only [hRem] at hStep
-    split at hStep
-    · rename_i hInBounds
-      cases hOracle : oracle (applySpanEditSource st.currentSource edit hInBounds) with
-      | true =>
-        simp only [hOracle, StepOutcome.stepped.injEq] at hStep
-        subst hStep
-        have hlt := applySpanEditSource_strictly_shrinks st.currentSource edit hInBounds
-        exact ⟨rfl, Nat.le_of_lt hlt, fun _ => hlt, Or.inr rfl⟩
-      | false =>
-        simp only [hOracle, StepOutcome.stepped.injEq] at hStep
-        subst hStep
-        refine ⟨by simp, Nat.le_refl _, ?_, Or.inl rfl⟩
-        intro hgt; dsimp only at hgt; omega
-    · simp only [StepOutcome.stepped.injEq] at hStep
-      subst hStep
-      refine ⟨by simp, Nat.le_refl _, ?_, Or.inl rfl⟩
-      intro hgt; dsimp only at hgt; omega
+  have h := stepContraction_cases oracle st
+  rw [hStep] at h
+  rcases h with ⟨hRem, ⟨hShrink, _⟩ | ⟨hEq, _⟩⟩
+  · exact Prod.Lex.left _ _ hShrink
+  · simp only [contractionRank, hEq]
+    exact Prod.Lex.right _ (by omega)
 
 /-- Execute the contraction queue to termination via well-founded recursion on `contractionRank`
     (zero fuel, zero `partial`). -/
@@ -346,49 +324,35 @@ private theorem runContraction_spec (oracle : SourceBytes → Bool) (st : Contra
   fun_induction runContraction oracle st with
   | case1 st finalState hDone =>
     have hEq : finalState = st := by
-      unfold stepContraction at hDone
-      cases hRem : st.remainingCandidates with
-      | nil => simp [hRem] at hDone; exact hDone.symm
-      | cons e r =>
-        simp only [hRem] at hDone
-        split at hDone
-        · rename_i hInBounds
-          cases hO : oracle (applySpanEditSource st.currentSource e hInBounds) <;> simp [hO] at hDone
-        · simp at hDone
+      have h := stepContraction_cases oracle st
+      rwa [hDone] at h
     subst finalState
     have hSteps : contractionSteps oracle st = 0 := by
-      unfold contractionSteps
-      split
-      · rfl
-      · simp_all
-    refine ⟨by omega, Nat.le_refl _, ?_⟩
-    intro hgt; omega
+      unfold contractionSteps; split <;> simp_all
+    exact ⟨by omega, Nat.le_refl _, fun hgt => by omega⟩
   | case2 st next hStep ih =>
-    obtain ⟨hRemLen, hSizeLe, hStrict, hAccEqOrSucc⟩ := stepContraction_progress oracle st next hStep
+    have hCases := stepContraction_cases oracle st
+    rw [hStep] at hCases
+    obtain ⟨hRemLen, hBranch⟩ := hCases
     obtain ⟨ihSteps, ihSizeLe, ihStrict⟩ := ih
     have hSteps : contractionSteps oracle st = 1 + contractionSteps oracle next := by
       conv => lhs; unfold contractionSteps
       split
       · simp_all
       · rename_i next' hStep'
-        have hEq : next' = next := by
-          have : StepOutcome.stepped next' = StepOutcome.stepped next := hStep'.symm.trans hStep
-          exact StepOutcome.stepped.inj this
-        subst hEq
+        cases StepOutcome.stepped.inj (hStep'.symm.trans hStep)
         rfl
-    refine ⟨by omega, Nat.le_trans ihSizeLe hSizeLe, ?_⟩
-    intro hAccGt
-    rcases hAccEqOrSucc with hEq | hSucc
-    · have hNextGt : (runContraction oracle next).acceptedEdits.length > next.acceptedEdits.length := by
-        omega
-      exact Nat.lt_of_lt_of_le (ihStrict hNextGt) hSizeLe
-    · have hStepStrict : next.currentSource.size < st.currentSource.size :=
-        hStrict (by omega)
-      exact Nat.lt_of_le_of_lt ihSizeLe hStepStrict
+    rcases hBranch with ⟨hShrink, _⟩ | ⟨hEq, hAccEq⟩
+    · exact ⟨by omega, Nat.le_trans ihSizeLe (Nat.le_of_lt hShrink),
+        fun _ => Nat.lt_of_le_of_lt ihSizeLe hShrink⟩
+    · refine ⟨by omega, hEq ▸ ihSizeLe, fun hAccGt => ?_⟩
+      rw [← hEq]
+      exact ihStrict (by omega)
 
 /-- Contraction terminates in at most `src.size + candidates.length` steps, never increases source
     byte size, and strictly shrinks source byte size whenever any edit is accepted
-    (`INV-TEMP-03`, `INV-TEMP-04`). -/
+    (`INV-TEMP-03`, `INV-TEMP-04`).
+    Enforces: INV-TEMP-05 -/
 theorem contraction_terminates (oracle : SourceBytes → Bool) (src : SourceBytes)
     (candidates : List SpanEdit) :
     let init := ContractionState.init src candidates

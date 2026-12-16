@@ -131,6 +131,8 @@ inductive State where
   | done             (mode : OutputMode) (outcome : TerminalOutcome)
   deriving Repr, BEq
 
+/-- Closed shell observation delivered to the pure `Machine`.
+    Enforces: INV-CORE-02 -/
 inductive Event where
   | argsReceived       (args : List CliArg)
   | repoPathResolved   (repo : TargetRepo)
@@ -140,7 +142,8 @@ inductive Event where
   | doctrineRefused    (refusal : Refusal)
   deriving Repr, BEq
 
-/-- Result of one transition: request one effect, or halt with a terminal outcome. -/
+/-- Result of one transition: request one effect, or halt with a terminal outcome.
+    Enforces: INV-CONTRACT-02 -/
 inductive StepResult where
   | emit (next : State) (effect : Effect)
   | halt (mode : OutputMode) (outcome : TerminalOutcome)
@@ -184,7 +187,8 @@ def startFrom : Except CliParseError CliInvocation → StepResult
   | .ok ⟨mode, .help⟩        => .halt mode .help
   | .ok ⟨mode, .check sel⟩   => .emit (.awaitingRepoPath mode) (.resolveRepoPath sel)
 
-/-- Total transition function (zero catch-all arms). -/
+/-- Total transition function (zero catch-all arms).
+    Enforces: INV-CORE-01 -/
 def step : State → Event → StepResult
   | .awaitingArgs, .argsReceived args =>
     startFrom (parseArgs (args.map CliArg.raw))
@@ -238,7 +242,8 @@ theorem startFrom_rank_lt (r : Except CliParseError CliInvocation) :
   | .ok ⟨_, .check _⟩     => simp [startFrom, StepResult.nextState, State.rank]
 
 /-- Strict termination (`INV-TEMP-02`): every transition out of a
-    non-terminal state strictly decreases `rank`. -/
+    non-terminal state strictly decreases `rank`.
+    Enforces: INV-TEMP-02 -/
 theorem step_rank_lt (s : State) (ev : Event) (h : 0 < s.rank) :
     (step s ev).nextState.rank < s.rank := by
   cases s <;> cases ev <;>
@@ -267,7 +272,8 @@ theorem step_done_absorbing (mode : OutputMode) (out : TerminalOutcome) (evs : L
     cases ev <;> simpa [step, StepResult.nextState] using ih
 
 /-- Controllability (`INV-TEMP-04`): a refusal event on an active state ends the run in
-    `.refused`, whatever events follow. -/
+    `.refused`, whatever events follow.
+    Enforces: INV-TEMP-04 -/
 theorem step_refusal_terminates (mode : OutputMode) (r : Refusal) (evs : List Event) :
     runEvents (.awaitingRepoPath mode) (.repoPathRefused r :: evs) = .done mode (.refused r) ∧
     ∀ repo, runEvents (.awaitingDoctrine mode repo) (.doctrineRefused r :: evs) =
@@ -275,7 +281,8 @@ theorem step_refusal_terminates (mode : OutputMode) (r : Refusal) (evs : List Ev
   ⟨by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs,
    fun _ => by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs⟩
 
-/-- Safety (`INV-TEMP-01`): reported violations end as `.checkViolations`, never `.checkClean`. -/
+/-- Safety (`INV-TEMP-01`): reported violations end as `.checkViolations`, never `.checkClean`.
+    Enforces: INV-TEMP-01 -/
 theorem step_violations_never_clean (mode : OutputMode) (repo : TargetRepo)
     (items : NonEmpty ViolationKind) (evs : List Event) :
     runEvents (.awaitingDoctrine mode repo) (.doctrineViolations items :: evs) =
@@ -300,7 +307,8 @@ private def sampleViolations : NonEmpty ViolationKind :=
 
 private def argsOf (xs : List String) : Event := .argsReceived (xs.map CliArg.ofString)
 
-/-- Liveness (`INV-TEMP-03`): every `State` constructor is reachable from `.awaitingArgs`. -/
+/-- Liveness (`INV-TEMP-03`): every `State` constructor is reachable from `.awaitingArgs`.
+    Enforces: INV-TEMP-03 -/
 theorem all_states_reachable :
     (∃ evs, runEvents .awaitingArgs evs = .awaitingArgs) ∧
     (∃ mode evs, runEvents .awaitingArgs evs = .awaitingRepoPath mode) ∧
@@ -364,7 +372,8 @@ private theorem eraseDupsBy_loop_nodup {α : Type} [BEq α] [LawfulBEq α] (as a
       have := List.any_eq_false.mp hf a hmem
       simp at this
 
-/-- Conservation (`INV-CONTRACT-03`): the JSON `violationTags` list never repeats a tag code. -/
+/-- Conservation (`INV-CONTRACT-03`): the JSON `violationTags` list never repeats a tag code.
+    Enforces: INV-CONTRACT-03 -/
 theorem dedupViolationTagCodes_nodup (items : NonEmpty ViolationKind) :
     (dedupViolationTagCodes items).Nodup := by
   unfold dedupViolationTagCodes List.eraseDups List.eraseDupsBy

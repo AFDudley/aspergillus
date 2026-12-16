@@ -1,6 +1,7 @@
 import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
+import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 
 /-!
@@ -17,6 +18,7 @@ namespace AspergillusV2.ExprCompression
 
 open Lean
 open AspergillusV2.Types.Values
+open AspergillusV2.KernelEnv
 open AspergillusV2.TypeDoctrine
 
 /-! ### Closed domain types (zero raw primitives) -/
@@ -94,22 +96,10 @@ def estimatedSavingsCalc (occurrences subtreeNodes : Nat) : Nat :=
 
 /-- Estimated field-declaration savings from factoring out a shared `bundleFields`-field
     bundle appearing across `occurrences` sibling `structure` declarations. -/
-def structBundleSavingsCalc (occurrences bundleFields : Nat) : Nat :=
-  (occurrences - 1) * bundleFields
+abbrev structBundleSavingsCalc := estimatedSavingsCalc
 
 /-- Default structural depth bound for `alphaNormalizeSchema` during environment scans. -/
 def defaultSchemaDepth : Nat := 8
-
-private def toNonEmptyOr (fallback s : String) (h : fallback ≠ "" := by decide) :
-    NonEmptyText :=
-  match NonEmptyText.parse s with
-  | .ok ne   => ne
-  | .error _ => NonEmptyText.ofLiteral fallback h
-
-private def userDeclName (nm : Name) : Name :=
-  match privateToUserName? nm with
-  | some u => u
-  | none   => nm
 
 private def isNumberedSuffix (pre s : String) : Bool :=
   let rest := s.toList.drop pre.length
@@ -134,19 +124,15 @@ private def hasAuxComponent : Name → Bool
 
 /-- True iff `nm` is a compiler-, equation-compiler-, or recursor-generated auxiliary declaration. -/
 def isAuxDeclName (nm : Name) : Bool :=
-  let u := userDeclName nm
+  let u := userName nm
   u.hasMacroScopes || hasAuxComponent u
-
-private def lastNameSegment : Name → String
-  | .str _ s => s
-  | _        => ""
 
 /-- Normalize a constant name for alpha-invariant anti-unification:
     strips private prefixes and maps per-declaration matcher helpers (`*.match_N`) to `_match`
     so identical `match` expressions across different functions share the same schema key. -/
 private def normalizeConstName (nm : Name) : String :=
-  let u := userDeclName nm
-  let last := lastNameSegment u
+  let u := userName nm
+  let last := lastNameComponent u
   if isNumberedSuffix "match_" last then
     "_match"
   else
@@ -193,6 +179,22 @@ private def lookupOrInsertFree (key : String) (st : Nat × Std.HashMap String Na
     let idx := st.1
     (s!"${idx}", (idx + 1, st.2.insert key idx))
 
+private def fmtSchemaAtom? : Expr → Option String
+  | .mvar _          => some "?m"
+  | .sort _          => some "Sort"
+  | .lit (.natVal _) => some "#nat"
+  | .lit (.strVal _) => some "#str"
+  | _                => none
+
+private def fmtSchemaApp (sfn : String) (sargs : List String) : String :=
+  s!"({" ".intercalate (sfn :: sargs)})"
+
+private def fmtSchemaBinder (sym sty sbody : String) : String :=
+  s!"({sym}:{sty}.{sbody})"
+
+private def fmtSchemaLet (sty sval sbody : String) : String :=
+  s!"(let:{sty}={sval} in {sbody})"
+
 /-- Structural recursion on `remDepth`: produces an alpha-invariant structural skeleton string
     where:
     - binder names and universe levels are erased,
@@ -209,47 +211,41 @@ private def alphaNormalizeGo (remDepth localDepth : Nat)
   match remDepth with
   | 0 => ("_", st)
   | d + 1 =>
-    match stripMData e with
-    | .bvar idx =>
-      if idx < localDepth then
-        (s!"#{idx}", st)
-      else
-        lookupOrInsertFree s!"b:{idx - localDepth}" st
-    | .fvar fid =>
-      lookupOrInsertFree s!"f:{fid.name}" st
-    | .mvar _ => ("?m", st)
-    | .sort _ => ("Sort", st)
-    | .const nm _ => (s!"C:{normalizeConstName nm}", st)
-    | .lit (.natVal _) => ("#nat", st)
-    | .lit (.strVal _) => ("#str", st)
-    | appE@(.app _ _) =>
-      let fn := stripMData appE.getAppFn
-      let args := appE.getAppArgs.toList
-      let (sfn, st1) := alphaNormalizeGo d localDepth st fn
-      let (sargsRev, st2) :=
-        args.foldl (init := (([] : List String), st1)) fun (acc, curSt) arg =>
-          let (sa, nextSt) := alphaNormalizeGo d localDepth curSt arg
-          (sa :: acc, nextSt)
-      let joined := " ".intercalate (sfn :: sargsRev.reverse)
-      (s!"({joined})", st2)
-    | .lam _ ty body _ =>
-      let (sty, st1) := alphaNormalizeGo d localDepth st ty
-      let (sbody, st2) := alphaNormalizeGo d (localDepth + 1) st1 body
-      (s!"(λ:{sty}.{sbody})", st2)
-    | .forallE _ ty body _ =>
-      let (sty, st1) := alphaNormalizeGo d localDepth st ty
-      let (sbody, st2) := alphaNormalizeGo d (localDepth + 1) st1 body
-      (s!"(∀:{sty}.{sbody})", st2)
-    | .letE _ ty val body _ =>
-      let (sty, st1) := alphaNormalizeGo d localDepth st ty
-      let (sval, st2) := alphaNormalizeGo d localDepth st1 val
-      let (sbody, st3) := alphaNormalizeGo d (localDepth + 1) st2 body
-      (s!"(let:{sty}={sval} in {sbody})", st3)
-    | .proj tyName idx struct =>
-      let (ss, st1) := alphaNormalizeGo d localDepth st struct
-      (s!"(proj:{normalizeConstName tyName}.{idx} {ss})", st1)
-    | .mdata _ inner =>
-      alphaNormalizeGo d localDepth st inner
+    let e' := stripMData e
+    match fmtSchemaAtom? e' with
+    | some atom => (atom, st)
+    | none =>
+      match e' with
+      | .bvar idx =>
+        if idx < localDepth then (s!"#{idx}", st)
+        else lookupOrInsertFree s!"b:{idx - localDepth}" st
+      | .fvar fid => lookupOrInsertFree s!"f:{fid.name}" st
+      | .const nm _ => (s!"C:{normalizeConstName nm}", st)
+      | appE@(.app _ _) =>
+        let (sfn, st1) := alphaNormalizeGo d localDepth st (stripMData appE.getAppFn)
+        let (sargsRev, st2) :=
+          appE.getAppArgs.toList.foldl (init := (([] : List String), st1)) fun (acc, curSt) arg =>
+            let (sa, nextSt) := alphaNormalizeGo d localDepth curSt arg
+            (sa :: acc, nextSt)
+        (fmtSchemaApp sfn sargsRev.reverse, st2)
+      | .lam _ ty body _ =>
+        let (sty, st1) := alphaNormalizeGo d localDepth st ty
+        let (sbody, st2) := alphaNormalizeGo d (localDepth + 1) st1 body
+        (fmtSchemaBinder "λ" sty sbody, st2)
+      | .forallE _ ty body _ =>
+        let (sty, st1) := alphaNormalizeGo d localDepth st ty
+        let (sbody, st2) := alphaNormalizeGo d (localDepth + 1) st1 body
+        (fmtSchemaBinder "∀" sty sbody, st2)
+      | .letE _ ty val body _ =>
+        let (sty, st1) := alphaNormalizeGo d localDepth st ty
+        let (sval, st2) := alphaNormalizeGo d localDepth st1 val
+        let (sbody, st3) := alphaNormalizeGo d (localDepth + 1) st2 body
+        (fmtSchemaLet sty sval sbody, st3)
+      | .proj tyName idx struct =>
+        let (ss, st1) := alphaNormalizeGo d localDepth st struct
+        (s!"(proj:{normalizeConstName tyName}.{idx} {ss})", st1)
+      | .mdata _ inner => alphaNormalizeGo d localDepth st inner
+      | _ => ("_", st)
 
 /-- Deterministic alpha-invariant structural skeleton of `e` bounded by `maxDepth`. -/
 def alphaNormalizeSchema (maxDepth : Nat) (e : Expr) : String :=
@@ -377,7 +373,7 @@ private def hasLocalBVar (localDepth : Nat) : Expr → Bool
   | _                => false
 
 private def isInstanceOrLitHead (nm : Name) : Bool :=
-  let seg := lastNameSegment (userDeclName nm)
+  let seg := lastNameComponent (userName nm)
   seg.startsWith "inst" || nm == ``OfNat.ofNat
 
 /-- Structural recursion on `remDepth`: normalizes an associative-chain operand or
@@ -388,48 +384,35 @@ private def chainLeafSchema (env : Environment) (remDepth localDepth : Nat) (e :
   match remDepth with
   | 0 => "_"
   | d + 1 =>
-    match stripMData e with
-    | .bvar idx => if idx < localDepth then s!"#{idx}" else "_"
-    | .fvar _ => "_"
-    | .mvar _ => "?m"
-    | .sort _ => "Sort"
-    | .const nm _ =>
-      if isInstanceOrLitHead nm then "_" else s!"C:{normalizeConstName nm}"
-    | .lit (.natVal _) => "#nat"
-    | .lit (.strVal _) => "#str"
-    | .proj _ _ s =>
-      if !hasLocalBVar localDepth s then "_"
-      else s!"(proj:_ {chainLeafSchema env d localDepth s})"
-    | appE@(.app _ _) =>
-      let (fn, args) := peelAppSpine appE
-      match fn with
+    let e' := stripMData e
+    match fmtSchemaAtom? e' with
+    | some atom => atom
+    | none =>
+      match e' with
+      | .bvar idx => if idx < localDepth then s!"#{idx}" else "_"
+      | .fvar _ => "_"
       | .const nm _ =>
-        if isInstanceOrLitHead nm then
-          "_"
-        else if isStructProjectionFn env nm && !hasLocalBVar localDepth appE then
-          "_"
-        else
-          let sfn := s!"C:{normalizeConstName nm}"
-          let sargs := args.map (chainLeafSchema env d localDepth)
-          s!"({" ".intercalate (sfn :: sargs)})"
-      | _ =>
-        let sfn := chainLeafSchema env d localDepth fn
-        let sargs := args.map (chainLeafSchema env d localDepth)
-        s!"({" ".intercalate (sfn :: sargs)})"
-    | .lam _ ty body _ =>
-      let sty := chainLeafSchema env d localDepth ty
-      let sbody := chainLeafSchema env d (localDepth + 1) body
-      s!"(λ:{sty}.{sbody})"
-    | .forallE _ ty body _ =>
-      let sty := chainLeafSchema env d localDepth ty
-      let sbody := chainLeafSchema env d (localDepth + 1) body
-      s!"(∀:{sty}.{sbody})"
-    | .letE _ ty val body _ =>
-      let sty := chainLeafSchema env d localDepth ty
-      let sval := chainLeafSchema env d localDepth val
-      let sbody := chainLeafSchema env d (localDepth + 1) body
-      s!"(let:{sty}={sval} in {sbody})"
-    | .mdata _ inner => chainLeafSchema env d localDepth inner
+        if isInstanceOrLitHead nm then "_" else s!"C:{normalizeConstName nm}"
+      | .proj _ _ s =>
+        if !hasLocalBVar localDepth s then "_"
+        else s!"(proj:_ {chainLeafSchema env d localDepth s})"
+      | appE@(.app _ _) =>
+        let (fn, args) := peelAppSpine appE
+        let fmtApp (sfn : String) := fmtSchemaApp sfn (args.map (chainLeafSchema env d localDepth))
+        match fn with
+        | .const nm _ =>
+          if isInstanceOrLitHead nm || (isStructProjectionFn env nm && !hasLocalBVar localDepth appE) then "_"
+          else fmtApp s!"C:{normalizeConstName nm}"
+        | _ => fmtApp (chainLeafSchema env d localDepth fn)
+      | .lam _ ty body _ =>
+        fmtSchemaBinder "λ" (chainLeafSchema env d localDepth ty) (chainLeafSchema env d (localDepth + 1) body)
+      | .forallE _ ty body _ =>
+        fmtSchemaBinder "∀" (chainLeafSchema env d localDepth ty) (chainLeafSchema env d (localDepth + 1) body)
+      | .letE _ ty val body _ =>
+        fmtSchemaLet (chainLeafSchema env d localDepth ty) (chainLeafSchema env d localDepth val)
+          (chainLeafSchema env d (localDepth + 1) body)
+      | .mdata _ inner => chainLeafSchema env d localDepth inner
+      | _ => "_"
 
 private def matchAssocOp (e : Expr) :
     Option (String × { x : Expr // exprNodeCount x < exprNodeCount e } ×
@@ -677,7 +660,7 @@ private def extractStructFields (env : Environment) (iv : InductiveVal) :
           if bName.isAnonymous || bName.hasMacroScopes then
             none
           else
-            let fn := lastNameSegment (userDeclName bName)
+            let fn := lastNameComponent (userName bName)
             if fn.isEmpty || fn.startsWith "_" then
               none
             else
@@ -748,7 +731,7 @@ private def collectTargetStructViews (env : Environment) (targetModules : List N
     let bm := b.2.1.toString
     if am != bm then am < bm else a.1.toString ≤ b.1.toString
   sorted.map fun (nm, _mn, fields) =>
-    buildStructViews minFields (toNonEmptyOr "<struct>" (userDeclName nm).toString) fields
+    buildStructViews minFields (NonEmptyText.ofOr "<struct>" (userName nm).toString) fields
 
 private def dedupSortedTexts (xs : List NonEmptyText) : List NonEmptyText :=
   let sorted := xs.mergeSort fun a b => a.raw ≤ b.raw
@@ -756,19 +739,17 @@ private def dedupSortedTexts (xs : List NonEmptyText) : List NonEmptyText :=
     if seen.contains x.raw then (seen, acc)
     else (seen.insert x.raw, x :: acc)).2.reverse
 
-private def structBundleOrder (a b : StructFieldBundleOpportunity) : Bool :=
-  match compare b.estimatedSavings.val a.estimatedSavings.val with
+private def ordLe (o : Ordering) (tie : Bool) : Bool :=
+  match o with
   | .lt => true
   | .gt => false
-  | .eq =>
-    match compare b.bundleFields.val a.bundleFields.val with
-    | .lt => true
-    | .gt => false
-    | .eq =>
-      match compare b.occurrences.val a.occurrences.val with
-      | .lt => true
-      | .gt => false
-      | .eq => a.bundleKey.raw ≤ b.bundleKey.raw
+  | .eq => tie
+
+private def structBundleOrder (a b : StructFieldBundleOpportunity) : Bool :=
+  ordLe ((compare b.estimatedSavings.val a.estimatedSavings.val).then <|
+         (compare b.bundleFields.val a.bundleFields.val).then <|
+          compare b.occurrences.val a.occurrences.val)
+    (a.bundleKey.raw ≤ b.bundleKey.raw)
 
 /-- Detect repeated multi-field bundles shared across `≥ 2` distinct `structure`
     declarations in `targetModules` (pure `env.constants` inspection; works with
@@ -823,10 +804,10 @@ def analyzeStructFieldBundles (env : Environment) (targetModules : List Name)
             none
           else
             let fieldSpecs := bFields.map fun (fn, ty) =>
-              { fieldName  := toNonEmptyOr "<field>" fn
-                typeSchema := toNonEmptyOr "<type>" ty }
+              { fieldName  := NonEmptyText.ofOr "<field>" fn
+                typeSchema := NonEmptyText.ofOr "<type>" ty }
             some {
-              bundleKey        := toNonEmptyOr "<bundle>" bKey
+              bundleKey        := NonEmptyText.ofOr "<bundle>" bKey
               fields           := fieldSpecs
               bundleFields     := PosNat.ofProof bFields.length hLen
               occurrences      := PosNat.ofProof sup.length (by omega)
@@ -838,22 +819,11 @@ def analyzeStructFieldBundles (env : Environment) (targetModules : List Name)
   (surviving.mergeSort structBundleOrder).take maxOpportunities
 
 private def opportunityOrder (a b : AbstractionOpportunity) : Bool :=
-  match compare b.estimatedSavings.val a.estimatedSavings.val with
-  | .lt => true
-  | .gt => false
-  | .eq =>
-    match compare b.subtreeNodes.val a.subtreeNodes.val with
-    | .lt => true
-    | .gt => false
-    | .eq =>
-      match compare b.occurrences.val a.occurrences.val with
-      | .lt => true
-      | .gt => false
-      | .eq =>
-        match compare a.headSymbol.raw b.headSymbol.raw with
-        | .lt => true
-        | .gt => false
-        | .eq => a.schemaKey.raw ≤ b.schemaKey.raw
+  ordLe ((compare b.estimatedSavings.val a.estimatedSavings.val).then <|
+         (compare b.subtreeNodes.val a.subtreeNodes.val).then <|
+         (compare b.occurrences.val a.occurrences.val).then <|
+          compare a.headSymbol.raw b.headSymbol.raw)
+    (a.schemaKey.raw ≤ b.schemaKey.raw)
 
 private def declTupleOrder (a b : Name × Name × Expr × Expr) : Bool :=
   let am := a.2.1.toString
@@ -880,8 +850,8 @@ private def collectTargetDecls (env : Environment) (targetModules : List Name) :
 def analyzeDeclComplexities (env : Environment) (targetModules : List Name) :
     List DeclComplexity :=
   (collectTargetDecls env targetModules).map fun (nm, mn, val, ty) =>
-    { declName   := toNonEmptyOr "<decl>" (userDeclName nm).toString
-      moduleName := toNonEmptyOr "<module>" mn.toString
+    { declName   := NonEmptyText.ofOr "<decl>" (userName nm).toString
+      moduleName := NonEmptyText.ofOr "<module>" mn.toString
       valueNodes := FiniteCount.saturate (exprNodeCount val)
       typeNodes  := FiniteCount.saturate (exprNodeCount ty) }
 
@@ -901,7 +871,7 @@ def analyzeEnvironmentComplexity (env : Environment) (targetModules : List Name)
       (init := (0, 0,
         ({} : Std.HashMap String (String × PosNat × Nat × List (List String) × List NonEmptyText × Bool))))
       fun (accVal, accTy, gmap) (nm, _mn, val, ty) =>
-        let declText := toNonEmptyOr "<decl>" (userDeclName nm).toString
+        let declText := NonEmptyText.ofOr "<decl>" (userName nm).toString
         let (vNodes, exactCands) := collectCandidatesAux defaultSchemaDepth minSubtreeNodes false val
         let chainCands := collectChainCandidates env defaultSchemaDepth minSubtreeNodes false val
         let cands := exactCands ++ chainCands
@@ -942,8 +912,8 @@ def analyzeEnvironmentComplexity (env : Environment) (targetModules : List Name)
           let savings := FiniteCount.saturate (estimatedSavingsCalc occ nodes.val)
           let samples := (dedupSortedTexts dls).take 10
           some {
-            schemaKey        := toNonEmptyOr "_" key
-            headSymbol       := toNonEmptyOr "expr" head
+            schemaKey        := NonEmptyText.ofOr "_" key
+            headSymbol       := NonEmptyText.ofOr "expr" head
             subtreeNodes     := nodes
             occurrences      := occPos
             estimatedSavings := savings
@@ -1001,61 +971,31 @@ theorem estimatedSavings_pos {occ nodes : Nat} (hOcc : 2 ≤ occ) (hNodes : 0 < 
 
 /-- `analyzeEnvironmentComplexity` is purely deterministic: equal inputs produce identical reports. -/
 theorem analyzeEnvironmentComplexity_deterministic
-    (env1 env2 : Environment) (mods1 mods2 : List Name)
-    (min1 min2 max1 max2 : Nat)
-    (hEnv : env1 = env2) (hMods : mods1 = mods2)
-    (hMin : min1 = min2) (hMax : max1 = max2) :
+    (env1 env2 : Environment) (mods1 mods2 : List Name) (min1 min2 max1 max2 : Nat)
+    (hEnv : env1 = env2) (hMods : mods1 = mods2) (hMin : min1 = min2) (hMax : max1 = max2) :
     analyzeEnvironmentComplexity env1 mods1 min1 max1 =
       analyzeEnvironmentComplexity env2 mods2 min2 max2 := by
-  subst hEnv; subst hMods; subst hMin; subst hMax
-  rfl
+  subst hEnv hMods hMin hMax; rfl
 
 /-- Returned abstraction opportunities are bounded by `maxOpportunities`. -/
 theorem analyzeEnvironmentComplexity_opportunities_le
-    (env : Environment) (targetModules : List Name)
-    (minSubtreeNodes maxOpportunities : Nat) :
+    (env : Environment) (targetModules : List Name) (minSubtreeNodes maxOpportunities : Nat) :
     (analyzeEnvironmentComplexity env targetModules minSubtreeNodes maxOpportunities).opportunities.length ≤
       maxOpportunities := by
   unfold analyzeEnvironmentComplexity
   exact List.length_take_le _ _
 
-@[simp] theorem structBundleSavingsCalc_def (occ fields : Nat) :
-    structBundleSavingsCalc occ fields = (occ - 1) * fields := rfl
-
-/-- Estimated struct-bundle factoring savings never exceed the total field footprint. -/
-theorem structBundleSavings_le_total (occ fields : Nat) :
-    structBundleSavingsCalc occ fields ≤ occ * fields := by
-  unfold structBundleSavingsCalc
-  exact Nat.mul_le_mul_right fields (Nat.sub_le occ 1)
-
-/-- Estimated struct-bundle factoring savings are monotone in both occurrence count and bundle width. -/
-theorem structBundleSavings_monotone {occ1 occ2 fields1 fields2 : Nat}
-    (hOcc : occ1 ≤ occ2) (hFields : fields1 ≤ fields2) :
-    structBundleSavingsCalc occ1 fields1 ≤ structBundleSavingsCalc occ2 fields2 := by
-  unfold structBundleSavingsCalc
-  exact Nat.mul_le_mul (Nat.sub_le_sub_right hOcc 1) hFields
-
-/-- Any repeated non-empty field bundle (`occ ≥ 2`, `fields > 0`) yields strictly positive savings. -/
-theorem structBundleSavings_pos {occ fields : Nat} (hOcc : 2 ≤ occ) (hFields : 0 < fields) :
-    0 < structBundleSavingsCalc occ fields := by
-  unfold structBundleSavingsCalc
-  exact Nat.mul_pos (by omega) hFields
-
 /-- `analyzeStructFieldBundles` is purely deterministic: equal inputs produce identical opportunities. -/
 theorem analyzeStructFieldBundles_deterministic
-    (env1 env2 : Environment) (mods1 mods2 : List Name)
-    (min1 min2 max1 max2 : Nat)
-    (hEnv : env1 = env2) (hMods : mods1 = mods2)
-    (hMin : min1 = min2) (hMax : max1 = max2) :
+    (env1 env2 : Environment) (mods1 mods2 : List Name) (min1 min2 max1 max2 : Nat)
+    (hEnv : env1 = env2) (hMods : mods1 = mods2) (hMin : min1 = min2) (hMax : max1 = max2) :
     analyzeStructFieldBundles env1 mods1 min1 max1 =
       analyzeStructFieldBundles env2 mods2 min2 max2 := by
-  subst hEnv; subst hMods; subst hMin; subst hMax
-  rfl
+  subst hEnv hMods hMin hMax; rfl
 
 /-- Returned struct field-bundle opportunities are bounded by `maxOpportunities`. -/
 theorem analyzeStructFieldBundles_bounded
-    (env : Environment) (targetModules : List Name)
-    (minBundleFields maxOpportunities : Nat) :
+    (env : Environment) (targetModules : List Name) (minBundleFields maxOpportunities : Nat) :
     (analyzeStructFieldBundles env targetModules minBundleFields maxOpportunities).length ≤
       maxOpportunities := by
   unfold analyzeStructFieldBundles

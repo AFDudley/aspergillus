@@ -25,17 +25,14 @@ open AspergillusV2.Machine.Slice0
 /-! ### Section 1: Closed Doctrine Check Summary & Outcome Records -/
 
 /-- Validated summary of a clean doctrine inspection (zero raw primitives). -/
-structure CleanSummary where
-  packageName     : PackageName
-  concepts        : List ConceptBinding
-  checkedDecls    : FiniteCount
-  checkedTheorems : FiniteCount
+structure CleanSummary extends CleanReport where
+  concepts : List ConceptBinding
   deriving Repr, BEq
 
 namespace CleanSummary
 
-def toCleanReport (s : CleanSummary) : CleanReport :=
-  ⟨s.packageName, s.checkedDecls, s.checkedTheorems⟩
+def empty (packageName : PackageName) : CleanSummary :=
+  { packageName := packageName, checkedDecls := FiniteCount.zero, checkedTheorems := FiniteCount.zero, concepts := [] }
 
 end CleanSummary
 
