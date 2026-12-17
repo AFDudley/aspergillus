@@ -495,30 +495,93 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
             (.append lakefile "\n[[lean_lib]]\nname = \"FixtureMeta\"\n"),
             (.write "FixtureMeta.lean" "namespace FixtureMeta\ndef metaRogueProc : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\nend FixtureMeta\n") ] ]⟩
   | .shellBypassesRegion =>
+    let atomicExtToolSrc :=
+      "namespace FixtureShell.ExternalTool\n\n" ++
+      "def runTrue : IO Bool := do\n" ++
+      "  let out ← IO.Process.output { cmd := \"true\" }\n" ++
+      "  pure (out.exitCode == 0)\n\n" ++
+      "end FixtureShell.ExternalTool\n"
     let chartSrc :=
-      "namespace FixtureDomain.Chart\n\ninductive Phase where\n  | ready\n  | done\n\nstructure Region where\n  phase : Phase\n\ndef step : Region → Region\n  | ⟨.ready⟩ => ⟨.done⟩\n  | ⟨.done⟩ => ⟨.done⟩\n\nend FixtureDomain.Chart\n"
+      "namespace FixtureDomain.Chart\n\n" ++
+      "inductive Command where\n  | help\n  | run\n  | bypass\n\n" ++
+      "inductive Phase where\n  | ready\n  | done\n\n" ++
+      "structure Region where\n  phase : Phase\n\n" ++
+      "def step : Region → Region\n  | ⟨.ready⟩ => ⟨.done⟩\n  | ⟨.done⟩ => ⟨.done⟩\n\n" ++
+      "end FixtureDomain.Chart\n"
     let validTrampSrc :=
-      "import FixtureDomain.Chart\nimport FixtureShell.ExternalTool\n\nnamespace FixtureShell.Trampoline\n\ndef run : IO UInt32 := do\n  let r := FixtureDomain.Chart.step ⟨.ready⟩\n  match r.phase with\n  | .ready => FixtureShell.ExternalTool.runTrue\n  | .done => FixtureShell.ExternalTool.runTrue\n\nend FixtureShell.Trampoline\n"
+      "import FixtureDomain.Chart\nimport FixtureShell.ExternalTool\n\n" ++
+      "namespace FixtureShell.Trampoline\n\n" ++
+      "private def driveRegion : IO Bool := do\n" ++
+      "  let r := FixtureDomain.Chart.step ⟨.ready⟩\n" ++
+      "  match r.phase with\n" ++
+      "  | .ready => FixtureShell.ExternalTool.runTrue\n" ++
+      "  | .done => FixtureShell.ExternalTool.runTrue\n\n" ++
+      "def run : IO UInt32 := do\n" ++
+      "  let ok ← driveRegion\n" ++
+      "  pure (if ok then 0 else 1)\n\n" ++
+      "end FixtureShell.Trampoline\n"
     let bypassTrampSrc :=
-      "import FixtureShell.ExternalTool\n\nnamespace FixtureShell.Trampoline\n\ndef run : IO UInt32 := FixtureShell.ExternalTool.runTrue\n\nend FixtureShell.Trampoline\n"
+      "import FixtureShell.ExternalTool\n\nnamespace FixtureShell.Trampoline\n\n" ++
+      "def run : IO UInt32 := do\n  let ok ← FixtureShell.ExternalTool.runTrue\n  pure (if ok then 0 else 1)\n\n" ++
+      "end FixtureShell.Trampoline\n"
     let rogueRunnerTrampSrc :=
-      validTrampSrc ++ "\ndef FixtureShell.Trampoline.rogueRun : IO UInt32 := FixtureShell.ExternalTool.runTrue\n"
+      validTrampSrc ++
+      "\ndef FixtureShell.Trampoline.rogueRun : IO UInt32 := do\n" ++
+      "  let ok ← FixtureShell.ExternalTool.runTrue\n  pure (if ok then 0 else 1)\n"
+    let imperativeCmdSrc :=
+      "import FixtureShell.ExternalTool\n\nnamespace FixtureShell.ImperativeCmd\n\n" ++
+      "def execCommand : IO UInt32 := do\n" ++
+      "  let ok ← FixtureShell.ExternalTool.runTrue\n" ++
+      "  pure (if ok then 0 else 1)\n\n" ++
+      "def execExceptCommand : ExceptT String IO UInt32 := do\n" ++
+      "  let ok ← FixtureShell.ExternalTool.runTrue\n" ++
+      "  pure (if ok then 0 else 1)\n\n" ++
+      "end FixtureShell.ImperativeCmd\n"
+    let bypassAdapterSrc :=
+      "import FixtureShell.ExternalTool\n\nnamespace FixtureShell.BypassAdapter\n\n" ++
+      "def imperativeWork : IO Unit := do\n" ++
+      "  let _ ← FixtureShell.ExternalTool.runTrue\n" ++
+      "  pure ()\n\n" ++
+      "end FixtureShell.BypassAdapter\n"
+    let multiArmBypassTrampSrc :=
+      "import FixtureDomain.Chart\nimport FixtureShell.ExternalTool\nimport FixtureShell.BypassAdapter\n\n" ++
+      "namespace FixtureShell.Trampoline\n\n" ++
+      "private def driveRegion : IO Bool := do\n" ++
+      "  let r := FixtureDomain.Chart.step ⟨.ready⟩\n" ++
+      "  match r.phase with\n" ++
+      "  | .ready => FixtureShell.ExternalTool.runTrue\n" ++
+      "  | .done => FixtureShell.ExternalTool.runTrue\n\n" ++
+      "def run (cmd : FixtureDomain.Chart.Command) : IO UInt32 :=\n" ++
+      "  match cmd with\n" ++
+      "  | .help => do\n" ++
+      "    IO.println \"usage: fixture\"\n" ++
+      "    pure 0\n" ++
+      "  | .run => do\n" ++
+      "    let ok ← driveRegion\n" ++
+      "    pure (if ok then 0 else 1)\n" ++
+      "  | .bypass => do\n" ++
+      "    FixtureShell.BypassAdapter.imperativeWork\n" ++
+      "    pure 0\n\n" ++
+      "end FixtureShell.Trampoline\n"
     let enableRegionToml :=
       FileEdit.replace lakefile
         "shellLib = \"FixtureShell\""
         "shellLib = \"FixtureShell\"\nchartModule = \"FixtureDomain.Chart\"\ntrampolineModule = \"FixtureShell.Trampoline\""
-    let regionPatch (label : String) (trampSrc mainSrc : String) : MutationPatch :=
+    let regionPatch (label : String) (trampSrc mainSrc : String)
+        (extraEdits : List FileEdit := []) (requiredSubs : List String := []) : MutationPatch :=
       { label
         edits := ⟨enableRegionToml, [
+          .write "FixtureShell/ExternalTool.lean" atomicExtToolSrc,
           .write "FixtureDomain/Chart.lean" chartSrc,
           .prepend domainFile "import FixtureDomain.Chart\n",
           .write "FixtureShell/Trampoline.lean" trampSrc,
           .prepend "FixtureShell.lean" "import FixtureShell.Trampoline\n",
-          .write mainFile mainSrc]⟩ }
+          .write mainFile mainSrc] ++ extraEdits⟩
+        requiredErrorSubstrings := requiredSubs }
     .binary ⟨
       regionPatch "Main.main bypasses Trampoline to call ExternalTool directly"
         validTrampSrc
-        "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.ExternalTool.runTrue\n",
+        "import FixtureShell\n\ndef main : IO UInt32 := do\n  let ok ← FixtureShell.ExternalTool.runTrue\n  pure (if ok then 0 else 1)\n",
       [ regionPatch "Main.main calls both ExternalTool and Trampoline (mixed bypass)"
           validTrampSrc
           "import FixtureShell\n\ndef main : IO UInt32 := do\n  let _ ← FixtureShell.ExternalTool.runTrue\n  FixtureShell.Trampoline.run\n",
@@ -527,7 +590,24 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.Trampoline.run\n",
         regionPatch "Trampoline exposes rogue public IO runner bypassing chartModule"
           rogueRunnerTrampSrc
-          "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.Trampoline.run\n" ]⟩
+          "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.Trampoline.run\n",
+        regionPatch "non-trampoline shellLib declares public IO UInt32 / ExceptT IO UInt32 command runner (FCIS-1)"
+          validTrampSrc
+          "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.Trampoline.run\n"
+          [ .write "FixtureShell/ImperativeCmd.lean" imperativeCmdSrc,
+            .prepend "FixtureShell.lean" "import FixtureShell.ImperativeCmd\n" ]
+          [ "FixtureShell.ImperativeCmd.execCommand",
+            "FixtureShell.ImperativeCmd.execExceptCommand",
+            "returns an IO UInt32 exit code" ],
+        regionPatch "Trampoline multi-arm match on pure Command has arm calling shellLib IO Unit bypassing chartModule (FCIS-2)"
+          multiArmBypassTrampSrc
+          "import FixtureShell\n\ndef main : IO UInt32 := FixtureShell.Trampoline.run .run\n"
+          [ .write "FixtureShell/BypassAdapter.lean" bypassAdapterSrc,
+            .prepend "FixtureShell.lean" "import FixtureShell.BypassAdapter\n" ]
+          [ "FixtureShell.Trampoline.run",
+            "FixtureDomain.Chart.Command",
+            "FixtureShell.BypassAdapter.imperativeWork",
+            "without reaching chartModule" ] ]⟩
   | .forbiddenEscapeHatch => .binary ⟨
       patch "head!" (.append domainFile "\ndef headBang (xs : List Nat) : Nat := xs.head!\n"),
       [ patch "getD" (.append domainFile "\ndef withDefault (o : Option Nat) : Nat := o.getD 0\n"),
@@ -1982,10 +2062,15 @@ private def runPositiveFixtureE2E (ops : HarnessOps) (bin scratch : System.FileP
   finally
     let _ ← (IO.FS.removeDirAll base).toBaseIO
 
-/-- Positive-control E2E for `Region`-driven shell entrypoint confinement
+/-- Positive-control E2E for FCIS `Region`-driven shell entrypoint confinement
     (`checkShellRegionConfinement`): `[exophial] chartModule = "PureCore.Chart"` +
-    `trampolineModule = "AppShell.Trampoline"` where `Main.main` routes cleanly through
-    `AppShell.Trampoline` driving `PureCore.Chart.Region` → PASS (exit 0).
+    `trampolineModule = "AppShell.Trampoline"` where:
+    - pure core defines `PureCore.Command` (`help | run`) and `PureCore.Chart.Region`/`Out`,
+    - non-trampoline `AppShell.ExternalTool` / `AppShell.Adapter` expose atomic `IO Bool` effect
+      interpreters (zero `IO UInt32` exit-code runners outside `trampolineModule`),
+    - `AppShell.Trampoline.run` dispatches `.help` via pure stdout text (zero `shellLib` `IO`)
+      and `.run` via `driveRegion` (`PureCore.Chart.Region`) + `renderOutcome : Out → IO UInt32`,
+    - `Main.main` routes strictly through `AppShell.Trampoline.run` → PASS (exit 0).
     (All negative refusals live authoritatively in `counterexample`.) -/
 private def runRegionConfinementPositiveE2E (ops : HarnessOps) (bin scratch : System.FilePath)
     (lakeEnv : Array (String × Option String)) : IO (Except String Unit) :=
@@ -1994,12 +2079,28 @@ private def runRegionConfinementPositiveE2E (ops : HarnessOps) (bin scratch : Sy
       ["PureCore", "AppShell", "region_app", "region_tests"] "region_tests"
       [("shellLib", "\"AppShell\""), ("chartModule", "\"PureCore.Chart\""), ("trampolineModule", "\"AppShell.Trampoline\"")]
       ["PureCore", "AppShell"] [("region_app", "Main"), ("region_tests", "Tests.Main")]),
-    ("PureCore.lean", "import PureCore.Chart\n"),
+    ("PureCore.lean", r##"import PureCore.Chart
+
+namespace PureCore
+
+inductive Command where
+  | help
+  | run
+
+end PureCore
+"##),
     ("PureCore/Chart.lean", r##"namespace PureCore.Chart
 
 inductive Phase where
   | ready
   | done
+
+inductive Effect where
+  | ping
+
+inductive Out where
+  | ok
+  | failed
 
 structure Region where
   phase : Phase
@@ -2010,22 +2111,64 @@ def step : Region → Region
 
 end PureCore.Chart
 "##),
-    ("AppShell.lean", "import AppShell.ExternalTool\nimport AppShell.Trampoline\n"),
-    ("AppShell/ExternalTool.lean", externalToolRunTrueSrc "AppShell.ExternalTool"),
-    ("AppShell/Trampoline.lean", r##"import PureCore.Chart
+    ("AppShell.lean", "import AppShell.ExternalTool\nimport AppShell.Adapter\nimport AppShell.Trampoline\n"),
+    ("AppShell/ExternalTool.lean", r##"namespace AppShell.ExternalTool
+
+def runTrue : IO Bool := do
+  let out ← IO.Process.output { cmd := "true" }
+  pure (out.exitCode == 0)
+
+end AppShell.ExternalTool
+"##),
+    ("AppShell/Adapter.lean", r##"import PureCore.Chart
 import AppShell.ExternalTool
+
+namespace AppShell.Adapter
+
+def execEffect : PureCore.Chart.Effect → IO Bool
+  | .ping => AppShell.ExternalTool.runTrue
+
+end AppShell.Adapter
+"##),
+    ("AppShell/Trampoline.lean", r##"import PureCore
+import PureCore.Chart
+import AppShell.Adapter
 
 namespace AppShell.Trampoline
 
-def run : IO UInt32 := do
+private def driveRegion : IO PureCore.Chart.Out := do
   let r := PureCore.Chart.step ⟨.ready⟩
-  match r.phase with
-  | .ready => AppShell.ExternalTool.runTrue
-  | .done  => AppShell.ExternalTool.runTrue
+  let ok ←
+    match r.phase with
+    | .ready => AppShell.Adapter.execEffect .ping
+    | .done  => AppShell.Adapter.execEffect .ping
+  pure (if ok then .ok else .failed)
+
+private def renderOutcome : PureCore.Chart.Out → IO UInt32
+  | .ok => do
+    IO.println "ok"
+    pure 0
+  | .failed => do
+    IO.eprintln "failed"
+    pure 1
+
+def run (cmd : PureCore.Command) : IO UInt32 :=
+  match cmd with
+  | .help => do
+    IO.println "usage: region_app"
+    pure 0
+  | .run => do
+    let out ← driveRegion
+    renderOutcome out
 
 end AppShell.Trampoline
 "##),
-    ("Main.lean", "import AppShell\n\ndef main : IO UInt32 :=\n  AppShell.Trampoline.run\n"),
+    ("Main.lean", r##"import AppShell
+
+def main (args : List String) : IO UInt32 :=
+  let cmd : PureCore.Command := if args.isEmpty then .run else .help
+  AppShell.Trampoline.run cmd
+"##),
     ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")]
 
 /-- Positive-control E2E for `[exophial]` `metaLib`, `testLib`, `emitterLibs`, hygienic `command_elab`

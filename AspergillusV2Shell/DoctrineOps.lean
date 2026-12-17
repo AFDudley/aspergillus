@@ -78,6 +78,19 @@ inductive BuildGraphCheckOutcome where
   | violations    (items : List ViolationKind)
   | readyForEnv   (graph : DiscoveredBuildGraph)
 
+/-- Single-pass loaded repository `Lean.Environment` together with its verified build graph,
+    canonical sysroot library path, scrubbed search path, Lake source search path, and
+    non-sysroot `.olean` directories. Produced once by `loadRepoLeanEnvWith` so callers can
+    pass the loaded environment to `inspectLoadedLeanEnvWith` and reuse `env` without
+    re-importing `disc.checkedModules`. -/
+structure LoadedRepoEnv where
+  disc                : DiscoveredBuildGraph
+  env                 : Lean.Environment
+  canonSysrootLib     : System.FilePath
+  searchPath          : List System.FilePath
+  lakeSrcPath         : List System.FilePath
+  nonSysrootOleanDirs : List System.FilePath
+
 private abbrev DoctrineM := ExceptT Refusal IO
 
 private def liftPure {α : Type} (tag : String) (remedy : NonEmptyText) (res : Except String α)
@@ -1334,16 +1347,13 @@ def checkBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
   verifyModulesFreshAndOptions ops repoRoot irDir oleanDir [oleanDir] disc.checkedModules "" oleanRemedy
   return .readyForEnv disc
 
-/-- Phase 2 (environment inspection): resolve and verify pinned `LEAN_SYSROOT`, load compiled
-    modules with ambient `LEAN_PATH` scrubbed, verify transitive non-sysroot modules, replay every
-    non-sysroot declaration through `Lean.Kernel.Environment.replay`, and run `TypeDoctrine`,
-    `ProofQuality`, shell confinement, production safety, source-command allowlist, and Concept
-    docstring extraction. -/
-def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
-    (disc : DiscoveredBuildGraph) : ExceptT Refusal IO CheckOutcome := do
-  let oleanRemedy := NonEmptyText.ofLiteral "run `lake build` to compile up-to-date .olean artifacts with strict options"
+/-- Phase 2a (environment loading): resolve and verify pinned `LEAN_SYSROOT`, compute Lake's
+    scrubbed `LEAN_PATH` / `LEAN_SRC_PATH` and non-sysroot `.olean` directories, configure
+    `Lean.searchPathRef` directly (ignoring ambient `LEAN_PATH`), and import
+    `disc.checkedModules` once via `Lean.importModules`. -/
+def loadRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+    (disc : DiscoveredBuildGraph) : ExceptT Refusal IO LoadedRepoEnv := do
   let envRemedy := NonEmptyText.ofLiteral "run `lake build` and ensure Lean toolchain matches lean-toolchain"
-  let irDir := disc.buildDir / "ir"
   let oleanDir := disc.buildDir / "lib" / "lean"
   let (sysroot, canonSysrootLib) ← discoverLeanSysroot ops repoRoot envRemedy
   let lakeSearchPath := System.SearchPath.parse (← lakePrintEnv ops "LEAN_PATH" repoRoot envRemedy)
@@ -1372,6 +1382,34 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     catch e =>
       return .error s!"Lean.importModules failed during TypeDoctrine inspection: {e}")
 
+  return {
+    disc                := disc
+    env                 := env
+    canonSysrootLib     := canonSysrootLib
+    searchPath          := searchPath
+    lakeSrcPath         := lakeSrcPath
+    nonSysrootOleanDirs := nonSysrootOleanDirs
+  }
+
+/-- Phase 2b (doctrine inspection over an already-loaded `LoadedRepoEnv`): verify transitive
+    non-sysroot modules, replay every non-sysroot declaration through
+    `Lean.Kernel.Environment.replay`, and run `TypeDoctrine`, `ProofQuality`, shell confinement,
+    production safety, source-command allowlist, `TestDoctrine`, `ModuleRoleAllowlist`,
+    `ReachabilityAndLedger`, and Concept docstring extraction without re-importing
+    `loaded.disc.checkedModules`. -/
+def inspectLoadedLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+    (loaded : LoadedRepoEnv) : ExceptT Refusal IO CheckOutcome := do
+  let oleanRemedy := NonEmptyText.ofLiteral "run `lake build` to compile up-to-date .olean artifacts with strict options"
+  let envRemedy := NonEmptyText.ofLiteral "run `lake build` and ensure Lean toolchain matches lean-toolchain"
+  let disc := loaded.disc
+  let env := loaded.env
+  let canonSysrootLib := loaded.canonSysrootLib
+  let searchPath := loaded.searchPath
+  let lakeSrcPath := loaded.lakeSrcPath
+  let nonSysrootOleanDirs := loaded.nonSysrootOleanDirs
+  let irDir := disc.buildDir / "ir"
+  let oleanDir := disc.buildDir / "lib" / "lean"
+
   -- Derive trusted stdlib membership strictly from canonical sysroot `.olean` provenance.
   let sysrootModules ← computeSysrootModules env canonSysrootLib nonSysrootOleanDirs envRemedy
 
@@ -1394,6 +1432,7 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     else externalModules.toArray.map fun m => { module := m }
   liftIOExcept "kernel-replay: " envRemedy (do
     try
+      Lean.searchPathRef.set searchPath
       let baseEnv ← Lean.importModules externalImports {}
       let _ ← Lean.Kernel.Environment.replay localConsts baseEnv.toKernelEnv
       return .ok ()
@@ -1594,6 +1633,13 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     checkedDecls    := declsCount
     checkedTheorems := thmsCount
   }
+
+/-- Phase 2 (environment inspection): load the repository's `Lean.Environment` once via
+    `loadRepoLeanEnvWith` and run `inspectLoadedLeanEnvWith`. -/
+def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+    (disc : DiscoveredBuildGraph) : ExceptT Refusal IO CheckOutcome := do
+  let loaded ← loadRepoLeanEnvWith ops repoRoot disc
+  inspectLoadedLeanEnvWith ops repoRoot loaded
 
 /-- Discover `lakefile.toml` in `repoRoot` and run `inspectLeanEnvWith` (returning an empty clean
     summary when `repoRoot` has no Lean project). Designed for two-phase callers (e.g. `exophial5`)

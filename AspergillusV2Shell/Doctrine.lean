@@ -66,6 +66,18 @@ def checkBuildGraph (repoRoot : System.FilePath) :
     ExceptT Refusal IO BuildGraphCheckOutcome :=
   checkBuildGraphWith defaultDoctrineOps repoRoot
 
+/-- Load the repository's compiled `Lean.Environment` and verified metadata once using
+    `defaultDoctrineOps`. -/
+def loadRepoLeanEnv (repoRoot : System.FilePath) (disc : DiscoveredBuildGraph) :
+    ExceptT Refusal IO LoadedRepoEnv :=
+  loadRepoLeanEnvWith defaultDoctrineOps repoRoot disc
+
+/-- Inspect an already-loaded `LoadedRepoEnv` using `defaultDoctrineOps` without
+    re-importing `loaded.disc.checkedModules`. -/
+def inspectLoadedLeanEnv (repoRoot : System.FilePath) (loaded : LoadedRepoEnv) :
+    ExceptT Refusal IO CheckOutcome :=
+  inspectLoadedLeanEnvWith defaultDoctrineOps repoRoot loaded
+
 /-- Inspect the compiled `Lean.Environment` using `defaultDoctrineOps`. -/
 def inspectLeanEnv (repoRoot : System.FilePath) (disc : DiscoveredBuildGraph) :
     ExceptT Refusal IO CheckOutcome :=

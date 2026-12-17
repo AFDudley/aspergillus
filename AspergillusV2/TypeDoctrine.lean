@@ -3808,6 +3808,169 @@ private def isIOReturnType (m : Std.HashMap Name ConstantInfo) (e : Expr) : Bool
       | _ => .stop false)
     (fun _ => false) e
 
+private def isExitCodeResultType (m : Std.HashMap Name ConstantInfo) (e : Expr) : Bool :=
+  unfoldTypeAliasHead m peelMData
+    (fun cur =>
+      match cur.getAppFn, cur.getAppArgs.toList with
+      | .const nm _, [] =>
+        if nm == ``UInt32 then .stop true else .unfold
+      | .const nm _, [_, inner] =>
+        if nm == ``Except then .descend inner else .unfold
+      | .const _ _, _ => .unfold
+      | _, _ => .stop false)
+    (fun _ => false) e
+
+private def ioMonadResultArg? (cur : Expr) : Option Expr :=
+  match cur.getAppFn, cur.getAppArgs.toList with
+  | .const nm _, [res] =>
+    if nm == ``IO || nm == ``BaseIO then some res else none
+  | .const nm _, [_, res] =>
+    if nm == ``EIO then some res else none
+  | .const nm _, [_, s, res] =>
+    if nm == ``EST || (nm == ``EStateM && (peelMData s).isConstOf ``IO.RealWorld) then some res
+    else none
+  | _, _ => none
+
+/-- True iff `ty` is an `IO`-returning declaration whose unwrapped result type is `UInt32`
+    (including `IO UInt32`, `BaseIO UInt32`, `EIO _ UInt32`, `ExceptT _ IO UInt32`,
+    `ReaderT _ IO UInt32`, and custom monad abbreviations unfolding to `... → IO UInt32`). -/
+private def returnsIOExitCode (constMap : Std.HashMap Name ConstantInfo) (ty : Expr) : Bool :=
+  unfoldTypeAliasHead constMap (fun x => peelMData (returnTypeOf x))
+    (fun ret =>
+      match ioMonadResultArg? ret with
+      | some resTy => .stop (isExitCodeResultType constMap resTy)
+      | none =>
+        match ret.getAppFn with
+        | .const nm _ =>
+          if isForbiddenIOMonadName nm then .stop false else .unfold
+        | _ => .stop false)
+    (fun _ => false) ty
+
+/-- `MatcherInfo` of matcher `nm`, read from `.olean` module entries (`loadExts := false`-safe). -/
+private def trampolineMatcherInfoOf (env : Environment) (nm : Name) : Option Lean.Meta.MatcherInfo :=
+  (env.getModuleIdxFor? nm).bind fun modIdx =>
+    ((Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).find? (·.name == nm)).map (·.info)
+
+/-- True iff `indNm` is a multi-constructor inductive declared in `pureSet`. -/
+private def isPureMultiCtorInductive (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
+    (pureSet : Std.HashSet Name) (indNm : Name) : Bool :=
+  match moduleNameOf env indNm, constMap[indNm]? with
+  | some mn, some (.inductInfo iv) =>
+    pureSet.contains mn && iv.ctors.length ≥ 2
+  | _, _ => false
+
+/-- If `e` is a `Match.Extension` matcher or `casesOn`/`casesAuxOn`/`recOn`/`rec` elimination
+    over a multi-constructor inductive in `pureSet`, return `(inductiveName, armExprs)`. -/
+private def pureMultiCtorElimArms? (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
+    (pureSet : Std.HashSet Name) (e : Expr) : Option (Name × List Expr) :=
+  let args := e.getAppArgs.toList
+  match e.getAppFn with
+  | .const nm _ =>
+    match trampolineMatcherInfoOf env nm with
+    | some info =>
+      match constMap[nm]? with
+      | some ci =>
+        let doms := collectParamDomains ci.type
+        let discrTys := (doms.drop (info.numParams + 1)).take info.numDiscrs
+        let pureInd? : Option Name :=
+          discrTys.findSome? fun dTy =>
+            match (peelMData (unfoldTypeHead constMap dTy)).getAppFn with
+            | .const indNm _ =>
+              if isPureMultiCtorInductive env constMap pureSet indNm then some indNm else none
+            | _ => none
+        match pureInd? with
+        | some indNm =>
+          let alts := (args.drop (info.numParams + 1 + info.numDiscrs)).take info.numAlts
+          if alts.length ≥ 2 then some (indNm, alts) else none
+        | none => none
+      | none => none
+    | none =>
+      let last := lastNameComponent nm
+      let indNm := nm.getPrefix
+      if isPureMultiCtorInductive env constMap pureSet indNm then
+        match constMap[indNm]? with
+        | some (.inductInfo iv) =>
+          let alts : List Expr :=
+            if last == "casesOn" || last == "casesAuxOn" || last == "recOn" then
+              (args.drop (iv.numParams + 1 + iv.numIndices + 1)).take iv.ctors.length
+            else if last == "rec" then
+              (args.drop (iv.numParams + 1)).take iv.ctors.length
+            else []
+          if alts.length ≥ 2 then some (indNm, alts) else none
+        | _ => none
+      else none
+  | _ => none
+
+/-- Collect constants referenced in the computational body of `e`, resolving `.bvar` references
+    to enclosing `let`-bound expressions stored in `letEnv`. -/
+private def collectExprConstsWithLets (letEnv : List (Std.HashSet Name)) :
+    Expr → Std.HashSet Name → Std.HashSet Name
+  | .const nm _, acc => acc.insert nm
+  | .bvar k, acc =>
+    match letEnv[k]? with
+    | some cs => cs.fold (fun s c => s.insert c) acc
+    | none => acc
+  | .app f a, acc =>
+    let acc1 := collectExprConstsWithLets letEnv f acc
+    collectExprConstsWithLets letEnv a acc1
+  | .lam _ _ b _, acc =>
+    collectExprConstsWithLets ({} :: letEnv) b acc
+  | .forallE _ _ b _, acc =>
+    collectExprConstsWithLets ({} :: letEnv) b acc
+  | .letE _ _ v b _, acc =>
+    let vConsts := collectExprConstsWithLets letEnv v {}
+    collectExprConstsWithLets (vConsts :: letEnv) b acc
+  | .mdata _ inner, acc =>
+    collectExprConstsWithLets letEnv inner acc
+  | .proj _ _ s, acc =>
+    collectExprConstsWithLets letEnv s acc
+  | _, acc => acc
+
+mutual
+  /-- Walk every full application head in `e` exactly once, tracking enclosing `let` bindings
+      and recursing into every branch arm so nested matches are also inspected. -/
+  private def walkTrampolineBranches
+      (checkApp : List (Std.HashSet Name) → Expr → List ViolationKind)
+      (letEnv : List (Std.HashSet Name)) : Expr → List ViolationKind
+    | e@(.app f a) =>
+      checkApp letEnv e ++
+      walkTrampolineAppSpine checkApp letEnv f ++
+      walkTrampolineBranches checkApp letEnv a
+    | .lam _ _ b _ =>
+      walkTrampolineBranches checkApp ({} :: letEnv) b
+    | .forallE _ _ b _ =>
+      walkTrampolineBranches checkApp ({} :: letEnv) b
+    | .letE _ _ v b _ =>
+      let vConsts := collectExprConstsWithLets letEnv v {}
+      walkTrampolineBranches checkApp letEnv v ++
+      walkTrampolineBranches checkApp (vConsts :: letEnv) b
+    | .mdata _ inner =>
+      walkTrampolineBranches checkApp letEnv inner
+    | .proj _ _ s =>
+      walkTrampolineBranches checkApp letEnv s
+    | _ => []
+
+  private def walkTrampolineAppSpine
+      (checkApp : List (Std.HashSet Name) → Expr → List ViolationKind)
+      (letEnv : List (Std.HashSet Name)) : Expr → List ViolationKind
+    | .app f a =>
+      walkTrampolineAppSpine checkApp letEnv f ++
+      walkTrampolineBranches checkApp letEnv a
+    | .mdata _ inner =>
+      walkTrampolineAppSpine checkApp letEnv inner
+    | .lam _ _ b _ =>
+      walkTrampolineBranches checkApp ({} :: letEnv) b
+    | .forallE _ _ b _ =>
+      walkTrampolineBranches checkApp ({} :: letEnv) b
+    | .letE _ _ v b _ =>
+      let vConsts := collectExprConstsWithLets letEnv v {}
+      walkTrampolineBranches checkApp letEnv v ++
+      walkTrampolineBranches checkApp (vConsts :: letEnv) b
+    | .proj _ _ s =>
+      walkTrampolineBranches checkApp letEnv s
+    | _ => []
+end
+
 /-- Visit-once reachability search over `env`'s constant dependency graph, descending only into
     non-theorem constants whose defining module lies in `walkableMods` (and never descending past
     `stopMods`). Returns the first reached constant satisfying `hit`, or `none`. -/
@@ -3826,8 +3989,8 @@ private def findReachableConst (env : Environment)
           | some ci => .cont none (usedConstants ci)
       | none => .cont none []
 
-/-- Enforce `Region`-driven shell entrypoint confinement when a repository declares
-    `[exophial].chartModule` and `[exophial].trampolineModule`:
+/-- Enforce `Region`-driven Functional Core, Imperative Shell (FCIS) entrypoint confinement when
+    a repository declares `[exophial].chartModule` and `[exophial].trampolineModule`:
     1. Both keys must be paired (if both are `.none`, returns `[]`; if only one is `.some`,
        refuses with `.invalidBuildGraph`).
     2. `chartModule` must be a pure core module (in `pureMods`, never in `shellMods`), present in
@@ -3841,7 +4004,15 @@ private def findReachableConst (env : Environment)
        bypassing the pure statechart.
     5. Every `main` entrypoint declaration in `exeMods` must transitively reach `trampolineModule`
        and must NOT bypass `trampolineModule` to call `authorizedToolModules` or other `shellLib`
-       modules directly. -/
+       modules directly.
+    6. Positive Exit-Code Ownership (FCIS-1): OS exit-code production (`IO UInt32`, `BaseIO UInt32`,
+       `EIO _ UInt32`, `ExceptT _ IO UInt32`, `ReaderT _ IO UInt32`, or aliases thereof) belongs
+       strictly to `exeMods` and `trampolineModule`; non-trampoline `shellLib` modules (excluding
+       `testHarnessModule`) must expose atomic effect interpreters, not `IO UInt32` command runners.
+    7. Positive Per-Branch `Region` Dispatch (FCIS-2): for every `casesOn`/`*.match_*` elimination
+       over a pure-core multi-constructor inductive inside an `IO UInt32`-returning dispatcher in
+       `trampolineModule`, any branch arm that transitively calls a non-trampoline `shellLib` `IO`
+       declaration must also transitively reach `chartModule`. -/
 def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
     (pureMods shellMods exeMods : List Name) : List ViolationKind :=
   match snap.exophial.chartModule, snap.exophial.trampolineModule with
@@ -3912,27 +4083,57 @@ def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
           match snap.exophial.shellLib with
           | .named s => some (s.raw ++ ".ExternalTool").toName
           | .unnamed => none
-        let (trampDecls, trampPublicIORunners, mainDecls) :=
-          foldConstants env (([] : List Name), ([] : List Name), ([] : List Name)) fun (td, ioR, md) nm ci =>
-            match moduleNameOf env nm with
-            | some mn =>
-              if mn == trampName then
-                match ci with
-                | .defnInfo _ | .opaqueInfo _ =>
-                  let ioR' :=
-                    if !isStructuralCompilerAuxInTrampoline env nm && isIOReturnType constMap ci.type then nm :: ioR
-                    else ioR
-                  (nm :: td, ioR', md)
-                | _ => (td, ioR, md)
-              else if exeSet.contains mn then
-                match ci with
-                | .defnInfo _ | .opaqueInfo _ =>
-                  if !Lean.isPrivateName nm && (nm == `main || lastNameComponent nm == "main") then
-                    (td, ioR, nm :: md)
-                  else (td, ioR, md)
-                | _ => (td, ioR, md)
-              else (td, ioR, md)
-            | none => (td, ioR, md)
+        let testHarnessMod? : Option Name :=
+          match snap.exophial.testHarnessModule with
+          | .some th => some th.raw.toName
+          | .none => none
+        let (trampDecls, trampPublicIORunners, trampExitDispatchers, nonTrampShellExitDecls, mainDecls) :=
+          foldConstants env
+            (([] : List Name), ([] : List Name), ([] : List (Name × Expr)), ([] : List (Name × Name)), ([] : List Name))
+            fun (td, ioR, txD, shExit, md) nm ci =>
+              match moduleNameOf env nm with
+              | some mn =>
+                if mn == trampName then
+                  match ci with
+                  | .defnInfo dv =>
+                    let ioR' :=
+                      if !isStructuralCompilerAuxInTrampoline env nm && isIOReturnType constMap dv.type then
+                        nm :: ioR
+                      else ioR
+                    let txD' :=
+                      if !isStructuralAuxDecl env nm && returnsIOExitCode constMap dv.type then
+                        (nm, dv.value) :: txD
+                      else txD
+                    (nm :: td, ioR', txD', shExit, md)
+                  | .opaqueInfo ov =>
+                    let ioR' :=
+                      if !isStructuralCompilerAuxInTrampoline env nm && isIOReturnType constMap ov.type then
+                        nm :: ioR
+                      else ioR
+                    (nm :: td, ioR', txD, shExit, md)
+                  | _ => (td, ioR, txD, shExit, md)
+                else if shellSet.contains mn then
+                  if testHarnessMod? == some mn then (td, ioR, txD, shExit, md)
+                  else
+                    match ci with
+                    | .defnInfo dv =>
+                      if !isStructuralCompilerAuxInTrampoline env nm && returnsIOExitCode constMap dv.type then
+                        (td, ioR, txD, (nm, mn) :: shExit, md)
+                      else (td, ioR, txD, shExit, md)
+                    | .opaqueInfo ov =>
+                      if !isStructuralCompilerAuxInTrampoline env nm && returnsIOExitCode constMap ov.type then
+                        (td, ioR, txD, (nm, mn) :: shExit, md)
+                      else (td, ioR, txD, shExit, md)
+                    | _ => (td, ioR, txD, shExit, md)
+                else if exeSet.contains mn then
+                  match ci with
+                  | .defnInfo _ | .opaqueInfo _ =>
+                    if !Lean.isPrivateName nm && (nm == `main || lastNameComponent nm == "main") then
+                      (td, ioR, txD, shExit, nm :: md)
+                    else (td, ioR, txD, shExit, md)
+                  | _ => (td, ioR, txD, shExit, md)
+                else (td, ioR, txD, shExit, md)
+              | none => (td, ioR, txD, shExit, md)
         let reachesChart (seeds : List Name) : Bool :=
           (findReachableConst env pureAndShellSet {} (fun c => moduleNameOf env c == some chartName) seeds).isSome
         let trampViols : List ViolationKind :=
@@ -3945,6 +4146,39 @@ def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
               else
                 some (mkViol .shellBypassesRegion nm.toString
                   s!"public IO runner '{nm}' in trampolineModule '{tm.raw}' does not transitively reference chartModule '{cm.raw}'")
+        let shellExitCodeViols : List ViolationKind :=
+          nonTrampShellExitDecls.map fun (nm, mn) =>
+            mkViol .shellBypassesRegion nm.toString
+              s!"non-trampoline shellLib declaration '{nm}' in '{mn}' returns an IO UInt32 exit code; non-trampoline shellLib modules must expose atomic effect interpreters, while OS exit-code production is owned exclusively by trampolineModule '{tm.raw}'"
+        let isNonTrampShellIO (c : Name) : Bool :=
+          match moduleNameOf env c with
+          | some mn =>
+            if shellSet.contains mn && mn != trampName then
+              match constMap[c]? with
+              | some (.defnInfo dv) => !isStructuralAuxDecl env c && isIOReturnType constMap dv.type
+              | some (.opaqueInfo ov) => !isStructuralAuxDecl env c && isIOReturnType constMap ov.type
+              | _ => false
+            else false
+          | none => false
+        let findReachableNonTrampShellIO (seeds : List Name) : Option Name :=
+          findReachableConst env shellSet {} isNonTrampShellIO seeds
+        let trampBranchViols : List ViolationKind :=
+          trampExitDispatchers.flatMap fun (declName, bodyVal) =>
+            let dispName := (userName declName).toString
+            walkTrampolineBranches (fun letEnv e =>
+              match pureMultiCtorElimArms? env constMap pureSet e with
+              | none => []
+              | some (indNm, alts) =>
+                alts.zipIdx.filterMap fun (armExpr, armIdx) =>
+                  let armConsts := (collectExprConstsWithLets letEnv armExpr {}).fold (fun acc c => c :: acc) []
+                  match findReachableNonTrampShellIO armConsts with
+                  | none => none
+                  | some shellIO =>
+                    if reachesChart armConsts then none
+                    else
+                      some (mkViol .shellBypassesRegion dispName
+                        s!"branch #{armIdx + 1} of match on pure inductive '{indNm}' in '{dispName}' calls non-trampoline shellLib IO '{shellIO}' without reaching chartModule '{cm.raw}'")
+            ) [] bodyVal
         let mainViols : List ViolationKind :=
           mainDecls.flatMap fun nm =>
             let reachViol :=
@@ -3966,7 +4200,7 @@ def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
                 [mkViol .shellBypassesRegion nm.toString
                   s!"executable entrypoint '{nm}' bypasses trampolineModule '{tm.raw}' to call '{bypassed}' in {kindLabel} '{bypassedMod}'"]
             reachViol ++ bypassViol
-        trampViols ++ mainViols
+        trampViols ++ shellExitCodeViols ++ trampBranchViols ++ mainViols
 
 /-- Enforce production safety (`sorry`, `unsafe`, `partial`/`opaque` outside `@[extern]` in
     authorized `ExternalTool` modules, `partial_fixpoint`, non-standard axioms, `Init.Util` debug
