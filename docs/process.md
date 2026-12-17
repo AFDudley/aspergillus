@@ -4,7 +4,8 @@
 
 How to structure work on a verified machine, in one place: the practice, the
 canonical ordering, and the procedure. `glossary.md` is the vocabulary
-authority; `docs/implementation.md` specifies the concrete Lean 4 architecture.
+authority; `docs/invariants.md` and `docs/writing-lean.md` specify the Stratum-1
+invariants and concrete Lean 4 FCIS architecture.
 
 Harel gives a formalism and no procedure. The procedure is in Samek, Abrial,
 Dijkstra, Wirth, Lamport, Jackson, Hughes, Bernhardt, Seemann, and Percival.

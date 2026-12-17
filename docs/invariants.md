@@ -9,11 +9,10 @@ applicable rung: `Construction → Proof → Check`) or a **`domain-assumption`*
 (an external boundary fact verified at runtime).
 
 **Slice-0 scope:** Slice 0 enforces all Core, Contract, Architecture/Purity,
-Logical-Pillar, Temporal, Double-Loop Testing, and Doctrine/Proof-Quality
-invariants end-to-end through the compiled `aspergillus` binary. Existing pure
-foundations (`ByteSpan`, `DisjointSpans`, `CstNode`/`Contraction`,
-`StatementCertificate`, `Mend.{Classify,Graph}`) also satisfy their Stratum-2/3
-type and proof invariants now and wire into CLI verbs in Slices 1–2.
+Logical-Pillar, Temporal, Double-Loop Testing, Doctrine/Proof-Quality,
+Module-Role Allowlist, `Main.main` Reachability, Invariant-Ledger Coverage,
+Contraction, and `ExprCompression` invariants end-to-end through the compiled
+`aspergillus` binary and `AspergillusV2Shell.DoctrineOps` (`LoadedRepoEnv`).
 
 ---
 
@@ -63,7 +62,7 @@ type and proof invariants now and wire into CLI verbs in Slices 1–2.
 - **INV-LOGIC-02** (`machine-clause`, rung: `Construction`, Completeness):
   Every `Machine.step`, CLI parser, `ViolationTag.code`, and `counterexample : ViolationTag → NonEmpty MutationPatch` match is total and exhaustive under `warningAsError = true` (zero `_ =>` catch-alls over closed sums).
 - **INV-LOGIC-03** (`machine-clause`, rung: `Proof`, Conservation):
-  `Certificate.compare` returns `[]` iff `NoHarm` holds; `Mend.topoOrder` preserves all graph modules without duplication or loss and orders dependencies strictly before dependents.
+  `TestDoctrine.checkTestDoctrine` conserves all per-module findings without loss across module lists (`length_checkTestDoctrine_cons`), and `ModuleRoleAllowlist.filterSubsumedRoleFindings` / `ReachabilityAndLedger.filterSubsumedReachabilityFindings` never drop a refusal.
 - **INV-LOGIC-04** (`machine-clause`, rung: `Construction + Check`, Substance):
   Every `ViolationTag` has a real compiling counterexample verified against the real compiled `aspergillus` binary (exact-tag refusal), confirmed live by mechanical sabotage (stubbing violations flips every tag red).
 
@@ -78,7 +77,7 @@ type and proof invariants now and wire into CLI verbs in Slices 1–2.
 - **INV-TEMP-04** (`machine-clause`, rung: `Proof`, Controllability):
   Every shell refusal event drives any non-terminal state cleanly to `.done (.refused r)` without panicking or leaking partial state.
 - **INV-TEMP-05** (`machine-clause`, rung: `Proof`, Contraction Termination & Monotonicity):
-  `Syntax.contractFixpoint` terminates by `termination_by t.nodeCount` (zero fuel), never increases `nodeCount`, and preserves `accepts`.
+  `Contraction.runContraction` terminates by well-founded rank (`contraction_terminates`, zero fuel), never increases `sourceBytes`, and preserves the oracle predicate.
 
 ## 6. Formal Double Loop: Inner-Loop & Outer-Loop E2E Invariants (`process.md` §8.0, §8.4, §8.8)
 

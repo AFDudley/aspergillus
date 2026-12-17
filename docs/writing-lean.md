@@ -1,21 +1,18 @@
-# Writing Lean in `exophial5`
+# Writing Lean in `aspergillus` (`v2`)
 
-> *"Exophial is a logic system for generating proven code from human utterances."*
-
-How Lean 4.35.0 is written in this repository. This guide pairs with
-`docs/process.md` (the methodology), `docs/DESIGN.md` (FCIS composition),
-`docs/implementation.md` (architecture), and `docs/the-bootstrap.md` (Stage-0
-bootstrap).
+How Lean 4.35.0 is written in `aspergillus` v2 and enforced across Lean target
+repositories. This guide pairs with `docs/process.md` (the methodology),
+`docs/invariants.md` (Stratum-1 invariants), `docs/writing-proofs.md`
+(software-proof discipline), and `docs/the-mutation-check.md` (adversarial
+mutation verification).
 
 **Primary authority:** David Thrane Christiansen, *Functional Programming in
 Lean* (official Lean 4 book, `lean-lang.org/functional_programming_in_lean/`),
 complemented by *The Lean Language Reference*, *Theorem Proving in Lean 4*, and
 Lean core's `doc/std/style.md` and `doc/std/naming.md`.
 
-Every line of Stage-0 Lean is hand-written to serve as the known-good target
-that Stage 1's `abstract` recovers and `refine` reproduces
-(`docs/the-bootstrap.md`). Write idiomatic functional Lean directly rather than
-writing imperative code and trying to patch it with custom lint rules.
+Write idiomatic functional Lean directly rather than writing imperative code
+and trying to patch it with ad-hoc denylist rules.
 
 ---
 
@@ -31,9 +28,9 @@ relaxedAutoImplicit = false
 warningAsError = true
 ```
 
-Keep `Exophial5` and `AspergillusV2` pure stdlib-only (zero external Lake
-packages in Slice 0). Never silence compiler warnings with pragmas or escape
-hatches; fix the code.
+Keep `AspergillusV2` pure with zero `IO`, zero `Lean.Json`, and zero external
+Lake packages. Never silence compiler warnings with pragmas or escape hatches;
+fix the code.
 
 ---
 
@@ -122,8 +119,8 @@ def headOrRefusal (xs : List α) (r : Refusal) : Except Refusal α :=
   needed) on a real decreasing measure such as `bytes.size - pos` or remaining
   unvisited nodes. Arbitrary fuel either fails open or introduces spurious
   hardcoded limits.
-- **Keep pure core total.** `partial` is forbidden in `Exophial5` and
-  `AspergillusV2`.
+- **Keep pure core total.** `partial` is forbidden across `AspergillusV2` and
+  `AspergillusV2Shell`.
 
 ---
 
@@ -157,36 +154,95 @@ def loadVerifiedHead : ShellM Block := do
 ## 6. Shell Edge Parsing and Serialization — Zero String Hacks
 
 *Sources: Functional Programming in Lean Ch. 4; Alexis King (2019), "Parse,
-don't validate"; `docs/process.md` Stratum 4; `docs/DESIGN.md` §11.*
+don't validate"; `docs/process.md` Stratum 4.*
 
 - **Use `Lean.Json` (`Json.parse`, `FromJson`, `ToJson`, `Json.mkObj`) strictly
-  at the `Exophial5Shell` edge.** Never hand-parse JSON with `String.splitOn`,
-  and never hand-build JSON by string-interpolating escaped fields.
-- **Parse once at ingress into closed domain types.** Parse `.exophial/ontology.cid`
-  into `Cid` (`Cid.parse`) and verify blocks through `Block.verify`; parse
-  `~/.exophial/host.json` via `FromJson` into a closed `HostConfig` (failing
-  closed on malformed JSON rather than returning `none`).
+  at the shell edge (`AspergillusV2Shell`).** Never hand-parse JSON with
+  `String.splitOn`, and never hand-build JSON by string-interpolating escaped
+  fields.
+- **Parse once at ingress into closed domain types.** Parse CLI arguments once
+  into closed `CliInvocation`, decode `lakefile.toml` strictly via Lake's own
+  TOML decoders into `BuildGraphSnapshot` (`ExophialConfig` +
+  `TargetBuildConfig`), and parse `~/.exophial/host.json` via `FromJson` into a
+  closed `HostConfig` (failing closed on unknown keys or malformed JSON rather
+  than returning `none`).
 - **Propagate every failure — zero fallbacks.** No `Option.getD` substituting a
   default on parse failure, no `catch _ => pure ()` swallowing write/read errors,
-  and no returning `[]` when a subprocess (`git ls-files`, etc.) exits non-zero.
+  and no returning `[]` when a subprocess (`git ls-files`, `lake`, etc.) exits
+  non-zero.
 
 ---
 
-## 7. Pure Core vs. Imperative Shell (Explicit `Machine` and `Effect`)
+## 7. Pure Core vs. Imperative Shell (FCIS Composition Rules)
 
 *Sources: Functional Programming in Lean Ch. 2 ("Hello, World!") & Ch. 5;
-Bernhardt (2012); Seemann (2017, 2020); `docs/DESIGN.md` §8–10.*
+Bernhardt (2012); Seemann (2017, 2020).*
 
-- **Pure core (`Exophial5`)** owns domain types, pure encoders/decoders, formal
-  parsers, and the explicit `Machine` (`State`, `Event`, `Effect`, `Refusal`,
-  total `step`). Zero `IO`, zero `Lean.Json`, zero `Lean` compiler internals.
-- **Thin shell (`Exophial5Shell`)** owns the Topology-2 trampoline executing one
-  atomic `Effect` at a time and feeding the parsed `Event` back to `step`.
-  Domain decisions (drift comparison, idempotence, parity checks, command
-  dispatch logic) live in pure functions, never inside `IO` scripts.
-- **One authoritative `Lean.Environment` boundary (`AspergillusV2`).** The shell
-  calls `Lean.importModules` once and passes the immutable `Lean.Environment`
-  value into pure `AspergillusV2` functions.
+> **The One Law of FCIS Composition:** Cores compose with cores. Shells compose
+> with shells. A shell may call any core. A core **never** calls any shell — not
+> its own, and not another library's (`INV-ARCH-01`, `INV-ARCH-02`).
+
+- **Pure core (`domainPure` / `inspectionPure`)** owns all domain types, formal
+  parsers, theorem-anchored emitters, kernel proofs, and explicit state machines
+  (`Command → Region` / `Machine` with closed `State`, `Event`, `Effect`,
+  `TerminalOutcome`, total `step`). Zero `IO`, zero `Lean.Json`, zero
+  side-effects.
+- **Trampoline (`trampolineModule` + `exe`)** is the sole bridge from `Main.main`
+  and the sole owner of OS exit codes (`IO UInt32`): parse raw OS input into a
+  closed `Command`, dispatch every command branch independently through the
+  pure `chartModule` `Region` / `Machine` driver (`drive`), and render the pure
+  terminal outcome back to bytes and an exit code (`TypeDoctrine.checkShellRegionConfinement`).
+- **Thin imperative shell (`shellLib`)** contains only stateless, atomic leaf
+  effect adapters (`Effect → IO Event`) and one authorized OS/subprocess
+  boundary module (`ExternalTool`) — never pure domain ADTs, public theorems,
+  pure helper logic (`ModuleRoleAllowlist`), or `IO UInt32` command runners.
+- **Single-pass `Lean.Environment` boundary (`LoadedRepoEnv`).** Downstream
+  shells invoke `AspergillusV2Shell.Doctrine.loadRepoLeanEnvWith` once to
+  verify build-graph freshness, `.trace`/`.setup.json` integrity, and kernel
+  replay, then pass the verified `LoadedRepoEnv` into
+  `inspectLoadedLeanEnvWith` and any repo-local checks without reloading
+  `.olean`s or coupling `aspergillus` to any downstream repository.
+
+### Legal Composition Topologies
+
+1. **Direct Pure Core Composition:** `Core A` calls `Core B` directly in the
+   same process with shared immutable domain types (zero `IO`).
+2. **Lifted Effect Trampoline:** `Core A` embeds `Core B`'s pure state and lifts
+   `EffectB`/`EventB` into `EffectA`/`EventA`; `Shell A` stays the sole event
+   loop, timeout, and cancellation owner while `Shell B` exposes atomic
+   single-step adapters only (no hidden retry loops).
+3. **Cross-Language Compiled Core (C-ABI):** Foreign `Shell A` (Python, TS,
+   Rust, C++) calls a compiled Lean C-ABI library through hash-verified
+   generated bindings anchored in the build graph; `Core A` never duplicates
+   `Core B`.
+4. **Cross-Language Lean-Hosted Emitter:** A Lean `emitterLibs` pure function
+   emits target code (e.g., Solidity, `#![no_std]` Rust/WASM, C FFI shims,
+   Python) from a bounded target-faithful Lean IR or elaborated
+   `Lean.Environment`, anchored by kernel theorems (`SurfaceDoctrine`) and
+   byte-for-byte hash checks in the target repo's default build graph (never
+   external regex scripts).
+5. **Independent FCIS Processes:** Separate OS processes or network peers share
+   only pure protocol types and round-trip-proved codecs; both shell edges parse
+   once at ingress and surface transport failures as typed `Event` variants.
+
+### Five Ownership Rules & Anti-Patterns
+
+- **Single authoritative owner:** Every invariant and transition has one pure
+  core owner; never maintain shadow client copies.
+- **Trust boundary vs. in-process boundary:** Parse once at every
+  process/network/FFI shell edge; never re-validate across in-process
+  `Core A → Core B` calls.
+- **Topmost shell owns runtime policy:** Only the topmost shell owns the event
+  loop, clock, concurrency, cancellation, and OS exit codes; library shells are
+  atomic leaf adapters only.
+- **Closed data across core seams:** Exchange closed sum/result types
+  (`Ok | Refusal`), handled exhaustively (`warningAsError = true`), never raw
+  strings or JSON.
+- **Pure-first composition, zero mocks:** Never inject live `IO` callbacks into
+  pure core (`Shell-in-Core Injection`), hide retry loops in library shells, or
+  swallow shell errors silently. Move decision logic into pure core where types
+  and kernel proofs discharge it directly; verify real I/O seams with unmocked
+  boundary oracles and real-binary E2E checks.
 
 ---
 
@@ -202,9 +258,10 @@ and Indexing") & Ch. 8; Theorem Proving in Lean 4; `doc/std/naming.md`.*
 - **State universal theorems over rich types.** Never write vacuous `congrArg`
   tautologies (`a = b → f a = f b`) or fixed-input `rfl` examples masquerading
   as Stratum-3 proofs.
-- **Standard axioms only.** Every theorem in `Exophial5` must depend solely on
-  `propext`, `Classical.choice`, and `Quot.sound` — zero `sorry`, zero `unsafe`,
-  and zero `bv_decide` / `native_decide` (which introduce `Lean.ofReduceBool`).
+- **Standard axioms only.** Every theorem in `AspergillusV2` must depend solely
+  on `propext`, `Classical.choice`, and `Quot.sound` — zero `sorry`, zero
+  `unsafe`, and zero `bv_decide` / `native_decide` (which introduce
+  `Lean.ofReduceBool`).
 
 ```lean
 @[simp] theorem Block.verify_self (b : Block) :
@@ -221,36 +278,42 @@ and Indexing") & Ch. 8; Theorem Proving in Lean 4; `doc/std/naming.md`.*
 *Sources: Lean core `doc/std/style.md` and `doc/std/naming.md`;
 `docs/process.md` Stratum 0.*
 
-- **Namespaces match file paths.** Module `Exophial5.Ipld.Cid` defines
-  `namespace Exophial5.Ipld`. Mark internal helpers `private`.
+- **Namespaces match file paths.** Module `AspergillusV2.Machine.Slice0` defines
+  `namespace AspergillusV2.Machine.Slice0`. Mark internal helpers `private`.
 - **Follow Lean core naming conventions:**
   - `UpperCamelCase`: `structure`, `inductive`, `class`, `abbrev` for types.
   - `lowerCamelCase`: functions, constructors, fields, variables.
   - `snake_case`: `theorem` names describing the conclusion (`decode_encode`,
-    `verify_mismatch_refused`, `error_line_never_consistent`).
-- **Keep docstrings truthful.** Only use `/-- Concept: ... -/` when the
-  sentence genuinely defines the declaration immediately beneath it (1-to-1
-  subject match against `glossary.md`); write concise rationale prose on all
-  other declarations.
+    `code_injective`, `contraction_terminates`).
+- **Keep docstrings truthful.** Use `/-- Concept: ... -/` only when the sentence
+  genuinely defines the declaration immediately beneath it (1-to-1 subject match
+  against `glossary.md`), and `/-- Enforces: INV-... -/` only on the real
+  declaration or theorem enforcing that `docs/invariants.md` machine-clause.
 
 ---
 
-## 10. Stage-0 Enforcement Scope
+## 10. Enforcement Architecture (`AspergillusV2`)
 
-In Stage 0 (`docs/the-bootstrap.md`), keep custom enforcement minimal so `code₀`
-stays small and bootstrappable:
+Enforce invariants in strict rung order (`Construction → Proof → Check`):
 
-1. **Construction:** Lean 4.35.0 built-in compiler options/linters + Lake target
-   DAG + closed domain types (plus Nix/Podman worker isolation in Slice 3).
+1. **Construction:** Lean 4.35.0 compiler strictness (`autoImplicit = false`,
+   `relaxedAutoImplicit = false`, `warningAsError = true`), Lake target DAG,
+   closed domain types (`ExophialConfig`, `TargetBuildConfig`,
+   `NativeBuildFlags`), and `AspergillusV2.KernelEnv` as the single pure
+   `Lean.Environment` inspection substrate.
 2. **Proof:** Lean 4 kernel (`lake build`) verifying Stratum-3 theorems with
-   standard axioms only.
+   standard axioms only (`INV-LOGIC-01`).
 3. **Check:**
-   - Slim `AspergillusV2.TypeDoctrine` reading `Lean.Environment` directly (zero
-     line-scanning regexes): pure-core `IO`/`Lean.Json` isolation, zero raw
-     primitives in domain `structure`/`inductive` types, zero `sorry`/unsafe/
-     non-standard axioms, and `lakefile.toml` target isolation.
-   - Real `ape.exe -solo owlfsspp` + `Konclude` (`consistency`,
-     `classification`, `satisfiability`).
-   - `exophial5_tests` in isolated `HOME`/`XDG_STATE_HOME` scratch directories
-     for real-binary E2E, RFC wire vectors, and a Stratum-5 missing-arm compiler
-     check (rootless Podman worker tests land in Slice 3).
+   - `AspergillusV2` static doctrine passes over a single kernel-replayed
+     `LoadedRepoEnv` (`loadExts := false`, zero regexes, zero name-suffix skip
+     lists): `TypeDoctrine` (purity, primitive discipline, build-graph &
+     `INV-ARCH-24` native flags, positive FCIS `Region`/exit-code confinement,
+     `isStructuralAuxDecl`), `ModuleRoleAllowlist`, `ReachabilityAndLedger`
+     (`Main.main` reachability + `docs/invariants.md` `Enforces:` ledger),
+     `ProofQuality`, `MetaDoctrine`, `SurfaceDoctrine`, `SourceDoctrine`,
+     `TestDoctrine`, plus `Contraction` and `ExprCompression` (value-subtree,
+     associative/pipeline chain, and `structure` field-bundle factoring).
+   - `aspergillus_tests` driving the compiled `.lake/build/bin/aspergillus`
+     binary across exhaustive `ViolationTag` counterexamples (`counterexample`),
+     `Machine` transition tours, and shell-edge refusals in isolated scratch
+     repositories.
