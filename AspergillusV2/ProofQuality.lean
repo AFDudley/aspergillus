@@ -191,13 +191,6 @@ private def isTrivialReflProof : Expr → Bool
     | _ => false
   | _ => false
 
-/-- `MatcherInfo` of the matcher `nm`, read from the `Match.Extension` entries of the `.olean` of
-    the module that declares it (`Match.Extension.getMatcherInfo?` reads the empty extension state
-    under `loadExts := false`). -/
-private def matcherInfoOf (env : Environment) (nm : Name) : Option Lean.Meta.MatcherInfo :=
-  (env.getModuleIdxFor? nm).bind fun modIdx =>
-    ((Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).find? (·.name == nm)).map (·.info)
-
 /-- Alternatives of a `casesOn` or matcher application (empty when `e` is neither). -/
 private def eliminationAlternatives (env : Environment) (e : Expr) : List Expr :=
   let args := e.getAppArgs.toList
@@ -496,35 +489,6 @@ private def missingApiViolations (env : Environment) (ds : List Candidate) : Lis
           s!"{relevantThms.length} theorems over recursive/matching definitions but zero `@[simp]`/`@[grind]` lemmas (build a small equational API)")
       else none
 
-/-! ### Class 4: `duplicatedPrivateHelperLemma` (`docs/writing-proofs.md` §3.4) -/
-
-private structure PrivateTheorem extends DeclHeader where
-  type : Expr
-
-private def normalizePrivateNames (e : Expr) : Expr :=
-  e.replace fun
-    | .const nm lvls => if isPrivateName nm then some (.const (userName nm) lvls) else none
-    | _ => none
-
-private def privateTheorems (ds : List Candidate) : List PrivateTheorem :=
-  ds.filterMap fun d =>
-    match d.info with
-    | .thmInfo tv =>
-      if isPrivateName d.name then
-        some { name := d.name, module := d.module, type := normalizePrivateNames tv.type }
-      else none
-    | _ => none
-
-private def duplicatePairs : List PrivateTheorem → List (PrivateTheorem × PrivateTheorem)
-  | [] => []
-  | x :: rest =>
-    (rest.filter fun y => x.module != y.module && x.type.eqv y.type).map (x, ·) ++ duplicatePairs rest
-
-private def duplicateViolations (ds : List Candidate) : List ViolationKind :=
-  (duplicatePairs (privateTheorems ds)).map fun (x, y) =>
-    mkViolation .duplicatedPrivateHelperLemma x.name
-      s!"private lemma of identical statement also in '{y.module}' as '{userName y.name}' (hoist once onto the type)"
-
 /-! ### Entry point -/
 
 private def inspectedCandidates (env : Environment) (pureMods : List NonEmptyText) : List Candidate :=
@@ -541,14 +505,15 @@ private def inspectedCandidates (env : Environment) (pureMods : List NonEmptyTex
 private def violationLess (a b : ViolationKind) : Bool :=
   a.target.raw < b.target.raw || (a.target.raw == b.target.raw && a.tag.code < b.tag.code)
 
-/-- Run all seven proof-quality detectors over the declarations of `pureMods` in `env`.
+/-- Run all six software-proof quality detectors over the declarations of `pureMods` in `env`
+    (duplicate theorem statements are enforced all-scope by `AspergillusV2.Dedupe`).
     Output is sorted by target then tag, so results are deterministic. -/
 def checkProofQuality (env : Environment) (pureMods : List NonEmptyText) : List ViolationKind :=
   let ds := inspectedCandidates env pureMods
   let perDecl := ds.flatMap fun d =>
     reexportViolations env d ++ trivialCasesViolations env d ++ negationViolations env d ++
     scalarChainViolations env d ++ conjViolations env d ++ bitBlastViolations d
-  let all := perDecl ++ duplicateViolations ds ++ missingApiViolations env ds
+  let all := perDecl ++ missingApiViolations env ds
   (all.toArray.qsort violationLess).toList
 
 end AspergillusV2.ProofQuality

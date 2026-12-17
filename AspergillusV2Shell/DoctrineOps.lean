@@ -6,6 +6,7 @@ import Lake.Config.Artifact
 import Lake.Toml.Decode
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.ProofQuality
+import AspergillusV2.Dedupe
 import AspergillusV2.MetaDoctrine
 import AspergillusV2.SurfaceDoctrine
 import AspergillusV2.SourceDoctrine
@@ -1484,6 +1485,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let metaSourceFacts ← metaOnlySourceMods.mapM (scanSourceWithRole .metaLib)
   let evalViols := prodSourceFacts.flatten ++ metaSourceFacts.flatten
   let proofQualityViols := AspergillusV2.ProofQuality.checkProofQuality env bg.pureModules
+  let dedupeViols := AspergillusV2.Dedupe.checkDedupe env bg.pureModules proofQualityViols
 
   -- Test-suite doctrine inspection (`AspergillusV2.TestDoctrine`, `INV-TEST-01..07`, `INV-LIFT-01`).
   -- Loaded in a separate `Lean.importModules ... (loadExts := false)` environment so test modules
@@ -1581,7 +1583,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let specificViolations :=
     bg.violations ++ shellProcViols ++ shellRegionViols ++ prodSafetyViols ++
     metaCodegenViols ++ emitterViols ++ deadSurfaceViols ++ evalViols ++
-    conceptViols ++ rep.violations ++ proofQualityViols ++ testDoctrineViols
+    conceptViols ++ rep.violations ++ proofQualityViols ++ dedupeViols ++ testDoctrineViols
 
   let roleAllowlistFindings :=
     AspergillusV2.ModuleRoleAllowlist.checkModuleRoleAllowlist env disc.snapshot bg

@@ -106,37 +106,6 @@ private def mkFinding (kind : TestFindingKind) (declName subject detail : String
     subject  := NonEmptyText.ofOr "<subject>" subject
     detail   := NonEmptyText.ofOr "<detail>" detail }
 
-private def toModuleSet (mods : List NonEmptyText) : Std.HashSet String :=
-  mods.foldl (fun s m => s.insert m.raw) {}
-
-private def isInSysroot (env : Environment) (sysrootModules : Std.HashSet Name) (nm : Name) : Bool :=
-  match moduleNameOf env nm with
-  | some mn => sysrootModules.contains mn
-  | none    => false
-
-private def isNumberedAuxSuffix (pre s : String) : Bool :=
-  let rest := s.toList.drop pre.length
-  s.startsWith pre && !rest.isEmpty && rest.all fun c => c.isDigit || c == '_'
-
-private def auxExactComponents : List String :=
-  [ "eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases",
-    "below", "ibelow", "brecOn", "binductionOn", "rec", "recOn", "casesOn",
-    "noConfusion", "noConfusionType", "ctorIdx", "toCtorIdx", "ctorElim",
-    "ctorElimType", "mutual", "unary", "redArg", "boxed" ]
-
-private def isAuxComponent (c : String) : Bool :=
-  c.startsWith "_" || c.endsWith "ctorIdx" ||
-  isNumberedAuxSuffix "eq_" c || isNumberedAuxSuffix "proof_" c ||
-  isNumberedAuxSuffix "match_" c || isNumberedAuxSuffix "sizeOf_" c ||
-  isNumberedAuxSuffix "brecOn_" c || isNumberedAuxSuffix "below_" c ||
-  isNumberedAuxSuffix "binductionOn_" c || isNumberedAuxSuffix "ibelow_" c ||
-  auxExactComponents.contains c
-
-private def hasAuxComponent : Name → Bool
-  | .anonymous => false
-  | .num _ _   => true
-  | .str p s   => isAuxComponent s || hasAuxComponent p
-
 /-- True iff `nm` is a compiler-, equation-compiler-, matcher-, projection-, or recursor-generated
     auxiliary declaration (preserving user-written `private def`/`private theorem` declarations). -/
 def isInternalTestDecl (env : Environment) (nm : Name) : Bool :=
@@ -192,9 +161,6 @@ private def collectTransitiveCallees
   collectReachable constMap (fun cur ci => if shouldExpand cur ci then usedConstants ci else []) seeds
 
 /-! ### IO Return-Type & Type-Alias Resolution Helpers -/
-
-private def isDirectIOMonadConst (nm : Name) : Bool :=
-  nm == ``IO || nm == ``BaseIO || nm == ``EIO || nm == ``EST
 
 /-- Determine whether `e` (after stripping outer `forallE` binders and unfolding type aliases)
     returns `IO _`, `BaseIO _`, `EIO _ _`, `EST _ _ _`, or `ExceptT _ M _` where `M` itself is
@@ -261,8 +227,8 @@ def checkTestHarnessConfinement
   | [] => []
   | _ :: _ =>
     let constMap := envConstMap env
-    let testSet := toModuleSet testModules
-    let harnessSet := toModuleSet harnessModules
+    let testSet := moduleSetOf testModules
+    let harnessSet := moduleSetOf harnessModules
     let matchAuxSet := collectMatchAuxSet env testSet
     let step (acc : List TestFinding) (nm : Name) (ci : ConstantInfo) : List TestFinding :=
       if isInternalFast env matchAuxSet nm then acc
@@ -318,10 +284,10 @@ def checkPureLogicInRuntimeTest
   | [] => []
   | _ :: _ =>
     let constMap := envConstMap env
-    let testSet := toModuleSet testModules
-    let pureSet := toModuleSet pureModules
-    let shellAndExeSet := toModuleSet shellAndExeModules
-    let harnessSet := toModuleSet harnessModules
+    let testSet := moduleSetOf testModules
+    let pureSet := moduleSetOf pureModules
+    let shellAndExeSet := moduleSetOf shellAndExeModules
+    let harnessSet := moduleSetOf harnessModules
     let matchAuxSet := collectMatchAuxSet env testSet
     let shouldExpand (cur : Name) (ci : ConstantInfo) : Bool :=
       match ci with
@@ -331,7 +297,7 @@ def checkPureLogicInRuntimeTest
         !isInModuleSet env harnessSet cur &&
         !isInModuleSet env pureSet cur &&
         !isInModuleSet env shellAndExeSet cur &&
-        !isInSysroot env sysrootModules cur
+        !isInSysrootModule env sysrootModules cur
     let step (acc : List TestFinding) (nm : Name) (ci : ConstantInfo) : List TestFinding :=
       if isInternalFast env matchAuxSet nm then acc
       else
@@ -429,8 +395,8 @@ def checkDuplicateViolationWitnesses
   | [] => []
   | _ :: _ =>
     let constMap := envConstMap env
-    let testSet := toModuleSet testModules
-    let harnessSet := toModuleSet harnessModules
+    let testSet := moduleSetOf testModules
+    let harnessSet := moduleSetOf harnessModules
     let matchAuxSet := collectMatchAuxSet env testSet
     let knownTags := knownViolationTagCodes env
     let shouldExpandTest (cur : Name) (ci : ConstantInfo) : Bool :=
@@ -626,8 +592,8 @@ def checkSubsumedByKernelProof
   | [] => []
   | _ :: _ =>
     let constMap := envConstMap env
-    let testSet := toModuleSet testModules
-    let allLocalSet := toModuleSet allLocalModules
+    let testSet := moduleSetOf testModules
+    let allLocalSet := moduleSetOf allLocalModules
     let scopeSet : Std.HashSet String := allLocalSet.fold (fun s m => s.insert m) testSet
     let matchAuxSet := collectMatchAuxSet env scopeSet
     let instSet := collectInstanceSet env scopeSet
@@ -746,9 +712,9 @@ def checkBoundaryExhaustiveness
     | [], [] => []
     | _, _ =>
       let constMap := envConstMap env
-      let testSet := toModuleSet testModules
-      let allLocalSet := toModuleSet allLocalModules
-      let boundarySourceSet := toModuleSet boundarySourceModules
+      let testSet := moduleSetOf testModules
+      let allLocalSet := moduleSetOf allLocalModules
+      let boundarySourceSet := moduleSetOf boundarySourceModules
       let scopeSet : Std.HashSet String :=
         boundarySourceSet.fold (fun s m => s.insert m)
           (allLocalSet.fold (fun s m => s.insert m) testSet)

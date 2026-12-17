@@ -13,6 +13,7 @@ import AspergillusV2.ModuleRoleAllowlist
 import AspergillusV2.ReachabilityAndLedger
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
+import AspergillusV2.Dedupe
 import AspergillusV2.Cli
 import AspergillusV2.Machine.Slice0
 import AspergillusV2.TestHarnessSpec

@@ -139,25 +139,16 @@ def isDynamicStringApi (n : Name) : Bool :=
 
 /-! ### Section 3: Auxiliary Declaration Filtering & Environment Helpers -/
 
-private def isNumberedAux (pre s : String) : Bool :=
-  let rest := s.toList.drop pre.length
-  s.startsWith pre && !rest.isEmpty && rest.all fun c => c.isDigit || c == '_'
-
-private def compilerAuxExactComponents : List String :=
-  ["eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases", "below", "ibelow",
-   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "ctorIdx",
-   "toCtorIdx", "ctorElim", "ctorElimType", "mutual", "unary", "redArg", "boxed"]
-
 /-- True iff `c` is a compiler-generated helper name component. Preserves `_aux_*` top-level
     declarations emitted by Lean for `elab`/`elab_rules`/`macro`/`macro_rules` while filtering
     compiler-internal helpers (`_cstage*`, `_closed_*`, `_proof_*`, `_unsafe_rec`, `match_*`, etc.). -/
 private def isInternalAuxComponent (c : String) : Bool :=
   (c.startsWith "_" && !c.startsWith "_aux_") ||
   c.endsWith "ctorIdx" ||
-  isNumberedAux "eq_" c || isNumberedAux "proof_" c || isNumberedAux "match_" c ||
-  isNumberedAux "sizeOf_" c || isNumberedAux "brecOn_" c || isNumberedAux "below_" c ||
-  isNumberedAux "binductionOn_" c || isNumberedAux "ibelow_" c ||
-  compilerAuxExactComponents.contains c
+  isNumberedAuxSuffix "eq_" c || isNumberedAuxSuffix "proof_" c || isNumberedAuxSuffix "match_" c ||
+  isNumberedAuxSuffix "sizeOf_" c || isNumberedAuxSuffix "brecOn_" c || isNumberedAuxSuffix "below_" c ||
+  isNumberedAuxSuffix "binductionOn_" c || isNumberedAuxSuffix "ibelow_" c ||
+  auxDeclExactComponents.contains c
 
 private def hasInternalAuxComponent : Name → Bool
   | .anonymous => false
@@ -173,11 +164,6 @@ private def isCompilerInternalAux (env : Environment) (nm : Name) : Bool :=
   env.isProjectionFn nm ||
   Lean.isAuxRecursor env nm ||
   isMatchAuxDecl env nm
-
-private def isSysrootModule (env : Environment) (sysrootModules : Std.HashSet Name) (nm : Name) : Bool :=
-  match moduleNameOf env nm with
-  | some mn => sysrootModules.contains mn
-  | none => false
 
 /-! ### Section 4: Structural Elaborator/Macro Type Classification & Call-Graph Walk -/
 
@@ -224,7 +210,7 @@ private def buildReverseCallGraph (env : Environment) (constMap : Std.HashMap Na
   foldConstants env ({} : Std.HashMap Name (List Name)) fun rev nm ci =>
     match ci with
     | .defnInfo _ | .opaqueInfo _ =>
-      if isSysrootModule env sysrootModules nm || isStopApi nm then rev
+      if isInSysrootModule env sysrootModules nm || isStopApi nm then rev
       else
         (bodyCallees env constMap nm ci).foldl (init := rev) fun m callee =>
           let existing := match m[callee]? with | some cs => cs | none => []

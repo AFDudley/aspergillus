@@ -72,10 +72,12 @@ inductive ViolationTag where
   | reexportWrapperTheorem
   | trivialCasesRflRestatement
   | echoingOrHardcodedNegationHyp
-  | duplicatedPrivateHelperLemma
   | rawScalarIfChain
   | anonymousNestedConjProp
   | manualBitBlastOrMissingSimpApi
+  -- Canonical `DedupeIR` exact α/μ & Di Cosmo type-iso clone gates (`AspergillusV2.Dedupe`).
+  | duplicateDefinition
+  | duplicateTheoremStatement
   -- Metaprogramming, source-budget, and surface-anchoring doctrine classes.
   | stringSplicedCodegen
   | budgetOverrideInSource
@@ -117,10 +119,11 @@ def code : ViolationTag → String
   | .reexportWrapperTheorem          => "reexportWrapperTheorem"
   | .trivialCasesRflRestatement      => "trivialCasesRflRestatement"
   | .echoingOrHardcodedNegationHyp   => "echoingOrHardcodedNegationHyp"
-  | .duplicatedPrivateHelperLemma    => "duplicatedPrivateHelperLemma"
   | .rawScalarIfChain                => "rawScalarIfChain"
   | .anonymousNestedConjProp         => "anonymousNestedConjProp"
   | .manualBitBlastOrMissingSimpApi  => "manualBitBlastOrMissingSimpApi"
+  | .duplicateDefinition             => "duplicateDefinition"
+  | .duplicateTheoremStatement       => "duplicateTheoremStatement"
   | .stringSplicedCodegen            => "stringSplicedCodegen"
   | .budgetOverrideInSource          => "budgetOverrideInSource"
   | .unanchoredEmitter               => "unanchoredEmitter"
@@ -155,10 +158,11 @@ def all : List ViolationTag := [
   .reexportWrapperTheorem,
   .trivialCasesRflRestatement,
   .echoingOrHardcodedNegationHyp,
-  .duplicatedPrivateHelperLemma,
   .rawScalarIfChain,
   .anonymousNestedConjProp,
   .manualBitBlastOrMissingSimpApi,
+  .duplicateDefinition,
+  .duplicateTheoremStatement,
   .stringSplicedCodegen,
   .budgetOverrideInSource,
   .unanchoredEmitter,
@@ -202,6 +206,10 @@ def render (v : ViolationKind) : String :=
   s!"[{v.tag.code}] {v.target.raw}: {v.detail.raw}"
 
 end ViolationKind
+
+/-- Build a `Std.HashSet String` of module names from a `List NonEmptyText`. -/
+def moduleSetOf (mods : List NonEmptyText) : Std.HashSet String :=
+  mods.foldl (fun s m => s.insert m.raw) {}
 
 def mkViol (tag : ViolationTag) (target : String) (detail : String) : ViolationKind :=
   { tag    := tag
@@ -2756,11 +2764,6 @@ private def compilerExtViolationsInModules (env : Environment) (mods : Std.HashS
   checkInitAttr "@[init]" Lean.regularInitAttr ++
   checkInitAttr "@[builtin_init]" Lean.builtinInitAttr
 
-private def isSortExprLocal : Expr → Bool
-  | .sort _ => true
-  | .mdata _ b => isSortExprLocal b
-  | _ => false
-
 private def isStructureDefaultFn (env : Environment) (nm : Name) : Bool :=
   match nm with
   | .str (.str structNm fieldStr) _ =>
@@ -2785,7 +2788,7 @@ private def isMotiveEliminatorType (ty : Expr) : Bool :=
   let rec collect (depth : Nat) (motiveBinders : List Nat) : Expr → Bool
     | .mdata _ b => collect depth motiveBinders b
     | .forallE _ dom body _ =>
-      let isMotiveDom := isSortExprLocal (returnTypeOf dom)
+      let isMotiveDom := isSortExpr (returnTypeOf dom)
       let mb' := if isMotiveDom then depth :: motiveBinders else motiveBinders
       collect (depth + 1) mb' body
     | ret =>
@@ -2803,7 +2806,7 @@ private def isMotiveOverInductive (indName : Name) (ty : Expr) : Bool :=
     | .mdata _ b => go b
     | .forallE _ dom body _ =>
       let takesInd := match dom with
-        | .forallE _ d _ _ => isSortExprLocal (returnTypeOf dom) && d.getAppFn.isConstOf indName
+        | .forallE _ d _ _ => isSortExpr (returnTypeOf dom) && d.getAppFn.isConstOf indName
         | _ => false
       takesInd || go body
     | _ => false
@@ -3019,7 +3022,7 @@ def isStructuralAuxDecl (env : Environment) (nm : Name) : Bool :=
                 (match bodyHead with | .const h _ => isRecInfoOf env p h | _ => false) &&
                 (isReferencedBySizeOfInstance env p nm || isReferencedBySizeOfEqThm env p nm) then true
               else if ret.isConstOf ``Nat && isSynthesizedCtorIdxBody env p iv dv.value then true
-              else if isSortExprLocal ret && (
+              else if isSortExpr ret && (
                 bodyHead.isConstOf `noConfusionTypeEnum ||
                 (match bodyHead with | .const h _ => Lean.isAuxRecursor env h && h.getPrefix == p | _ => false) ||
                 isMotiveOverInductive p dv.type ||
@@ -3846,11 +3849,6 @@ private def returnsIOExitCode (constMap : Std.HashMap Name ConstantInfo) (ty : E
         | _ => .stop false)
     (fun _ => false) ty
 
-/-- `MatcherInfo` of matcher `nm`, read from `.olean` module entries (`loadExts := false`-safe). -/
-private def trampolineMatcherInfoOf (env : Environment) (nm : Name) : Option Lean.Meta.MatcherInfo :=
-  (env.getModuleIdxFor? nm).bind fun modIdx =>
-    ((Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).find? (·.name == nm)).map (·.info)
-
 /-- True iff `indNm` is a multi-constructor inductive declared in `pureSet`. -/
 private def isPureMultiCtorInductive (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
     (pureSet : Std.HashSet Name) (indNm : Name) : Bool :=
@@ -3866,7 +3864,7 @@ private def pureMultiCtorElimArms? (env : Environment) (constMap : Std.HashMap N
   let args := e.getAppArgs.toList
   match e.getAppFn with
   | .const nm _ =>
-    match trampolineMatcherInfoOf env nm with
+    match matcherInfoOf env nm with
     | some info =>
       match constMap[nm]? with
       | some ci =>

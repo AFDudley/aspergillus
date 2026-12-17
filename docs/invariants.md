@@ -65,6 +65,8 @@ Contraction, and `ExprCompression` invariants end-to-end through the compiled
   `TestDoctrine.checkTestDoctrine` conserves all per-module findings without loss across module lists (`length_checkTestDoctrine_cons`), and `ModuleRoleAllowlist.filterSubsumedRoleFindings` / `ReachabilityAndLedger.filterSubsumedReachabilityFindings` never drop a refusal.
 - **INV-LOGIC-04** (`machine-clause`, rung: `Construction + Check`, Substance):
   Every `ViolationTag` has a real compiling counterexample verified against the real compiled `aspergillus` binary (exact-tag refusal), confirmed live by mechanical sabotage (stubbing violations flips every tag red).
+- **INV-DEDUPE-01** (`machine-clause`, rung: `Construction + Proof + Check`, Exact Deduplication & Channel Partition):
+  `AspergillusV2.Dedupe` partitions declarations into closed disjoint `DedupeChannel`s, lowers declarations into DAG-memoized `DedupeIR` with μ-self-recursion, local matcher inlining, and `BinderInfo`/`Prop`-argument erasure, isolates elaborated proof bloat under `proofBloatHotspots`, and enforces blocking `duplicateDefinition` and all-scope Di Cosmo `duplicateTheoremStatement` checks deterministically with exact finding-count conservation.
 
 ## 5. Four Temporal & Operational Properties (`process.md` §3.2)
 

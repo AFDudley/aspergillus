@@ -91,9 +91,6 @@ private def isSurfaceReturnType (ret : Expr) : Bool :=
   | .const nm _, [_, inner] => nm == ``Except && isRawSurfaceAtom inner
   | _, _ => false
 
-private def moduleSetOf (mods : List NonEmptyText) : Std.HashSet String :=
-  mods.foldl (fun s m => s.insert m.raw) {}
-
 private def unionModuleSets (a b : Std.HashSet String) : Std.HashSet String :=
   b.fold (fun s m => s.insert m) a
 

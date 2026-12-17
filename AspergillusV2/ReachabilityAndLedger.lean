@@ -118,23 +118,6 @@ def LedgerFinding.toViolationWithTag (tag : TypeDoctrine.ViolationTag)
 
 /-! ### Section 2: Shared `loadExts := false`-Safe Environment Helpers -/
 
-/-- True iff `ty` (peeling leading `forallE` binders and unfolding `.defnInfo` type aliases)
-    returns a `Sort _` (`Prop` or `Type u`). -/
-private def isPropOrTypeFormer (constMap : Std.HashMap Name ConstantInfo) (ty : Expr) : Bool :=
-  unfoldTypeAliasHead constMap (fun x => peelMData (returnTypeOf x))
-    (fun ret => match ret with | .sort _ => .stop true | _ => .unfold)
-    (fun _ => false) ty
-
-/-- True iff `nm` is a Lean compiler-internal auxiliary (`Lean.Name.isInternal`) nested directly
-    under an existing kernel constant in `constMap` (e.g., `foo._sunfold`, `foo._auto_1`,
-    `MyStruct.mk._flat_ctor`, `MyInd._sizeOf_1`, `foo._f`). Top-level user declarations whose
-    parent is merely a namespace (not a constant in `constMap`) are NOT skipped. -/
-private def isCompilerParentInternalAux (constMap : Std.HashMap Name ConstantInfo) (nm : Name) :
-    Bool :=
-  match nm with
-  | .str parent _ => constMap.contains parent && (userName nm).isInternal
-  | _             => false
-
 /-- Metadata-only classification of compiler-generated, instance, and non-runtime `.defnInfo`
     declarations (zero string-suffix or component-name skip tables), delegating structural
     compiler-auxiliary classification to `TypeDoctrine.isStructuralAuxDecl`. -/

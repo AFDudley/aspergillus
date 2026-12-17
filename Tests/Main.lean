@@ -5,6 +5,7 @@ import AspergillusV2.Types.Domain
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
+import AspergillusV2.Dedupe
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.TestHarness
@@ -908,10 +909,10 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
           (.append domainFile (base ++ "\ntheorem reexportSymm (n : Nat) : n + 0 = n := (reexportBase n).symm.symm\n")) ]⟩
   | .trivialCasesRflRestatement => .binary ⟨
       patch "cases <;> rfl"
-        (.append domainFile "\ntheorem casesRfl (c : FixtureDomain.Color) : c.next.next = c := by\n  cases c <;> rfl\n"),
+        (.append domainFile "\ntheorem casesRfl (c : FixtureDomain.Color) : c.next.next.next.next = c := by\n  cases c <;> rfl\n"),
       [ patch "match whose branches are all rfl"
           (.append domainFile
-            "\ntheorem matchRfl : (c : FixtureDomain.Color) → c.next.next = c\n  | .red => rfl\n  | .green => rfl\n"),
+            "\ntheorem matchRfl : (c : FixtureDomain.Color) → c.next.next.next.next = c\n  | .red => rfl\n  | .green => rfl\n"),
         patch "Nat cases <;> rfl (Nat.casesAuxOn)"
           (.append domainFile "\ntheorem natCasesRfl (n : Nat) : n + 0 = n := by\n  cases n <;> rfl\n"),
         patch "cases <;> exact Or.inl rfl"
@@ -924,12 +925,38 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
       [ patch "three x ≠ literal hypotheses on one variable"
           (.append domainFile
             "\ntheorem negChain (n : Nat) (_h1 : n ≠ 1) (_h2 : n ≠ 2) (_h3 : n ≠ 3) : True := trivial\n") ]⟩
-  | .duplicatedPrivateHelperLemma => .binary ⟨
-      patch "alpha-equivalent private theorems in two modules"
+  | .duplicateDefinition => .binary ⟨
+      patch "exact recursive computational def clone across two modules (μ-self-recursion + matcher)"
+        (.write "FixtureDomain/RecCloneA.lean"
+          "def sumListA : List Nat → Nat\n  | [] => 0\n  | x :: xs => x + sumListA xs\n")
+        [ (.write "FixtureDomain/RecCloneB.lean"
+            "def sumListB : List Nat → Nat\n  | [] => 0\n  | y :: ys => y + sumListB ys\n"),
+          (.prepend domainFile "import FixtureDomain.RecCloneA\nimport FixtureDomain.RecCloneB\n") ],
+      [ patch "exact well-founded multi-arg recursive def clone (_unary + WellFounded.Nat.fix)"
+          (.append domainFile (
+            "\ndef wfAccA (n acc : Nat) : Nat :=\n  if n = 0 then acc else wfAccA (n - 1) (acc + n)\ntermination_by n\n\n" ++
+            "def wfAccB (k total : Nat) : Nat :=\n  if k = 0 then total else wfAccB (k - 1) (total + k)\ntermination_by k\n")),
+        patch "exact alpha-equivalent pattern-matching def clone in same module"
+          (.append domainFile (
+            "\ndef scoreColorA (c : FixtureDomain.Color) (n : Nat) : Nat :=\n  match c with\n  | .red => n * 2 + 1\n  | .green => n * 3 + 2\n\n" ++
+            "def scoreColorB (x : FixtureDomain.Color) (m : Nat) : Nat :=\n  match x with\n  | .red => m * 2 + 1\n  | .green => m * 3 + 2\n")) ]⟩
+  | .duplicateTheoremStatement => .binary ⟨
+      patch "alpha-equivalent private theorems across two modules"
         (.write "FixtureDomain/DupA.lean" "private theorem dupHelper (n : Nat) : n + 0 = n := by omega\n")
         [ (.write "FixtureDomain/DupB.lean" "private theorem dupHelperCopy (m : Nat) : m + 0 = m := by omega\n"),
           (.prepend domainFile "import FixtureDomain.DupA\nimport FixtureDomain.DupB\n") ],
-      [] ⟩
+      [ patch "same-module public duplicate theorems with independent proofs"
+          (.append domainFile (
+            "\ntheorem pubDupA (n : Nat) : n + 1 > 0 := by omega\n\n" ++
+            "theorem pubDupB (k : Nat) : k + 1 > 0 := Nat.succ_pos k\n")),
+        patch "Di Cosmo type-isomorphic theorems (reordered/curried Prop hyps, symmetric Eq, AC And)"
+          (.append domainFile (
+            "\ntheorem diCosmoA (a b : Nat) (_h1 : a < 10) (_h2 : b < 20) : a + b < 30 ∧ b + a = a + b := by omega\n\n" ++
+            "theorem diCosmoA_iso (x y : Nat) (_h : y < 20 ∧ x < 10) : x + y = y + x ∧ x + y < 30 := by omega\n")),
+        patch "Di Cosmo symmetric Ne / Not-Eq and Iff orientation"
+          (.append domainFile (
+            "\ntheorem symNeIffA (a b : Nat) (_h : a ≠ b) : (a < b ∨ b < a) ↔ a ≠ b := by omega\n\n" ++
+            "theorem symNeIffB (x y : Nat) (_h : ¬(y = x)) : (¬(x = y)) ↔ (y < x ∨ x < y) := by omega\n")) ]⟩
   | .rawScalarIfChain => .binary ⟨
       patch "Nat == if/else-if chain of depth 3"
         (.append domainFile
@@ -1281,7 +1308,7 @@ private def runEnvironmentProbe (tag : ViolationTag) (probe : IO (List Violation
 private def idiomEdits : List FileEdit := [
   .append domainFile (
     "\ntheorem trivialFact : True := trivial\n" ++
-    "\nopen Nat in\ntheorem addZeroOpen (n : Nat) : n + 0 = n := by omega\n" ++
+    "\nopen Nat in\ntheorem addZeroOpen (n : Nat) : succ n = n + 1 := by omega\n" ++
     "\nopen Nat in\nopen List in\ntheorem openTwice (xs : List Nat) : xs.length = xs.length := rfl\n" ++
     "\nnamespace FixtureIdioms\n\n" ++
     "structure Pick where\n  idx : Fin 5\n\n" ++
@@ -1307,6 +1334,23 @@ private def idiomEdits : List FileEdit := [
     "def «#eval» : Unit := ()\n\n" ++
     "def propUsingClassical : Prop := Classical.choice (⟨True⟩ : Nonempty Prop)\n\n" ++
     "theorem greetingLen (n : Nat) : (greeting n).length = (greeting n).length := rfl\n\n" ++
+    "-- Negative controls for exact def/theorem deduplication:\n" ++
+    "def interpAlpha (n : Nat) : String := s!\"alpha={n}\"\n" ++
+    "def interpBeta (n : Nat) : String := s!\"beta={n}\"\n" ++
+    "def lenNatList (xs : List Nat) : Nat := xs.length + 1\n" ++
+    "def lenStrList (xs : List String) : Nat := xs.length + 1\n" ++
+    "def recSumNat : List Nat → Nat\n  | [] => 0\n  | x :: xs => x + recSumNat xs\n" ++
+    "def recProdNat : List Nat → Nat\n  | [] => 1\n  | x :: xs => x * recProdNat xs\n" ++
+    "theorem asymOrderA (a b : Nat) (h : a < b) : a ≤ b := by omega\n" ++
+    "theorem asymOrderB (a b : Nat) (h : b < a) : a ≤ b ∨ b ≤ a := by omega\n" ++
+    "mutual\n" ++
+    "  def mutOneA : Nat → Nat | 0 => 1 | n + 1 => mutOneB n + 1\n" ++
+    "  def mutOneB : Nat → Nat | 0 => 0 | n + 1 => mutOneA n + 2\n" ++
+    "end\n" ++
+    "mutual\n" ++
+    "  def mutTwoA : Nat → Nat | 0 => 9 | n + 1 => mutTwoB n + 3\n" ++
+    "  def mutTwoB : Nat → Nat | 0 => 0 | n + 1 => mutTwoA n + 2\n" ++
+    "end\n\n" ++
     "end FixtureIdioms\n\n" ++
     "/-- Last command of the file: infix operators and tactics are unknown to the `loadExts := false` parser. -/\n" ++
     "theorem lastLe (a b : Nat) (h : a ≤ b) : a ≤ b + 1 := by omega\n"),
@@ -2041,6 +2085,66 @@ private def runExprCompressionStructBundleAndChainE2E (ops : HarnessOps)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- Real E2E test for `AspergillusV2.Dedupe`:
+    compiles a real Lean module containing:
+    - a `s!"..."` interpolated string formatter (`fmtPair`) to verify `parametricIR` collapses
+      `HAppend`/`ToString` chains into an atomic `.interpStr` node with zero `HAppend` refs;
+    - a bloated theorem (`bloatedProof`) to verify Channel C1 `proofBloatHotspots` isolates it
+      without polluting `exactDefClones` or `exactTheoremClones`, and verifies determinism. -/
+private def runDedupeIrAndProofBloatE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "dedupe-ir-e2e"
+  try
+    IO.FS.createDirAll dir
+    let modSrc :=
+      "namespace DedupeFixture\n\n" ++
+      "def fmtPair (a : Nat) (b : String) : String :=\n" ++
+      "  s!\"a={a}, b={b}!\"\n\n" ++
+      "inductive Tag where\n" ++
+      "  | t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7\n" ++
+      "  deriving DecidableEq\n\n" ++
+      "def Tag.all : List Tag := [.t0, .t1, .t2, .t3, .t4, .t5, .t6, .t7]\n\n" ++
+      "theorem Tag.mem_all (t : Tag) : t ∈ Tag.all := by\n" ++
+      "  cases t <;> simp [Tag.all]\n\n" ++
+      "end DedupeFixture\n"
+    let sysroot ← match ← compileLeanFiles ops dir [("DedupeFixture", modSrc)] with
+      | .ok s => pure s
+      | .error e => return .error e
+    let env ← searchPathMutex.atomically do
+      let prevSp ← Lean.searchPathRef.get
+      try
+        Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
+        Lean.importModules #[{ module := `DedupeFixture }] {} (loadExts := false)
+      finally
+        Lean.searchPathRef.set prevSp
+    let mods := [NonEmptyText.ofLiteral "DedupeFixture"]
+    let rep1 := AspergillusV2.Dedupe.analyzeDedupe env mods {} 8 50 25
+    let rep2 := AspergillusV2.Dedupe.analyzeDedupe env mods {} 8 50 25
+    if rep1 != rep2 then
+      return .error "analyzeDedupe is not deterministic"
+    if !rep1.exactDefClones.isEmpty || !rep1.exactTheoremClones.isEmpty then
+      return .error s!"expected zero exact clones in DedupeFixture, got defs={rep1.exactDefClones.length} thms={rep1.exactTheoremClones.length}"
+    let hasBloat := rep1.proofBloatHotspots.any fun h =>
+      h.declName.raw == "DedupeFixture.Tag.mem_all" && h.dagNodes.val ≥ 50 && !h.topConstants.isEmpty
+    if !hasBloat then
+      return .error s!"expected Tag.mem_all in proofBloatHotspots, got {repr rep1.proofBloatHotspots}"
+    match env.find? `DedupeFixture.fmtPair with
+    | some (.defnInfo dv) =>
+      let paramIR := AspergillusV2.Dedupe.lowerCompDefParametric env mods `DedupeFixture.fmtPair dv
+      let hasInterp := paramIR.nodes.any fun n =>
+        match n.kind with | .interpStr _ => true | _ => false
+      let hasHAppend := paramIR.nodes.any fun n =>
+        match n.kind with | .constRef nm => nm == ``HAppend.hAppend | _ => false
+      if !hasInterp then
+        return .error s!"expected .interpStr node in parametricIR of fmtPair, got {repr paramIR}"
+      if hasHAppend then
+        return .error s!"expected zero HAppend.hAppend refs in parametricIR of fmtPair, got {repr paramIR}"
+      return .ok ()
+    | _ => return .error "DedupeFixture.fmtPair missing from environment"
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 /-- Shared runner for standalone positive-control E2E fixtures: writes files, initializes a git
     repo, runs `lake build`, asserts `aspergillus --json check` passes cleanly, and cleans up. -/
 private def runPositiveFixtureE2E (ops : HarnessOps) (bin scratch : System.FilePath)
@@ -2702,6 +2806,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runExprCompressionE2E ops searchPathMutex scratch),
     ("expr-compression / analyzeStructFieldBundles & chain normalization detect repeated struct bundles + append chains and clear after factoring",
       runExprCompressionStructBundleAndChainE2E ops searchPathMutex scratch),
+    ("dedupe / DedupeIR parametric .interpStr folding, Channel C1 proofBloat isolation, and determinism",
+      runDedupeIrAndProofBloatE2E ops searchPathMutex scratch),
     ("region-confinement / PureCore.Chart + AppShell.Trampoline positive pass",
       runRegionConfinementPositiveE2E ops bin scratch lakeEnv),
     ("meta-test-emitter-surface / metaLib + testLib + emitterLibs + hygienic elab + proved emitter + anchored surfaces positive pass",

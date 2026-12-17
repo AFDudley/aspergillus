@@ -287,11 +287,6 @@ def moduleRoleMap (snap : BuildGraphSnapshot) (bg : BuildGraphReport) :
 
 /-! ### Section 4: `loadExts := false`-Safe `.olean` Helpers & Type-Alias Classification -/
 
-private def isTypeSort : Expr → Bool
-  | .sort _        => true
-  | .mdata _ inner => isTypeSort inner
-  | _              => false
-
 private def isTypeclassInstance (instSet : Std.HashSet Name) (nm : Name) (ty : Expr) : Bool :=
   hasNamePrefixIn instSet nm || hasTypeclassReturnHead (returnTypeOf ty)
 
@@ -314,9 +309,6 @@ private def collectJsonCodecTypes (env : Environment) (constMap : Std.HashMap Na
           | _, _ => s
         else s
     else acc
-
-private def isDirectIOMonadConst (nm : Name) : Bool :=
-  nm == ``IO || nm == ``BaseIO || nm == ``EIO || nm == ``EST
 
 /-- Extract the underlying monad argument `M` from standard monad transformers (`ExceptT`,
     `ReaderT`, `StateT`, `StateRefT'`, `OptionT`). -/
@@ -473,7 +465,7 @@ private def seedsReachShellEdge
               if role.isShellSide && next.any (· == ``UInt32) then .stop true
               else .cont false next
           | .defnInfo dv =>
-            if isTypeSort (returnTypeOf dv.type) then .cont false dv.value.getUsedConstants.toList
+            if isSortExpr (returnTypeOf dv.type) then .cont false dv.value.getUsedConstants.toList
             else .cont false []
           | _ => .cont false []
 
@@ -518,7 +510,7 @@ def classifyDecl
       .metaDecl
     else if isEffectMonadReturnType constMap dv.type then
       .effectAdapter
-    else if isTypeSort (returnTypeOf dv.type) &&
+    else if isSortExpr (returnTypeOf dv.type) &&
             seedsReachShellEdge env constMap targetModSet jsonCodecTypes role false
               dv.value.getUsedConstants.toList then
       .effectAdapter

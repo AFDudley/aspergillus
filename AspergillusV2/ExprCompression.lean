@@ -69,10 +69,8 @@ structure ElaborationComplexityReport where
 
 /-! ### Pure structural `Expr` metrics and alpha-invariant anti-unification -/
 
-/-- Peel outer `.mdata` annotations structurally. -/
-def stripMData : Expr → Expr
-  | .mdata _ inner => stripMData inner
-  | e              => e
+/-- Peel outer `.mdata` annotations structurally (delegates to `KernelEnv.peelMData`). -/
+abbrev stripMData := peelMData
 
 /-- Exact elaborated AST node count of `e` (pure structural recursion, zero fuel). -/
 def exprNodeCount : Expr → Nat
@@ -101,27 +99,6 @@ abbrev structBundleSavingsCalc := estimatedSavingsCalc
 /-- Default structural depth bound for `alphaNormalizeSchema` during environment scans. -/
 def defaultSchemaDepth : Nat := 8
 
-private def isNumberedSuffix (pre s : String) : Bool :=
-  let rest := s.toList.drop pre.length
-  s.startsWith pre && !rest.isEmpty && rest.all fun c => c.isDigit || c == '_'
-
-private def auxDeclExactComponents : List String :=
-  ["eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases", "below", "ibelow",
-   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "ctorIdx",
-   "toCtorIdx", "ctorElim", "ctorElimType", "mutual", "unary", "redArg", "boxed"]
-
-private def isAuxComponent (c : String) : Bool :=
-  c.startsWith "_" || c.endsWith "ctorIdx" ||
-  isNumberedSuffix "eq_" c || isNumberedSuffix "proof_" c || isNumberedSuffix "match_" c ||
-  isNumberedSuffix "sizeOf_" c || isNumberedSuffix "brecOn_" c || isNumberedSuffix "below_" c ||
-  isNumberedSuffix "binductionOn_" c || isNumberedSuffix "ibelow_" c ||
-  auxDeclExactComponents.contains c
-
-private def hasAuxComponent : Name → Bool
-  | .anonymous => false
-  | .num _ _   => true
-  | .str p s   => isAuxComponent s || hasAuxComponent p
-
 /-- True iff `nm` is a compiler-, equation-compiler-, or recursor-generated auxiliary declaration. -/
 def isAuxDeclName (nm : Name) : Bool :=
   let u := userName nm
@@ -133,7 +110,7 @@ def isAuxDeclName (nm : Name) : Bool :=
 private def normalizeConstName (nm : Name) : String :=
   let u := userName nm
   let last := lastNameComponent u
-  if isNumberedSuffix "match_" last then
+  if isNumberedAuxSuffix "match_" last then
     "_match"
   else
     u.toString
@@ -943,7 +920,7 @@ theorem exprNodeCount_stripMData_le (e : Expr) :
     exprNodeCount (stripMData e) ≤ exprNodeCount e := by
   induction e with
   | mdata _ inner ih =>
-    simp only [stripMData, exprNodeCount]
+    simp only [stripMData, peelMData, exprNodeCount] at ih ⊢
     omega
   | _ => exact Nat.le_refl _
 

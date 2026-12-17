@@ -49,6 +49,42 @@ def hasForallBinder : Expr → Bool
   | .forallE ..    => true
   | _              => false
 
+/-- True iff `e` (peeling `.mdata`) is a `Sort _` (`Prop` or `Type u`). -/
+def isSortExpr : Expr → Bool
+  | .sort _        => true
+  | .mdata _ inner => isSortExpr inner
+  | _              => false
+
+/-- True iff `nm` is a direct IO/ST effect monad head (`IO`, `BaseIO`, `EIO`, `EST`). -/
+def isDirectIOMonadConst (nm : Name) : Bool :=
+  nm == ``IO || nm == ``BaseIO || nm == ``EIO || nm == ``EST
+
+/-- True iff `s` starts with `pre` followed by one or more digits or underscores. -/
+def isNumberedAuxSuffix (pre s : String) : Bool :=
+  let rest := s.toList.drop pre.length
+  s.startsWith pre && !rest.isEmpty && rest.all fun c => c.isDigit || c == '_'
+
+/-- Canonical exact compiler/equation-compiler auxiliary name components. -/
+def auxDeclExactComponents : List String :=
+  ["eq_def", "injEq", "inj", "sizeOf_spec", "congr_simp", "induct", "fun_cases", "below", "ibelow",
+   "brecOn", "binductionOn", "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "ctorIdx",
+   "toCtorIdx", "ctorElim", "ctorElimType", "mutual", "unary", "redArg", "boxed"]
+
+/-- True iff `c` is a compiler- or equation-compiler-generated auxiliary name component. -/
+def isAuxComponent (c : String) : Bool :=
+  c.startsWith "_" || c.endsWith "ctorIdx" ||
+  isNumberedAuxSuffix "eq_" c || isNumberedAuxSuffix "proof_" c ||
+  isNumberedAuxSuffix "match_" c || isNumberedAuxSuffix "sizeOf_" c ||
+  isNumberedAuxSuffix "brecOn_" c || isNumberedAuxSuffix "below_" c ||
+  isNumberedAuxSuffix "binductionOn_" c || isNumberedAuxSuffix "ibelow_" c ||
+  auxDeclExactComponents.contains c
+
+/-- True iff any component of `nm` is numeric or an auxiliary compiler component. -/
+def hasAuxComponent : Name → Bool
+  | .anonymous => false
+  | .num _ _   => true
+  | .str p s   => isAuxComponent s || hasAuxComponent p
+
 /-- Computable structural AST size of `Expr` (avoids noncomputable `Expr._sizeOf_inst`). -/
 def exprSize : Expr → Nat
   | .app f a         => 1 + exprSize f + exprSize a
@@ -102,11 +138,24 @@ def isInModuleSet (env : Environment) (mods : Std.HashSet String) (n : Name) : B
   | some mn => mods.contains mn.toString
   | none    => false
 
+/-- True iff `nm` is declared in one of the verified sysroot modules in `sysrootModules`. -/
+def isInSysrootModule (env : Environment) (sysrootModules : Std.HashSet Name) (nm : Name) : Bool :=
+  match moduleNameOf env nm with
+  | some mn => sysrootModules.contains mn
+  | none    => false
+
 /-- Strip Lean's `_private.<mod>.0.` wrapper from a private declaration name, if present. -/
 def userName (nm : Name) : Name :=
   match privateToUserName? nm with
   | some u => u
   | none   => nm
+
+/-- True iff `nm` is a compiler-internal auxiliary (`Lean.Name.isInternal`) nested directly
+    under an existing kernel constant in `constMap`. -/
+def isCompilerParentInternalAux (constMap : Std.HashMap Name ConstantInfo) (nm : Name) : Bool :=
+  match nm with
+  | .str parent _ => constMap.contains parent && (userName nm).isInternal
+  | _             => false
 
 /-- Last string component of `nm`, or `""` if anonymous or numeric. -/
 def lastNameComponent : Name → String
@@ -126,13 +175,16 @@ def isCompilerSafeRecAux (env : Environment) (nm : Name) : Bool :=
     | _                    => false
   | _ => false
 
+/-- `loadExts := false`-safe lookup of `MatcherInfo` for `nm` from the declaring module's
+    `.olean` `Match.Extension` entries. -/
+def matcherInfoOf (env : Environment) (nm : Name) : Option Lean.Meta.MatcherInfo :=
+  (env.getModuleIdxFor? nm).bind fun modIdx =>
+    ((Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).find? (·.name == nm)).map (·.info)
+
 /-- `loadExts := false`-safe check whether `nm` is registered in `Match.Extension` of its
     declaring module. -/
 def isMatchAuxDecl (env : Environment) (nm : Name) : Bool :=
-  match env.getModuleIdxFor? nm with
-  | some modIdx =>
-    (Lean.Meta.Match.Extension.extension.getModuleEntries env modIdx).any (·.name == nm)
-  | none => false
+  (matcherInfoOf env nm).isSome
 
 /-- Collect all matcher declaration names registered in `.olean` module entries of modules in
     `modSet` (`loadExts := false`-safe). -/
@@ -287,6 +339,13 @@ def unfoldTypeAliasHead {α : Type}
 /-- Unfold `.defnInfo` type aliases at the head of `e` (without peeling outer `forallE` binders). -/
 def unfoldTypeHead (constMap : Std.HashMap Name ConstantInfo) (e : Expr) : Expr :=
   unfoldTypeAliasHead constMap peelMData (fun _ => .unfold) id e
+
+/-- True iff `ty` (peeling leading `forallE` binders and unfolding `.defnInfo` type aliases)
+    returns a `Sort _` (`Prop` or `Type u`). -/
+def isPropOrTypeFormer (constMap : Std.HashMap Name ConstantInfo) (ty : Expr) : Bool :=
+  unfoldTypeAliasHead constMap (fun x => peelMData (returnTypeOf x))
+    (fun ret => match ret with | .sort _ => .stop true | _ => .unfold)
+    (fun _ => false) ty
 
 /-! ### Generic Well-Founded Constant-Graph Traversal -/
 

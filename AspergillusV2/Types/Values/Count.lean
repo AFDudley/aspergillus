@@ -29,6 +29,10 @@ def ofProof (n : Nat) (h : n < UInt64.size) : FiniteCount :=
 def ofLiteral (n : Nat) (h : n < UInt64.size := by decide) : FiniteCount :=
   ⟨n, h⟩
 
+/-- Lossless conversion from `UInt64` into `FiniteCount`. -/
+def ofUInt64 (u : UInt64) : FiniteCount :=
+  ⟨u.toNat, UInt64.toNat_lt_size u⟩
+
 /-- Total saturating conversion into `FiniteCount`, preserving exact values below `2^64`. -/
 def saturate (n : Nat) : FiniteCount :=
   if h : n < UInt64.size then ⟨n, h⟩
@@ -38,6 +42,8 @@ def saturate (n : Nat) : FiniteCount :=
 
 @[simp] theorem ofProof_val (n : Nat) (h : n < UInt64.size) :
     (ofProof n h).val = n := rfl
+
+@[simp] theorem ofUInt64_val (u : UInt64) : (ofUInt64 u).val = u.toNat := rfl
 
 @[simp] theorem parse_eq_ok_iff (n : Nat) (c : FiniteCount) :
     parse n = .ok c ↔ c.val = n := by
