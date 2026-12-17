@@ -542,3 +542,67 @@ standard axioms only.
   core guarantees belong in Stratum-2 types or Stratum-3 proofs.
 - **Mistaking a negative check for construction or proof** — enforce in strict
   rung order (`Construction → Proof → Check`).
+
+---
+
+## References
+
+### Cited Inline
+
+- **Abelson, Harold & Gerald Jay Sussman (1996).** *Structure and Interpretation of Computer Programs* (2nd ed.). MIT Press. (§2.2.4, "Stratified Design"; Ch. 4, "Metalinguistic Abstraction".)
+- **Abrial, Jean-Raymond (2010).** *Modeling in Event-B: System and Software Engineering*. Cambridge University Press. (See also Abrial, *The B-Book*, Cambridge University Press, 1996.)
+- **Alchourrón, Carlos E., Peter Gärdenfors & David Makinson (1985).** "On the Logic of Theory Change: Partial Meet Contraction and Revision Functions." *Journal of Symbolic Logic* 50(2):510–530. (AGM belief revision and atomic contraction.)
+- **Bernhardt, Gary (2012).** "Boundaries." Talk at SCNA / RubyConf 2012. (Popularized the phrase "functional core, imperative shell" and value-only testability without mocks.)
+- **Bowen, Jonathan P. & Michael G. Hinchey (1995).** "Ten Commandments of Formal Methods." *IEEE Computer* 28(4):56–63. (See also "Seven More Myths of Formal Methods," *IEEE Software* 12(4):34–41, 1995.)
+- **Brady, Edwin (2017).** *Type-Driven Development with Idris*. Manning Publications.
+- **Bratus, Sergey et al. (2016).** See Momot, Falcon Darkstar, Sergey Bratus, Sven M. Hallberg & Meredith L. Patterson (2016), "The Seven Turrets of Babel: A Taxonomy of LangSec Errors and How to Expunge Them," *IEEE Cybersecurity Development (SecDev)*, pp. 45–52. (LangSec taxonomy and the "shotgun parser" anti-pattern; see also Bratus et al., "Curing the Vulnerable Parser," USENIX *;login:*, 2017.)
+- **Chow, Tsun S. (1978).** "Testing Software Design Modeled by Finite-State Machines." *IEEE Transactions on Software Engineering* SE-4(3):178–187. (The W-method for FSM conformance testing.)
+- **Dijkstra, Edsger W. (1976).** *A Discipline of Programming*. Prentice-Hall. (Weakest preconditions and deriving programs alongside invariants.)
+- **Horrocks, Ian (1999).** *Constructing the User Interface with Statecharts*. Addison-Wesley. (Dead-state and forbidden-entry defects in statecharts.)
+- **Hughes, John (2016).** "Experiences with QuickCheck: Testing the Hard Stuff and Staying Sane." In *A List of Successes That Can Change the World*, LNCS 9600, Springer, pp. 169–186.
+- **Hughes, John (2020).** "How to Specify It! A Guide to Writing Properties of Pure Functions." In *Trends in Functional Programming (TFP 2019)*, LNCS 12053, Springer, pp. 58–83.
+- **Jackson, Daniel (2012).** *Software Abstractions: Logic, Language, and Analysis* (rev. ed.; 1st ed. 2006). MIT Press.
+- **King, Alexis (2019).** "Parse, Don't Validate." Technical essay, November 2019 (`lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/`).
+- **Lamport, Leslie (2002).** *Specifying Systems: The TLA+ Language and Tools for Hardware and Software Engineers*. Addison-Wesley.
+- **Minsky, Yaron (2011).** "Effective ML." Talk at Jane Street / *ACM Queue* 9(9) ("OCaml for the Masses," 2011). ("Make illegal states unrepresentable.")
+- **Mogensen, Erik.** *Welcome to the world of Statecharts* (`statecharts.dev`). (Practical statechart pitfalls: history-as-state and coupling to state names.)
+- **Noonan, Matt (2018).** "Ghosts of Departed Proofs (Functional Pearl)." *Proceedings of the 11th ACM SIGPLAN International Symposium on Haskell (Haskell '18)*, pp. 119–131.
+- **Parnas, David Lorge & Paul C. Clements (1986).** "A Rational Design Process: How and Why to Fake It." *IEEE Transactions on Software Engineering* SE-12(2):251–257.
+- **Percival, Harry J. W. (2017).** *Test-Driven Development with Python* (2nd ed.). O'Reilly Media. (Double-loop TDD: outer E2E loop + inner unit loop, adapted here to proof-carrying inner loop + unmocked outer E2E loop.)
+- **Ramadge, Peter J. & W. Murray Wonham (1987).** "Supervisory Control of a Class of Discrete Event Processes." *SIAM Journal on Control and Optimization* 25(1):206–230.
+- **Samek, Miro (2008).** *Practical UML Statecharts in C/C++: Event-Driven Programming for Embedded Systems* (2nd ed.). Newnes / Elsevier.
+- **Seemann, Mark (2017, 2020, 2022).** "Functional Architecture — The Pits of Success" (2017); "Impureim Sandwich" (2020); speculative up-front fetching / purity boundary articles (2022) (`blog.ploeh.dk`).
+- **Turk, Derrick W. (2020).** "Fun With Simulated Typestate in Python 3.8." Technical essay, July 2020 (`usethe.computer`). (Distinct state types vs. flat records with status tags.)
+- **Utting, Mark & Bruno Legeard (2007).** *Practical Model-Based Testing: A Tools Approach*. Morgan Kaufmann.
+- **von Hanxleden, Reinhard et al. (2014).** "SCCharts: Sequentially Constructive Statecharts for Safety-Critical Applications." *Proceedings of PLDI '14*, pp. 372–383.
+- **Wirth, Niklaus (1971).** "Program Development by Stepwise Refinement." *Communications of the ACM* 14(4):221–227.
+- **Zave, Pamela & Michael Jackson (1997).** "Four Dark Corners of Requirements Engineering." *ACM Transactions on Software Engineering and Methodology (TOSEM)* 6(1):1–30. (`D, S ⊢ R`: separating domain assumptions from machine specifications.)
+
+### Foundational & Supporting Literature
+
+- **Asanović, Krste et al. (2006).** "The Landscape of Parallel Computing Research: A View from Berkeley." UC Berkeley EECS Technical Report UCB/EECS-2006-183. (The 13 computational motifs, with finite state machines as motif #13; building on Phil Colella, "Defining Software Requirements for Scientific Computing," 2004, and extended in Keutzer, Massingill, Mattson & Sanders, "A Design Pattern Language for Engineering (Parallel) Software," *Intel Technology Journal* 13(4), 2010.)
+- **Backus, John (1978).** "Can Programming Be Liberated from the von Neumann Style? A Functional Style and Its Algebra of Programs." *Communications of the ACM* 21(8):613–641.
+- **Claessen, Koen & John Hughes (2000).** "QuickCheck: A Lightweight Tool for Random Testing of Haskell Programs." *Proceedings of ICFP '00*, pp. 268–279.
+- **Dijkstra, Edsger W. (1970).** "Notes on Structured Programming." EWD249, Technological University Eindhoven. ("Program testing can be used to show the presence of bugs, but never to show their absence.")
+- **Dunfield, Jana & Neel Krishnaswami (2021).** "Bidirectional Typing." *ACM Computing Surveys* 54(5), Article 98. (See also Pierce & Turner, "Local Type Inference," *ACM TOPLAS* 22(1):1–44, 2000.)
+- **Erbsen, Andres, Jade Philipoom, Jason Gross, Robert Sloan & Adam Chlipala (2019).** "Simple High-Level Code for Cryptographic Arithmetic — With Proofs, Without Compromises." *IEEE Symposium on Security and Privacy (S&P '19)*, pp. 1202–1219. (*Fiat-Cryptography*.)
+- **Graham, Paul (1993).** *On Lisp: Advanced Techniques for Common Lisp*. Prentice Hall. (Bottom-up programming.)
+- **Harel, David & Amir Pnueli (1985).** "On the Development of Reactive Systems." In *Logics and Models of Concurrent Systems*, NATO ASI Series F13, Springer, pp. 477–498. (The reactive vs. transformational split.)
+- **Harel, David (1987).** "Statecharts: A Visual Formalism for Complex Systems." *Science of Computer Programming* 8(3):231–274.
+- **Hawblitzel, Chris et al. (2015).** "IronFleet: Proving Practical Distributed Systems Correct." *Proceedings of SOSP '15*, pp. 1–17.
+- **Hoare, C. A. R. (1969).** "An Axiomatic Basis for Computer Programming." *Communications of the ACM* 12(10):576–580. (See also Hoare, "Null References: The Billion Dollar Mistake," QCon London, 2009.)
+- **Holzmann, Gerard J. (2006).** "The Power of 10: Rules for Developing Safety-Critical Code." *IEEE Computer* 39(6):95–97.
+- **Howard, William A. (1980).** "The Formulae-as-Types Notion of Construction." In *To H. B. Curry: Essays on Combinatory Logic, Lambda Calculus and Formalism*, Academic Press, pp. 479–490.
+- **Hudak, Paul (1996).** "Building Domain-Specific Embedded Languages." *ACM Computing Surveys* 28(4es), Article 196. (See also Ward, "Language-Oriented Programming," *Software—Concepts and Tools* 15(4):147–161, 1994; Steele, "Growing a Language," OOPSLA '98.)
+- **Hughes, John (1989).** "Why Functional Programming Matters." *The Computer Journal* 32(2):98–107.
+- **Klein, Gerwin et al. (2009).** "seL4: Formal Verification of an OS Kernel." *Proceedings of SOSP '09*, pp. 207–220.
+- **Leroy, Xavier (2009).** "Formal Verification of a Realistic Compiler." *Communications of the ACM* 52(7):107–115. (*CompCert*.)
+- **Misherghi, Ghassan & Zhendong Su (2006).** "HDD: Hierarchical Delta Debugging." *Proceedings of ICSE '06*, pp. 142–151. (See also Zeller & Hildebrandt, "Simplifying and Isolating Failure-Inducing Input," *IEEE TSE* 28(2):183–200, 2002; Sun, Li, Su & Su, "Perses: Syntax-Guided Program Reduction," *ICSE '18*, pp. 361–371.)
+- **Moggi, Eugenio (1991).** "Notions of Computation and Monads." *Information and Computation* 93(1):55–92.
+- **Parnas, David L. (1972).** "On the Criteria to Be Used in Decomposing Systems into Modules." *Communications of the ACM* 15(12):1053–1058.
+- **Peyton Jones, Simon L. & Philip Wadler (1993).** "Imperative Functional Programming." *Proceedings of POPL '93*, pp. 71–84. (See also Wadler, "The Essence of Functional Programming," *POPL '92*, pp. 1–14.)
+- **Strachey, Christopher (1967).** "Fundamental Concepts in Programming Languages." Lecture notes, International Summer School in Computer Programming, Copenhagen (reprinted *Higher-Order and Symbolic Computation* 13(1–2):11–49, 2000).
+- **Wadler, Philip (2015).** "Propositions as Types." *Communications of the ACM* 58(12):75–84.
+- **Wilcox, James R. et al. (2015).** "Verdi: A Framework for Implementing and Formally Verifying Distributed Systems." *Proceedings of PLDI '15*, pp. 357–368.
+- **Yang, Xuejun, Yang Chen, Eric Eide & John Regehr (2011).** "Finding and Understanding Bugs in C Compilers." *Proceedings of PLDI '11*, pp. 283–294. (*Csmith* empirical evaluation showing 0 miscompilation bugs in CompCert's proved middle-end.)
+- **Zinzindohoué, Jean-Karim, Karthikeyan Bhargavan, Jonathan Protzenko & Benjamin Beurdouche (2017).** "HACL\*: A Verified Modern Cryptographic Library." *Proceedings of CCS '17*, pp. 1789–1806.
