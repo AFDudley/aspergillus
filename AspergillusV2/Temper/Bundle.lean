@@ -1,6 +1,9 @@
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
 import AspergillusV2.SyntaxPatch
+import AspergillusV2.KernelEnv
+import AspergillusV2.Fca
+import AspergillusV2.ShellSupport
 import AspergillusV2.Temper.Naming
 
 /-!
@@ -35,23 +38,34 @@ structure BundledFieldSpec where
   canonicalTypeKey : NonEmptyText
   deriving Repr, BEq, DecidableEq
 
-/-- One concept member declaration (theorem or definition) whose signature/call sites are
-    rewritten to take the bundled structure. -/
+/-- How a concept member declaration's replacement source is rendered once `Temper.Naming`
+    resolves the bundled structure name (zero magic placeholder tokens). -/
+inductive MemberRewrite where
+  | verbatim (src : NonEmptyText)
+  | extendsStruct
+      (headerPrefix : NonEmptyText)
+      (extraFields  : List NonEmptyText)
+      (derivingTail : List NonEmptyText)
+  deriving Repr, BEq, DecidableEq
+
+/-- One concept member declaration (theorem, definition, or structure) whose signature/call sites
+    or declaration header are rewritten to use the bundled structure. -/
 structure ConceptMemberSpec where
-  declName     : Lean.Name
-  sourceSpan   : ByteSpan
-  nodeKind     : NonEmptyText
-  rewrittenSrc : NonEmptyText
-  topoDepth    : FiniteCount
+  declName  : Lean.Name
+  sourceSpan : ByteSpan
+  nodeKind  : NonEmptyText
+  rewrite   : MemberRewrite
+  topoDepth : FiniteCount
   deriving Repr, BEq, DecidableEq
 
 /-- Complete specification of one concept bundle to emit and wire. -/
 structure ConceptBundleSpec where
-  conceptIndex : FiniteCount
-  nameSpec     : ConceptNameSpec
-  insertAnchor : SubtreeAnchor
-  fields       : List BundledFieldSpec
-  members      : List ConceptMemberSpec
+  conceptIndex    : FiniteCount
+  nameSpec        : ConceptNameSpec
+  insertAnchor    : SubtreeAnchor
+  fields          : List BundledFieldSpec
+  members         : List ConceptMemberSpec
+  derivingClasses : List NonEmptyText := []
   deriving Repr, BEq, DecidableEq
 
 /-- Whether bundling emits a brand-new `structure` + lemmas or reuses an existing structure. -/
@@ -105,12 +119,33 @@ private def shortStructName (nm : Lean.Name) : String :=
   | .str _ s => s
   | other => other.toString
 
-/-- Render the bundled `structure` declaration for `structName` and `fields`. -/
-def renderStructureDecl (structName : Lean.Name) (fields : List BundledFieldSpec) : NonEmptyText :=
+/-- Render the bundled `structure` declaration for `structName`, `fields`, and optional
+    `derivingClasses`. -/
+def renderStructureDecl (structName : Lean.Name) (fields : List BundledFieldSpec)
+    (derivingClasses : List NonEmptyText := []) : NonEmptyText :=
   let sn := shortStructName structName
   let fieldLines := fields.map fun f => s!"  {f.fieldName.raw} : {f.fieldTypeSrc.raw}"
-  let body := String.intercalate "\n" fieldLines
+  let derivingLine :=
+    if derivingClasses.isEmpty then []
+    else [s!"  deriving {String.intercalate ", " (derivingClasses.map (·.raw))}"]
+  let body := String.intercalate "\n" (fieldLines ++ derivingLine)
   NonEmptyText.ofOr "structure Bundle where" s!"structure {sn} where\n{body}\n"
+
+/-- Materialize a member's replacement source once `Temper.Naming` resolves `structName`. -/
+private def renderMemberRewrite (structName : Lean.Name) (origin : NameOrigin) :
+    MemberRewrite → NonEmptyText
+  | .verbatim src => src
+  | .extendsStruct headerPrefix extraFields derivingTail =>
+    let targetName :=
+      match origin with
+      | .reusedExisting => structName.toString
+      | .fromGlossary | .synthesizedPascal => shortStructName structName
+    let header := s!"{headerPrefix.raw} extends {targetName} where"
+    let bodyLines := extraFields.map (·.raw) ++ derivingTail.map (·.raw)
+    let txt :=
+      if bodyLines.isEmpty then header
+      else s!"{header}\n{String.intercalate "\n" bodyLines}"
+    NonEmptyText.ofOr "structure Bundle extends" txt
 
 /-- Render `@[simp]` constructor-projection lemmas and an `@[ext]` extensionality lemma for
     the bundled `structure`. -/
@@ -204,9 +239,11 @@ theorem sortMembersTopological_depth_sorted (members : List ConceptMemberSpec) :
   simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
   rcases h with hlt | ⟨heq, _⟩ <;> omega
 
-private def mkMemberPatch (m : ConceptMemberSpec) : BundledMemberRecord :=
+private def mkMemberPatch (structName : Lean.Name) (origin : NameOrigin)
+    (m : ConceptMemberSpec) : BundledMemberRecord :=
+  let rendered := renderMemberRewrite structName origin m.rewrite
   let bytes :=
-    match SourceBytes.parse m.rewrittenSrc.raw.toUTF8 with
+    match SourceBytes.parse rendered.raw.toUTF8 with
     | .ok sb => sb
     | .error _ => SourceBytes.empty
   { declName  := m.declName
@@ -225,14 +262,15 @@ def planConceptBundle (resolution : ResolvedConceptName) (spec : ConceptBundleSp
       match origin with
       | .reusedExisting => .reuseExisting nm
       | .fromGlossary | .synthesizedPascal =>
-        .defineNew (renderStructureDecl nm spec.fields) (renderSimpLemmas nm spec.fields)
+        .defineNew (renderStructureDecl nm spec.fields spec.derivingClasses)
+          (renderSimpLemmas nm spec.fields)
     let insertPatch : List RawSpanPatch :=
       match action with
       | .reuseExisting _ => []
       | .defineNew _ _ =>
         [{ anchor := spec.insertAnchor, replacement := renderFullBundleBlock action }]
     let sortedMembers := sortMembersTopological spec.members
-    let memberPatches := sortedMembers.map mkMemberPatch
+    let memberPatches := sortedMembers.map (mkMemberPatch nm origin)
     .planned {
       conceptIndex      := spec.conceptIndex
       structName        := nm
@@ -248,6 +286,14 @@ def planConceptBundle (resolution : ResolvedConceptName) (spec : ConceptBundleSp
 def BundleResult.allPatches : BundleResult → List RawSpanPatch
   | .skipped _ _ _ => []
   | .planned plan => plan.insertPatch ++ plan.memberPatches.map (·.patch)
+
+@[simp] theorem BundleResult.allPatches_skipped (idx : FiniteCount) (nm : Lean.Name)
+    (detail : NonEmptyText) :
+    (BundleResult.skipped idx nm detail).allPatches = [] := rfl
+
+@[simp] theorem BundleResult.allPatches_planned (plan : BundlePlan) :
+    (BundleResult.planned plan).allPatches =
+      plan.insertPatch ++ plan.memberPatches.map (·.patch) := rfl
 
 /-- Skipped name collisions emit zero patches (never corrupt the file or invent `_1` names). -/
 theorem planConceptBundle_skipped_zero_patches (resolution : ResolvedConceptName)
@@ -298,5 +344,574 @@ def bundleResultsToChangeSet (filePath : NonEmptyText) (results : List BundleRes
   let patches := results.flatMap BundleResult.allPatches
   let disjoint ← DisjointPatches.fromList patches
   ChangeSet.parse [{ filePath := filePath, patches := disjoint }] before after
+
+/-! ### Section 4: Automatic `Fca → ConceptBundleSpec` Synthesis -/
+
+/-- Whether a parsed structure field carries a default (`:= ...`) or auto-param tactic. -/
+private inductive FieldDefaultKind where
+  | none
+  | present
+  deriving Repr, BEq, DecidableEq
+
+/-- One simple non-dependent field extracted from a flat `structure Name where` declaration. -/
+private structure ParsedStructField where
+  fieldName        : NonEmptyText
+  fieldTypeSrc     : NonEmptyText
+  rawLine          : NonEmptyText
+  canonicalTypeKey : NonEmptyText
+  defaultKind      : FieldDefaultKind
+  deriving Repr, BEq, DecidableEq
+
+/-- Parsed flat non-dependent `structure` metadata paired with its exact source span. -/
+private structure ParsedStructInfo where
+  declName        : Lean.Name
+  nsPrefix        : Lean.Name
+  anchor          : SubtreeAnchor
+  headerPrefix    : NonEmptyText
+  fields          : List ParsedStructField
+  derivingClasses : List NonEmptyText
+  derivingTail    : List NonEmptyText
+  deriving Repr, BEq
+
+private def appendName (pfx suf : Lean.Name) : Lean.Name :=
+  match suf with
+  | .anonymous => pfx
+  | .str p s   => (appendName pfx p).str s
+  | .num p n   => (appendName pfx p).num n
+
+private def foldNsStack (stack : List Lean.Name) : Lean.Name :=
+  stack.reverse.foldl appendName .anonymous
+
+private def sliceByteRange? (src : SourceBytes) (startByte endByte : Nat) : Option String :=
+  if startByte ≤ endByte && endByte ≤ src.raw.size then
+    match String.fromUTF8? (src.raw.extract startByte endByte) with
+    | some s =>
+      let trimmed := s.trimAscii.toString
+      if trimmed.isEmpty then none else some trimmed
+    | none => none
+  else none
+
+private def sliceSyntax? (src : SourceBytes) (stx : Lean.Syntax) : Option String :=
+  match stx.getPos?, stx.getTailPos? with
+  | some p, some q => sliceByteRange? src p.byteIdx q.byteIdx
+  | _, _ => none
+
+private def unwrapOptAutoParam : Lean.Expr → Lean.Expr
+  | .mdata _ inner => unwrapOptAutoParam inner
+  | e@(.app (.app (.const nm _) ty) _) =>
+    if nm == ``optParam || nm == ``autoParam then unwrapOptAutoParam ty else e
+  | .app (.mdata _ f) a => unwrapOptAutoParam (.app f a)
+  | e => e
+termination_by e => KernelEnv.exprSize e
+decreasing_by
+  all_goals simp only [KernelEnv.exprSize]; omega
+
+/-- Extract `(fieldName, canonicalTypeKey)` for every field of a non-parametrized, non-dependent
+    structure constructor. Returns `none` if any field domain references an earlier field
+    (`hasLooseBVars`), ensuring lifted and remaining fields are always mutually independent. -/
+private def extractNonDepCtorFields (numParams numFields depth : Nat)
+    (cur : Lean.Expr) (acc : List (Lean.Name × String)) :
+    Option (List (Lean.Name × String)) :=
+  if depth ≥ numParams + numFields then some acc.reverse
+  else
+    match cur with
+    | .mdata _ inner =>
+      extractNonDepCtorFields numParams numFields depth inner acc
+    | .forallE binderName dom body _ =>
+      if depth < numParams || dom.hasLooseBVars then none
+      else
+        let tyKey := canonicalExprKey (unwrapOptAutoParam dom)
+        extractNonDepCtorFields numParams numFields (depth + 1) body ((binderName, tyKey) :: acc)
+    | _ => none
+termination_by KernelEnv.exprSize cur
+decreasing_by
+  all_goals simp only [KernelEnv.exprSize]; omega
+
+private def isEmptySyntaxNode (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .missing => true
+  | .node _ `null args => args.isEmpty
+  | _ => stx.getNumArgs == 0
+
+private def parseDerivingInfo (src : SourceBytes) (optDeriving : Lean.Syntax) :
+    List NonEmptyText × List NonEmptyText :=
+  if isEmptySyntaxNode optDeriving then ([], [])
+  else
+    let tail :=
+      match sliceSyntax? src optDeriving with
+      | some s => [NonEmptyText.ofOr "  deriving" s!"  {s}"]
+      | none => []
+    let classes :=
+      match optDeriving.getArgs[0]? with
+      | some (Lean.Syntax.node _ _ outerArgs) =>
+        match outerArgs[1]? with
+        | some sepNode =>
+          sepNode.getArgs.toList.filterMap fun item =>
+            if item.getKind == ``Lean.Parser.Command.derivingClass then
+              match sliceSyntax? src item with
+              | some s =>
+                match NonEmptyText.parse s with
+                | .ok ne => some ne
+                | .error _ => none
+              | none => none
+            else none
+        | none => []
+      | _ => []
+    (classes, tail)
+
+private def parseSimpleFieldSyntax (src : SourceBytes)
+    (fieldStx : Lean.Syntax) (ctorField : Lean.Name × String) :
+    Option ParsedStructField :=
+  if fieldStx.getKind != ``Lean.Parser.Command.structSimpleBinder then none
+  else
+    let args := fieldStx.getArgs
+    match args[0]?, args[1]?, args[2]?, args[3]? with
+    | some mods, some identStx, some optDeclSig, some optDefault =>
+      if !(mods.getArgs.all isEmptySyntaxNode) then none
+      else if !identStx.isIdent then none
+      else
+        let fn := identStx.getId
+        if fn.isAnonymous || fn.hasMacroScopes || fn != ctorField.1 then none
+        else
+          let sigArgs := optDeclSig.getArgs
+          match sigArgs[0]?, sigArgs[1]? with
+          | some binders, some typeWrap =>
+            if !isEmptySyntaxNode binders then none
+            else
+              match typeWrap.getArgs[0]? with
+              | some typeSpec =>
+                if typeSpec.getKind != ``Lean.Parser.Term.typeSpec then none
+                else
+                  match typeSpec.getArgs[1]? with
+                  | some typeStx =>
+                    match sliceSyntax? src typeStx, sliceSyntax? src fieldStx with
+                    | some tySrc, some fullSlice =>
+                      match NonEmptyText.parse fn.toString,
+                            NonEmptyText.parse tySrc,
+                            NonEmptyText.parse s!"  {fullSlice}",
+                            NonEmptyText.parse ctorField.2 with
+                      | .ok fnNe, .ok tyNe, .ok lineNe, .ok keyNe =>
+                        let dk :=
+                          if isEmptySyntaxNode optDefault then FieldDefaultKind.none
+                          else FieldDefaultKind.present
+                        some {
+                          fieldName        := fnNe
+                          fieldTypeSrc     := tyNe
+                          rawLine          := lineNe
+                          canonicalTypeKey := keyNe
+                          defaultKind      := dk
+                        }
+                      | _, _, _, _ => none
+                    | _, _ => none
+                  | none => none
+              | none => none
+          | _, _ => none
+    | _, _, _, _ => none
+
+private def parseSimpleFieldsZip (src : SourceBytes) :
+    List Lean.Syntax → List (Lean.Name × String) → Option (List ParsedStructField)
+  | [], [] => some []
+  | stx :: sRest, cf :: cRest =>
+    match parseSimpleFieldSyntax src stx cf, parseSimpleFieldsZip src sRest cRest with
+    | some f, some rest => some (f :: rest)
+    | _, _ => none
+  | _, _ => none
+
+private def parseSimpleStructure? (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (src : SourceBytes) (nsPrefix : Lean.Name) (cmd : ShellSupport.ParsedCommand) :
+    Option ParsedStructInfo :=
+  if cmd.stx.getKind != ``Lean.Parser.Command.declaration then none
+  else
+    match cmd.stx.getArgs[1]? with
+    | some structStx =>
+      if structStx.getKind != ``Lean.Parser.Command.structure then none
+      else
+        let sArgs := structStx.getArgs
+        match sArgs[1]?, sArgs[2]?, sArgs[3]?, sArgs[4]?, sArgs[5]? with
+        | some declId, some optDeclSig, some extNode, some whereNode, some optDeriving =>
+          if !isEmptySyntaxNode extNode then none
+          else
+            match declId.getArgs[0]?, declId.getArgs[1]?, optDeclSig.getArgs[0]? with
+            | some idStx, some univs, some binders =>
+              if !idStx.isIdent || !isEmptySyntaxNode univs || !isEmptySyntaxNode binders then none
+              else
+                let shortNm := idStx.getId
+                if shortNm.isAnonymous || shortNm.hasMacroScopes then none
+                else
+                  let fullNm := appendName nsPrefix shortNm
+                  match constMap[fullNm]? with
+                  | some (.inductInfo iv) =>
+                    if iv.numParams != 0 || iv.numIndices != 0 || !iv.levelParams.isEmpty ||
+                       iv.ctors.length != 1 then none
+                    else if KernelEnv.isPropOrTypeFormer constMap iv.type &&
+                            KernelEnv.returnTypeOf iv.type == .sort .zero then none
+                    else
+                      match iv.ctors with
+                      | [ctorName] =>
+                        match constMap[ctorName]? with
+                        | some (.ctorInfo cv) =>
+                          match extractNonDepCtorFields cv.numParams cv.numFields 0 cv.type [] with
+                          | none => none
+                          | some ctorFields =>
+                            match whereNode.getArgs[0]?, whereNode.getArgs[1]?, whereNode.getArgs[2]? with
+                            | some whereTok, some optCtor, some structFields =>
+                              if !isEmptySyntaxNode optCtor ||
+                                 structFields.getKind != ``Lean.Parser.Command.structFields then none
+                              else
+                                match whereTok.getPos?, structFields.getArgs[0]? with
+                                | some wp, some fieldsNull =>
+                                  match parseSimpleFieldsZip src fieldsNull.getArgs.toList ctorFields with
+                                  | none => none
+                                  | some parsedFields =>
+                                    if parsedFields.length < 2 then none
+                                    else
+                                      match sliceByteRange? src cmd.anchor.span.startByte.val wp.byteIdx with
+                                      | none => none
+                                      | some hdrStr =>
+                                        match NonEmptyText.parse hdrStr with
+                                        | .error _ => none
+                                        | .ok hdrNe =>
+                                          let (dClasses, dTail) := parseDerivingInfo src optDeriving
+                                          some {
+                                            declName        := fullNm
+                                            nsPrefix        := nsPrefix
+                                            anchor          := cmd.anchor
+                                            headerPrefix    := hdrNe
+                                            fields          := parsedFields
+                                            derivingClasses := dClasses
+                                            derivingTail    := dTail
+                                          }
+                                | _, _ => none
+                            | _, _, _ => none
+                        | _ => none
+                      | _ => none
+                  | _ => none
+            | _, _, _ => none
+        | _, _, _, _, _ => none
+    | none => none
+
+private def collectSimpleStructures (env : Lean.Environment)
+    (cmds : List ShellSupport.ParsedCommand) (src : SourceBytes) :
+    Std.HashMap Lean.Name ParsedStructInfo :=
+  let constMap := KernelEnv.envConstMap env
+  let rec go (nsStack : List Lean.Name) (acc : Std.HashMap Lean.Name ParsedStructInfo) :
+      List ShellSupport.ParsedCommand → Std.HashMap Lean.Name ParsedStructInfo
+    | [] => acc
+    | cmd :: rest =>
+      let kind := cmd.stx.getKind
+      if kind == ``Lean.Parser.Command.namespace then
+        match cmd.stx.getArgs[1]? with
+        | some idStx =>
+          if idStx.isIdent then go (idStx.getId :: nsStack) acc rest
+          else go nsStack acc rest
+        | none => go nsStack acc rest
+      else if kind == ``Lean.Parser.Command.section then
+        go (.anonymous :: nsStack) acc rest
+      else if kind == ``Lean.Parser.Command.end then
+        go (nsStack.drop 1) acc rest
+      else
+        let nsPrefix := foldNsStack nsStack
+        let acc' :=
+          match parseSimpleStructure? constMap src nsPrefix cmd with
+          | some info => acc.insert info.declName info
+          | none => acc
+        go nsStack acc' rest
+  go [] {} cmds
+
+private def sharedBundledFields : List ParsedStructInfo → List BundledFieldSpec
+  | [] => []
+  | first :: rest =>
+    first.fields.filterMap fun f =>
+      if f.defaultKind != .none then none
+      else
+        let allMatch := rest.all fun m =>
+          m.fields.any fun g =>
+            g.fieldName == f.fieldName &&
+            g.fieldTypeSrc == f.fieldTypeSrc &&
+            g.canonicalTypeKey == f.canonicalTypeKey &&
+            g.defaultKind == .none
+        if allMatch then
+          some {
+            fieldName        := f.fieldName
+            fieldTypeSrc     := f.fieldTypeSrc
+            canonicalTypeKey := f.canonicalTypeKey
+          }
+        else none
+
+private def sortParsedByStart (infos : List ParsedStructInfo) : List ParsedStructInfo :=
+  infos.mergeSort fun a b =>
+    a.anchor.span.startByte.val < b.anchor.span.startByte.val ||
+      (a.anchor.span.startByte.val == b.anchor.span.startByte.val &&
+        a.declName.toString ≤ b.declName.toString)
+
+private theorem mem_sortParsedByStart_iff (infos : List ParsedStructInfo) (x : ParsedStructInfo) :
+    x ∈ sortParsedByStart infos ↔ x ∈ infos :=
+  (List.mergeSort_perm infos _).mem_iff
+
+private def buildConceptBundleSpec?
+    (protectedRoots : List Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (candidates : List ParsedStructInfo) : Option ConceptBundleSpec :=
+  let eligible := candidates.filter fun info =>
+    !protectedRoots.contains info.declName && !claimed.contains info.declName
+  let sorted := sortParsedByStart eligible
+  match sorted with
+  | first :: rest =>
+    if hM : 2 ≤ (first :: rest).length then
+      if (first :: rest).all (fun info => info.nsPrefix == first.nsPrefix) then
+        let shared := sharedBundledFields (first :: rest)
+        if hF : 2 ≤ shared.length then
+          let sharedNameSet := shared.foldl (init := ({} : Std.HashSet String))
+            fun s f => s.insert f.fieldName.raw
+          let startOff := first.anchor.span.startByte
+          let zeroSpan := ByteSpan.ofProof startOff startOff (Nat.le_refl _)
+          let insertAnchor : SubtreeAnchor := {
+            nodeKind := NonEmptyText.ofLiteral "insert"
+            span     := zeroSpan
+          }
+          let derivUnion := TypeDoctrine.dedupNonEmpty ((first :: rest).flatMap (·.derivingClasses))
+          let nameSpec : ConceptNameSpec := {
+            conceptIndex   := FiniteCount.saturate conceptIdx
+            predicateStems := shared.map (·.fieldName)
+            carrierStems   := []
+            fields         := shared.map fun f =>
+              { fieldName := f.fieldName, canonicalTypeKey := f.canonicalTypeKey }
+          }
+          let members : List ConceptMemberSpec :=
+            (first :: rest).zipIdx.map fun (info, idx) =>
+              let extraFields := (info.fields.filter fun f =>
+                !sharedNameSet.contains f.fieldName.raw).map (·.rawLine)
+              { declName   := info.declName
+                sourceSpan := info.anchor.span
+                nodeKind   := info.anchor.nodeKind
+                rewrite    := .extendsStruct info.headerPrefix extraFields info.derivingTail
+                topoDepth  := FiniteCount.saturate idx }
+          some {
+            conceptIndex    := FiniteCount.saturate conceptIdx
+            nameSpec        := nameSpec
+            insertAnchor    := insertAnchor
+            fields          := shared
+            members         := members
+            derivingClasses := derivUnion
+          }
+        else none
+      else none
+    else none
+  | [] => none
+
+private theorem buildConceptBundleSpec?_no_protected
+    (protectedRoots : List Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (candidates : List ParsedStructInfo)
+    (spec : ConceptBundleSpec)
+    (hSome : buildConceptBundleSpec? protectedRoots claimed conceptIdx candidates = some spec)
+    (m : ConceptMemberSpec) (hm : m ∈ spec.members) :
+    m.declName ∉ protectedRoots := by
+  unfold buildConceptBundleSpec? at hSome
+  dsimp only at hSome
+  cases hSort : sortParsedByStart
+      (candidates.filter fun info =>
+        !protectedRoots.contains info.declName && !claimed.contains info.declName) with
+  | nil =>
+    rw [hSort] at hSome
+    cases hSome
+  | cons first rest =>
+    rw [hSort] at hSome
+    dsimp only at hSome
+    split at hSome
+    · split at hSome
+      · split at hSome
+        · cases hSome
+          dsimp only at hm
+          rcases List.mem_map.mp hm with ⟨⟨info, idx⟩, hZip, rfl⟩
+          have hInfoSorted : info ∈ first :: rest := by
+            rcases List.mem_iff_getElem.mp hZip with ⟨k, hk, hEq⟩
+            have hk' : k < (first :: rest).length := by simpa [List.length_zipIdx] using hk
+            rw [List.getElem_zipIdx] at hEq
+            have hGet : (first :: rest)[k]'hk' = info := by
+              simpa using congrArg Prod.fst hEq
+            exact hGet ▸ List.getElem_mem hk'
+          have hInfoSort : info ∈ sortParsedByStart
+              (candidates.filter fun info =>
+                !protectedRoots.contains info.declName && !claimed.contains info.declName) := by
+            rw [hSort]; exact hInfoSorted
+          have hInfoFilt := (mem_sortParsedByStart_iff _ info).mp hInfoSort
+          have hPred := (List.mem_filter.mp hInfoFilt).2
+          simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+            decide_eq_false_iff_not] at hPred
+          exact hPred.1
+        · cases hSome
+      · cases hSome
+    · cases hSome
+
+private theorem buildConceptBundleSpec?_cardinalities
+    (protectedRoots : List Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (candidates : List ParsedStructInfo)
+    (spec : ConceptBundleSpec)
+    (hSome : buildConceptBundleSpec? protectedRoots claimed conceptIdx candidates = some spec) :
+    2 ≤ spec.fields.length ∧ 2 ≤ spec.members.length := by
+  unfold buildConceptBundleSpec? at hSome
+  dsimp only at hSome
+  cases hSort : sortParsedByStart
+      (candidates.filter fun info =>
+        !protectedRoots.contains info.declName && !claimed.contains info.declName) with
+  | nil =>
+    rw [hSort] at hSome
+    cases hSome
+  | cons first rest =>
+    rw [hSort] at hSome
+    dsimp only at hSome
+    split at hSome
+    · rename_i hM
+      split at hSome
+      · split at hSome
+        · rename_i hF
+          cases hSome
+          refine ⟨hF, ?_⟩
+          simpa [List.length_map, List.length_zipIdx] using hM
+        · cases hSome
+      · cases hSome
+    · cases hSome
+
+private def conceptCandidates (sctx : Fca.StructFieldContext)
+    (parsedMap : Std.HashMap Lean.Name ParsedStructInfo) (c : Fca.FormalConcept) :
+    List ParsedStructInfo :=
+  (List.range sctx.objects.size).filterMap fun g =>
+    if c.extent.get g then
+      match sctx.objects[g]? with
+      | some nmText => parsedMap[nmText.raw.toName]?
+      | none => none
+    else none
+
+private def synthesizeFromConcepts
+    (sctx : Fca.StructFieldContext)
+    (parsedMap : Std.HashMap Lean.Name ParsedStructInfo)
+    (protectedRoots : List Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat) :
+    List Fca.FormalConcept → List ConceptBundleSpec
+  | [] => []
+  | c :: rest =>
+    if c.extent.popCount ≥ 2 && c.intent.popCount ≥ 2 then
+      let candidates := conceptCandidates sctx parsedMap c
+      match buildConceptBundleSpec? protectedRoots claimed conceptIdx candidates with
+      | some spec =>
+        let claimed' := spec.members.foldl (fun s m => s.insert m.declName) claimed
+        spec :: synthesizeFromConcepts sctx parsedMap protectedRoots claimed' (conceptIdx + 1) rest
+      | none =>
+        synthesizeFromConcepts sctx parsedMap protectedRoots claimed conceptIdx rest
+    else
+      synthesizeFromConcepts sctx parsedMap protectedRoots claimed conceptIdx rest
+
+private theorem synthesizeFromConcepts_no_protected
+    (sctx : Fca.StructFieldContext)
+    (parsedMap : Std.HashMap Lean.Name ParsedStructInfo)
+    (protectedRoots : List Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (concepts : List Fca.FormalConcept)
+    (spec : ConceptBundleSpec)
+    (hSpec : spec ∈ synthesizeFromConcepts sctx parsedMap protectedRoots claimed conceptIdx concepts)
+    (m : ConceptMemberSpec) (hm : m ∈ spec.members) :
+    m.declName ∉ protectedRoots := by
+  induction concepts generalizing claimed conceptIdx with
+  | nil => simp [synthesizeFromConcepts] at hSpec
+  | cons c rest ih =>
+    unfold synthesizeFromConcepts at hSpec
+    split at hSpec
+    · dsimp only at hSpec
+      cases hB : buildConceptBundleSpec? protectedRoots claimed conceptIdx
+          (conceptCandidates sctx parsedMap c) with
+      | none =>
+        rw [hB] at hSpec
+        exact ih claimed conceptIdx hSpec
+      | some headSpec =>
+        rw [hB] at hSpec
+        rcases List.mem_cons.mp hSpec with rfl | hTail
+        · exact buildConceptBundleSpec?_no_protected protectedRoots claimed conceptIdx _ spec hB m hm
+        · exact ih _ (conceptIdx + 1) hTail
+    · exact ih claimed conceptIdx hSpec
+
+private theorem synthesizeFromConcepts_cardinalities
+    (sctx : Fca.StructFieldContext)
+    (parsedMap : Std.HashMap Lean.Name ParsedStructInfo)
+    (protectedRoots : List Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (concepts : List Fca.FormalConcept)
+    (spec : ConceptBundleSpec)
+    (hSpec : spec ∈ synthesizeFromConcepts sctx parsedMap protectedRoots claimed conceptIdx concepts) :
+    2 ≤ spec.fields.length ∧ 2 ≤ spec.members.length := by
+  induction concepts generalizing claimed conceptIdx with
+  | nil => simp [synthesizeFromConcepts] at hSpec
+  | cons c rest ih =>
+    unfold synthesizeFromConcepts at hSpec
+    split at hSpec
+    · dsimp only at hSpec
+      cases hB : buildConceptBundleSpec? protectedRoots claimed conceptIdx
+          (conceptCandidates sctx parsedMap c) with
+      | none =>
+        rw [hB] at hSpec
+        exact ih claimed conceptIdx hSpec
+      | some headSpec =>
+        rw [hB] at hSpec
+        rcases List.mem_cons.mp hSpec with rfl | hTail
+        · exact buildConceptBundleSpec?_cardinalities protectedRoots claimed conceptIdx _ spec hB
+        · exact ih _ (conceptIdx + 1) hTail
+    · exact ih claimed conceptIdx hSpec
+
+/-- Automatically synthesize deterministic `ConceptBundleSpec`s from a module's `structure`
+    declarations via `Fca.buildStructFieldContext → Fca.concepts2Plus → Fca.cover`.
+    - Filters to concepts with `≥ 2` exact shared fields and `≥ 2` simple, non-dependent,
+      unparametrized, non-`extends`, unprotected member structures residing in `cmds`.
+    - Claims members greedily in `Fca.cover` priority order so emitted member patches are
+      guaranteed pairwise disjoint.
+    - Sets each concept's `insertAnchor` to a zero-width anchor immediately before its earliest
+      member `structure`, and sets each member's rewrite to `MemberRewrite.extendsStruct` so
+      `planConceptBundle` emits `extends <ResolvedStructName>` after `Temper.Naming` runs. -/
+def synthesizeStructBundleSpecs
+    (env : Lean.Environment)
+    (targetModules : List Lean.Name)
+    (cmds : List ShellSupport.ParsedCommand)
+    (src : SourceBytes)
+    (protectedRoots : List Lean.Name := []) : List ConceptBundleSpec :=
+  let modTexts := targetModules.filterMap fun mn =>
+    match NonEmptyText.parse mn.toString with
+    | .ok ne => some ne
+    | .error _ => none
+  let sctx := Fca.buildStructFieldContext env modTexts
+  let concepts := Fca.cover (Fca.concepts2Plus sctx.ctx)
+  let parsedMap := collectSimpleStructures env cmds src
+  synthesizeFromConcepts sctx parsedMap protectedRoots {} 0 concepts
+
+/-- No synthesized bundle specification ever includes a member in `protectedRoots`. -/
+theorem synthesizeStructBundleSpecs_no_protected
+    (env : Lean.Environment)
+    (targetModules : List Lean.Name)
+    (cmds : List ShellSupport.ParsedCommand)
+    (src : SourceBytes)
+    (protectedRoots : List Lean.Name)
+    (spec : ConceptBundleSpec)
+    (hSpec : spec ∈ synthesizeStructBundleSpecs env targetModules cmds src protectedRoots)
+    (m : ConceptMemberSpec) (hm : m ∈ spec.members) :
+    m.declName ∉ protectedRoots :=
+  synthesizeFromConcepts_no_protected _ _ protectedRoots {} 0 _ spec hSpec m hm
+
+/-- Every synthesized bundle specification bundles at least 2 shared fields across at least 2
+    member structures. -/
+theorem synthesizeStructBundleSpecs_cardinalities
+    (env : Lean.Environment)
+    (targetModules : List Lean.Name)
+    (cmds : List ShellSupport.ParsedCommand)
+    (src : SourceBytes)
+    (protectedRoots : List Lean.Name)
+    (spec : ConceptBundleSpec)
+    (hSpec : spec ∈ synthesizeStructBundleSpecs env targetModules cmds src protectedRoots) :
+    2 ≤ spec.fields.length ∧ 2 ≤ spec.members.length :=
+  synthesizeFromConcepts_cardinalities _ _ protectedRoots {} 0 _ spec hSpec
 
 end AspergillusV2.Temper.Bundle

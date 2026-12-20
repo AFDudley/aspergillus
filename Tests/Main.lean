@@ -4398,14 +4398,14 @@ private def runTemperBundleShrinkE2E (ops : HarnessOps)
         { declName := `memberCaller
           sourceSpan := cmdCaller.anchor.span
           nodeKind := cmdCaller.anchor.nodeKind
-          rewrittenSrc := ← mkNe
-            "theorem memberCaller (c : DistinctChannel) : (if c.active then c.count else c.count) = c.count := by\n  cases c.active <;> rfl\n"
+          rewrite := .verbatim (← mkNe
+            "theorem memberCaller (c : DistinctChannel) : (if c.active then c.count else c.count) = c.count := by\n  cases c.active <;> rfl\n")
           topoDepth := mkFc 1 },
         { declName := `memberLeaf
           sourceSpan := cmdLeaf.anchor.span
           nodeKind := cmdLeaf.anchor.nodeKind
-          rewrittenSrc := ← mkNe
-            "theorem memberLeaf (c : DistinctChannel) : c.count + (if c.active then 0 else 0) = c.count := by\n  cases c.active <;> simp\n"
+          rewrite := .verbatim (← mkNe
+            "theorem memberLeaf (c : DistinctChannel) : c.count + (if c.active then 0 else 0) = c.count := by\n  cases c.active <;> simp\n")
           topoDepth := mkFc 0 }
       ]
     }
@@ -4425,14 +4425,14 @@ private def runTemperBundleShrinkE2E (ops : HarnessOps)
         { declName := `memberCaller
           sourceSpan := cmdCaller.anchor.span
           nodeKind := cmdCaller.anchor.nodeKind
-          rewrittenSrc := ← mkNe
-            "theorem memberCaller (c : DistinctChannel) : (if c.label.isEmpty then c.count else c.count) = c.count := by\n  cases h : c.label.isEmpty <;> rfl\n"
+          rewrite := .verbatim (← mkNe
+            "theorem memberCaller (c : DistinctChannel) : (if c.label.isEmpty then c.count else c.count) = c.count := by\n  cases h : c.label.isEmpty <;> rfl\n")
           topoDepth := mkFc 1 },
         { declName := `memberLeaf
           sourceSpan := cmdLeaf.anchor.span
           nodeKind := cmdLeaf.anchor.nodeKind
-          rewrittenSrc := ← mkNe
-            "theorem memberLeaf (c : DistinctChannel) : c.count + (if c.label.isEmpty then 0 else 0) = c.count := by\n  cases h : c.label.isEmpty <;> simp\n"
+          rewrite := .verbatim (← mkNe
+            "theorem memberLeaf (c : DistinctChannel) : c.count + (if c.label.isEmpty then 0 else 0) = c.count := by\n  cases h : c.label.isEmpty <;> simp\n")
           topoDepth := mkFc 0 }
       ]
     }
@@ -4850,6 +4850,200 @@ private def runTemperHoistE2E (searchPathMutex : Std.Mutex Unit)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperBundleAutoE2E (ops : HarnessOps)
+    (searchPathMutex : Std.Mutex Unit) (scratch : System.FilePath) :
+    IO (Except String Unit) := do
+  let dir := scratch / "temper-bundle-auto-e2e"
+  let beforeDir := dir / "before"
+  let afterDir := dir / "after"
+  let srcStr :=
+    "namespace BundleAuto\n\n" ++
+    "structure ProtectedEndpoint where\n" ++
+    "  host : String\n" ++
+    "  port : Nat\n" ++
+    "  timeoutMs : Nat\n" ++
+    "  proto : String\n" ++
+    "  deriving Repr, BEq\n\n" ++
+    "structure ClientEndpoint where\n" ++
+    "  host : String\n" ++
+    "  port : Nat\n" ++
+    "  timeoutMs : Nat\n" ++
+    "  retries : Nat\n" ++
+    "  deriving Repr, BEq\n\n" ++
+    "structure ServerEndpoint where\n" ++
+    "  host : String\n" ++
+    "  port : Nat\n" ++
+    "  timeoutMs : Nat\n" ++
+    "  maxConns : Nat\n" ++
+    "  deriving Repr, BEq\n\n" ++
+    "structure DependentSample where\n" ++
+    "  len : Nat\n" ++
+    "  idx : Fin (len + 1)\n" ++
+    "  tag : String\n\n" ++
+    "structure PolySample (α : Type) where\n" ++
+    "  host : String\n" ++
+    "  port : Nat\n" ++
+    "  timeoutMs : Nat\n" ++
+    "  payload : α\n\n" ++
+    "def mkClient : ClientEndpoint :=\n" ++
+    "  { host := \"127.0.0.1\", port := 8080, timeoutMs := 500, retries := 3 }\n\n" ++
+    "def mkServer : ServerEndpoint :=\n" ++
+    "  { host := \"0.0.0.0\", port := 9090, timeoutMs := 1000, maxConns := 64 }\n\n" ++
+    "def describeClient (c : ClientEndpoint) : String :=\n" ++
+    "  s!\"{c.host}:{c.port} ({c.timeoutMs}ms, r={c.retries})\"\n\n" ++
+    "def describeServer (s : ServerEndpoint) : String :=\n" ++
+    "  s!\"{s.host}:{s.port} ({s.timeoutMs}ms, m={s.maxConns})\"\n\n" ++
+    "def describeProtected (p : ProtectedEndpoint) : String :=\n" ++
+    "  s!\"{p.proto}://{p.host}:{p.port} ({p.timeoutMs}ms)\"\n\n" ++
+    "end BundleAuto\n"
+  try
+    IO.FS.createDirAll beforeDir
+    IO.FS.createDirAll afterDir
+    let sysroot ←
+      match ← compileLeanFiles ops beforeDir [("BundleAutoFixture", srcStr)] with
+      | .ok sr => pure sr
+      | .error e => return .error s!"compiling BundleAutoFixture failed: {e}"
+    let spBefore : Lean.SearchPath := [beforeDir, sysroot / "lib" / "lean"]
+    let loadedPair : Except String (Lean.Environment × Lean.Environment) ←
+      searchPathMutex.atomically do
+        let prevSp ← Lean.searchPathRef.get
+        let ea ←
+          try
+            Lean.searchPathRef.set spBefore
+            let e ← Lean.importModules #[{ module := `BundleAutoFixture }] {} (loadExts := false)
+            pure (Except.ok e)
+          catch err =>
+            pure (Except.error s!"import BundleAutoFixture (before) failed: {err}")
+          finally
+            Lean.searchPathRef.set prevSp
+        let eb ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers [sysroot / "lib" / "lean"]
+          #[{ module := `Init }]
+        match ea, eb with
+        | .ok a, .ok b => return Except.ok (a, b)
+        | .error e, _ => return Except.error e
+        | _, .error e => return Except.error s!"preload Init failed: {e}"
+    let (envAuto, baseEnv) ←
+      match loadedPair with
+      | .ok pair => pure pair
+      | .error e => return .error e
+    let srcBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse srcStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let cmds ←
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv "BundleAutoFixture.lean" srcBytes with
+      | .ok (_, cs) => pure cs
+      | .error e => return .error s!"parse BundleAutoFixture failed: {e}"
+
+    -- 1. Automatic Fca -> ConceptBundleSpec synthesis protecting ProtectedEndpoint.
+    let specs := AspergillusV2.Temper.Bundle.synthesizeStructBundleSpecs
+      envAuto [`BundleAutoFixture] cmds srcBytes [`BundleAuto.ProtectedEndpoint]
+    if specs.length != 1 then
+      return .error s!"expected exactly 1 synthesized bundle spec, got {specs.length}: {repr specs}"
+    let some spec := specs.head?
+      | return .error "missing synthesized bundle spec"
+    if spec.fields.length != 3 then
+      return .error s!"expected 3 shared fields (host, port, timeoutMs), got {spec.fields.length}"
+    let memberNames := spec.members.map (fun (m : AspergillusV2.Temper.Bundle.ConceptMemberSpec) => m.declName)
+    if memberNames.contains `BundleAuto.ProtectedEndpoint then
+      return .error s!"protected structure was included in bundle members: {repr memberNames}"
+    if memberNames.contains `BundleAuto.DependentSample || memberNames.contains `BundleAuto.PolySample then
+      return .error s!"dependent or polymorphic structure was bundled: {repr memberNames}"
+    if memberNames != [`BundleAuto.ClientEndpoint, `BundleAuto.ServerEndpoint] then
+      return .error s!"unexpected bundle members: {repr memberNames}"
+
+    -- Protecting two of the three siblings leaves only one unprotected -> [] (zero bundles).
+    let specsBlocked := AspergillusV2.Temper.Bundle.synthesizeStructBundleSpecs
+      envAuto [`BundleAutoFixture] cmds srcBytes
+      [`BundleAuto.ProtectedEndpoint, `BundleAuto.ClientEndpoint]
+    if !specsBlocked.isEmpty then
+      return .error s!"expected [] when only 1 unprotected sibling remains, got {specsBlocked.length}"
+
+    -- 2. Run TemperBundleShrinkOps.runBundlePass with PascalCase synthesis (zero _1 gensym).
+    let modNe := AspergillusV2.Types.Values.NonEmptyText.ofLiteral "BundleAutoFixture"
+    let repPascal ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runBundlePass
+          baseEnv "BundleAutoFixture.lean" srcBytes specs "" `BundleAuto [modNe] with
+      | .ok r => pure r
+      | .error e => return .error s!"runBundlePass (PascalCase) failed: {e}"
+    let some outPascal := String.fromUTF8? repPascal.afterSource.raw
+      | return .error "bundled PascalCase output is not valid UTF-8"
+    if !hasSub outPascal "structure HostPortTimeoutMs where" then
+      return .error s!"missing synthesized structure HostPortTimeoutMs:\n{outPascal}"
+    if !hasSub outPascal "  deriving Repr, BEq" then
+      return .error s!"missing deriving Repr, BEq on synthesized bundle:\n{outPascal}"
+    if !hasSub outPascal "@[simp] theorem HostPortTimeoutMs.host_mk" then
+      return .error s!"missing @[simp] projection lemma:\n{outPascal}"
+    if !hasSub outPascal "@[ext] theorem HostPortTimeoutMs.ext" then
+      return .error s!"missing @[ext] lemma:\n{outPascal}"
+    if !hasSub outPascal "structure ClientEndpoint extends HostPortTimeoutMs where\n  retries : Nat\n  deriving Repr, BEq" then
+      return .error s!"ClientEndpoint not rewritten cleanly with extends:\n{outPascal}"
+    if !hasSub outPascal "structure ServerEndpoint extends HostPortTimeoutMs where\n  maxConns : Nat\n  deriving Repr, BEq" then
+      return .error s!"ServerEndpoint not rewritten cleanly with extends:\n{outPascal}"
+    if !hasSub outPascal "structure ProtectedEndpoint where\n  host : String\n  port : Nat\n  timeoutMs : Nat\n  proto : String\n  deriving Repr, BEq" then
+      return .error s!"ProtectedEndpoint was modified:\n{outPascal}"
+    if !hasSub outPascal "structure DependentSample where" || !hasSub outPascal "structure PolySample (α : Type) where" then
+      return .error s!"DependentSample or PolySample was altered:\n{outPascal}"
+    if hasSub outPascal "_1" then
+      return .error s!"unexpected gensym _1 suffix in bundled output:\n{outPascal}"
+
+    -- Confirm the bundled output elaborates cleanly and kernel-replays with standard axioms only.
+    let elabAfter ← AspergillusV2Shell.TemperOps.elaborateCandidate
+      baseEnv "BundleAutoFixture.lean" repPascal.afterSource
+    if !elabAfter.isAccepted || elabAfter.replay != AspergillusV2.ShellSupport.ReplayStatus.clean || !elabAfter.nonStandardAxioms.isEmpty then
+      return .error s!"post-bundle elaboration/replay invalid: errors={repr elabAfter.errors} axioms={repr elabAfter.nonStandardAxioms} replay={repr elabAfter.replay}"
+
+    -- 3. Glossary-guided naming path also compiles & replays cleanly without gensym.
+    let glossaryMd := "- **EndpointConfig**: shared host port timeoutMs configuration\n"
+    let repGloss ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runBundlePass
+          baseEnv "BundleAutoFixture.lean" srcBytes specs glossaryMd `BundleAuto [modNe] with
+      | .ok r => pure r
+      | .error e => return .error s!"runBundlePass (glossary) failed: {e}"
+    let some outGloss := String.fromUTF8? repGloss.afterSource.raw
+      | return .error "bundled glossary output is not valid UTF-8"
+    if !hasSub outGloss "structure EndpointConfig where" ||
+       !hasSub outGloss "structure ClientEndpoint extends EndpointConfig where" ||
+       !hasSub outGloss "structure ServerEndpoint extends EndpointConfig where" then
+      return .error s!"glossary bundle did not emit EndpointConfig + extends:\n{outGloss}"
+
+    -- 4. True fixpoint idempotence: compile bundled output to .olean and verify
+    -- Fca.buildStructFieldContext sees the bundled structures, yet synthesizeStructBundleSpecs == [].
+    let _ ←
+      match ← compileLeanFiles ops afterDir [("BundleAutoFixture", outPascal)] with
+      | .ok sr => pure sr
+      | .error e => return .error s!"compiling bundled output failed: {e}"
+    let spAfter : Lean.SearchPath := [afterDir, sysroot / "lib" / "lean"]
+    let envAfterRes : Except String Lean.Environment ←
+      searchPathMutex.atomically do
+        let prevSp ← Lean.searchPathRef.get
+        try
+          Lean.searchPathRef.set spAfter
+          let e ← Lean.importModules #[{ module := `BundleAutoFixture }] {} (loadExts := false)
+          return Except.ok e
+        catch err =>
+          return Except.error s!"import bundled BundleAutoFixture failed: {err}"
+        finally
+          Lean.searchPathRef.set prevSp
+    let envAfter ←
+      match envAfterRes with
+      | .ok e => pure e
+      | .error e => return .error e
+    let sctxAfter := AspergillusV2.Fca.buildStructFieldContext envAfter [modNe]
+    if sctxAfter.objects.size < 4 then
+      return .error s!"expected >=4 structs in post-bundle Fca context (non-vacuous idempotence), got {sctxAfter.objects.size}"
+    let cmdsAfter ←
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv "BundleAutoFixture.lean" repPascal.afterSource with
+      | .ok (_, cs) => pure cs
+      | .error e => return .error s!"parse post-bundle output failed: {e}"
+    let specsAfter := AspergillusV2.Temper.Bundle.synthesizeStructBundleSpecs
+      envAfter [`BundleAutoFixture] cmdsAfter repPascal.afterSource [`BundleAuto.ProtectedEndpoint]
+    if !specsAfter.isEmpty then
+      return .error s!"expected [] on already-bundled output (fixpoint idempotence), got {specsAfter.length}: {repr specsAfter}"
+    return .ok ()
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -4926,7 +5120,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("temper-hoist / Channel A stem hoisting, @[simp] lemma, strict DAG+CST shrink, collision skip, determinism & idempotence",
       runTemperHoistE2E searchPathMutex scratch),
     ("temper-bundle-shrink / Temper.Naming, Temper.Bundle, Temper.ShrinkProof, negative controls (DAG/heartbeat/axiom), determinism & idempotence",
-      runTemperBundleShrinkE2E ops searchPathMutex scratch)]
+      runTemperBundleShrinkE2E ops searchPathMutex scratch),
+    ("temper-bundle-auto / automatic Fca -> ConceptBundleSpec synthesis, extends rewrite, deriving, glossary, protected skip & fixpoint idempotence",
+      runTemperBundleAutoE2E ops searchPathMutex scratch)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs
