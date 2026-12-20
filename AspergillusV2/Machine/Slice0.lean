@@ -120,6 +120,8 @@ structure TemperSummary where
   packageName           : PackageName
   dedupeDefClones       : FiniteCount
   dedupeTheoremClones   : FiniteCount
+  stitchAbstractions    : FiniteCount
+  cstCloneGroups        : FiniteCount
   proofBloatHotspots    : FiniteCount
   contractionCandidates : FiniteCount
   protectedRoots        : FiniteCount
@@ -132,6 +134,8 @@ def empty (pkg : PackageName) : TemperSummary :=
   { packageName           := pkg
     dedupeDefClones       := FiniteCount.zero
     dedupeTheoremClones   := FiniteCount.zero
+    stitchAbstractions    := FiniteCount.zero
+    cstCloneGroups        := FiniteCount.zero
     proofBloatHotspots    := FiniteCount.zero
     contractionCandidates := FiniteCount.zero
     protectedRoots        := FiniteCount.zero
@@ -491,6 +495,8 @@ private def sampleTemperSummary : TemperSummary :=
   { packageName           := .unnamed
     dedupeDefClones       := FiniteCount.zero
     dedupeTheoremClones   := FiniteCount.zero
+    stitchAbstractions    := FiniteCount.zero
+    cstCloneGroups        := FiniteCount.zero
     proofBloatHotspots    := FiniteCount.zero
     contractionCandidates := FiniteCount.zero
     protectedRoots        := FiniteCount.zero

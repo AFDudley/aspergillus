@@ -4,6 +4,8 @@ import AspergillusV2.Types.Values.Count
 import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.Dedupe.AntiUnify
+import AspergillusV2.Dedupe.Stitch
+import AspergillusV2.Dedupe.CstClones
 
 /-!
   Single authoritative Lean 4 deduplication core (`AspergillusV2.Dedupe`).
@@ -98,6 +100,48 @@ export AspergillusV2.Dedupe.AntiUnify (
   mdlCluster_savings_and_shared_pos
 )
 
+export AspergillusV2.Dedupe.Stitch (
+  maxStitchHoleArity
+  defaultMinSubtreeNodes
+  defaultMaxRounds
+  defaultBeamWidth
+  defaultMaxExpandDepth
+  StitchCorpusEntry
+  StitchCorpus
+  StitchSite
+  StitchAbstraction
+  StitchReport
+  buildStitchCorpus
+  analyzeStitchAbstractions
+  masksDisjoint
+  masksDisjointBool
+  insertFlatBits
+  applyMaskBits
+  setBitsOf
+  stitchAbstraction_sites_ge_two
+  stitchAbstraction_bounds
+  stitchMask_monotone
+  stitchMask_disjoint_of_unmasked
+  analyzeStitchAbstractions_bounded
+  stitchMask_contains_roundMask
+)
+
+export AspergillusV2.Dedupe.CstClones (
+  defaultMinTacticCstNodes
+  defaultMinFixtureCstNodes
+  CstBlockKind
+  CstCloneSite
+  CstBlockEntry
+  CstCloneGroup
+  CstCloneReport
+  extractCstBlocksFromCommand
+  analyzeCstClones
+  cstCloneGroup_sites_ge_two
+  cstCloneGroup_positive_metrics
+  analyzeCstClones_channels_disjoint
+  analyzeCstClones_empty
+)
+
 /-- Channel A exact α/μ computational definition clone group (blocking `duplicateDefinition`). -/
 structure ExactDefCloneGroup where
   merkleHash : FiniteCount
@@ -127,7 +171,7 @@ structure ProofBloatHotspot where
   topConstants : List UnfoldedConstAttribution
   deriving Repr, BEq, DecidableEq
 
-/-- Single authoritative deduplication report partitioned cleanly by channel (Engines 1 & 2 +
+/-- Single authoritative deduplication report partitioned cleanly by channel (Engines 1, 2 & 3 +
     Channel C1 proof-bloat hotspots). -/
 structure DedupeReport where
   scannedCompDefs    : FiniteCount
@@ -135,8 +179,18 @@ structure DedupeReport where
   exactDefClones     : List ExactDefCloneGroup
   exactTheoremClones : List ExactTheoremCloneGroup
   nearMissClusters   : List MdlCluster
+  stitchAbstractions : List StitchAbstraction
   proofBloatHotspots : List ProofBloatHotspot
-  deriving Repr, BEq, DecidableEq
+  deriving Repr
+
+instance : BEq DedupeReport := ⟨fun a b =>
+  a.scannedCompDefs == b.scannedCompDefs &&
+  a.scannedTheorems == b.scannedTheorems &&
+  a.exactDefClones == b.exactDefClones &&
+  a.exactTheoremClones == b.exactTheoremClones &&
+  a.nearMissClusters == b.nearMissClusters &&
+  a.stitchAbstractions == b.stitchAbstractions &&
+  a.proofBloatHotspots == b.proofBloatHotspots⟩
 
 /-! ### Section 2: Internal Closed Enums & Hashing Helpers (Zero Raw Primitives) -/
 
@@ -1820,6 +1874,14 @@ def analyzeDedupe
           { merkleHash := FiniteCount.ofUInt64 h, irNodes := sz, members := members }).mergeSort exactThmGroupLe
   -- Engine 2: near-miss algorithm & sibling theorem clusters (Stitch MDL ranked).
   let auReport := AntiUnify.analyzeNearMissClones auTargets maxNearMissClusters
+  -- Engine 3: bounded Stitch top-down branch-and-bound MDL search over Channel A `parametricIR`
+  -- with virtual corpus masking between rounds.
+  let stitchItems : List (CloneMember × DedupeIR) :=
+    auTargets.filterMap fun t =>
+      match t.targetKind with
+      | .compDef => some (t.member, t.ir)
+      | _        => none
+  let stitchReport := Stitch.analyzeStitchAbstractions stitchItems
   -- Channel C1: isolated proof-bloat hotspots.
   let hotspots := (bloatList.mergeSort proofBloatLe).take maxProofBloatHotspots
   { scannedCompDefs    := FiniteCount.saturate defCount
@@ -1827,6 +1889,7 @@ def analyzeDedupe
     exactDefClones     := defGroups
     exactTheoremClones := thmGroups
     nearMissClusters   := auReport.clusters
+    stitchAbstractions := stitchReport.abstractions
     proofBloatHotspots := hotspots }
 
 private def renderCloneMembers (ms : List CloneMember) : String :=

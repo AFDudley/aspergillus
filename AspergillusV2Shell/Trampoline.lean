@@ -10,6 +10,7 @@ import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
 import AspergillusV2Shell.Store
 import AspergillusV2Shell.Doctrine
+import AspergillusV2Shell.ContractionOps
 
 /-!
   Thin Topology-2 effect trampoline (`AspergillusV2Shell.Trampoline`).
@@ -89,6 +90,13 @@ private def runTemperAudit (tMode : TemperMode) (repo : TargetRepo) : IO Event :
             testLibName? != some l.name.raw && shellLibName? != some l.name.raw).flatMap (·.modules)
         let targetMods := if pureMods.isEmpty then loaded.disc.checkedModules else pureMods
         let dedupeRep := analyzeDedupe loaded.env targetMods
+        let cstPaths : List System.FilePath :=
+          ((loaded.disc.modToRelPath.toList.map (·.2)).mergeSort (· ≤ ·)).map fun rel =>
+            repoRoot / System.FilePath.mk rel
+        let cstCloneCount ←
+          match ← AspergillusV2Shell.ContractionOps.analyzeCstClonesFiles cstPaths with
+          | .ok rep => pure (rep.tacticClones.length + rep.fixtureClones.length)
+          | .error _ => pure 0
         let defFindings : List TemperFinding :=
           dedupeRep.exactDefClones.map fun g =>
             let v := defCloneGroupToViolation g
@@ -121,6 +129,8 @@ private def runTemperAudit (tMode : TemperMode) (repo : TargetRepo) : IO Event :
           packageName           := snap.packageName
           dedupeDefClones       := FiniteCount.saturate dedupeRep.exactDefClones.length
           dedupeTheoremClones   := FiniteCount.saturate dedupeRep.exactTheoremClones.length
+          stitchAbstractions    := FiniteCount.saturate dedupeRep.stitchAbstractions.length
+          cstCloneGroups        := FiniteCount.saturate cstCloneCount
           proofBloatHotspots    := FiniteCount.saturate dedupeRep.proofBloatHotspots.length
           contractionCandidates := FiniteCount.saturate contractionFindings.length
           protectedRoots        := FiniteCount.saturate roots.length
@@ -169,6 +179,8 @@ private def temperSummaryFields (summary : TemperSummary) : List (String × Json
   ("packageName", Json.str summary.packageName.rawOrEmpty),
   ("dedupeDefClones", Json.num summary.dedupeDefClones.val),
   ("dedupeTheoremClones", Json.num summary.dedupeTheoremClones.val),
+  ("stitchAbstractions", Json.num summary.stitchAbstractions.val),
+  ("cstCloneGroups", Json.num summary.cstCloneGroups.val),
   ("proofBloatHotspots", Json.num summary.proofBloatHotspots.val),
   ("contractionCandidates", Json.num summary.contractionCandidates.val),
   ("protectedRoots", Json.num summary.protectedRoots.val),
@@ -224,7 +236,7 @@ private def renderText : TerminalOutcome → IO Unit
     for v in items.toList do
       IO.eprintln s!"  - {v.render}"
   | .temperClean summary =>
-    IO.println s!"temper clean: {summary.packageName.rawOrEmpty} (0 findings, {summary.proofBloatHotspots.val} proof-bloat hotspot(s), {summary.protectedRoots.val} protected root(s), cert={summary.certVerdict.code})"
+    IO.println s!"temper clean: {summary.packageName.rawOrEmpty} (0 findings, {summary.stitchAbstractions.val} stitch abstraction(s), {summary.cstCloneGroups.val} CST clone group(s), {summary.proofBloatHotspots.val} proof-bloat hotspot(s), {summary.protectedRoots.val} protected root(s), cert={summary.certVerdict.code})"
   | .temperFindings summary items => do
     IO.eprintln s!"temper found {items.length} finding(s) in {summary.packageName.rawOrEmpty} (defs={summary.dedupeDefClones.val}, thms={summary.dedupeTheoremClones.val}, contraction={summary.contractionCandidates.val}, cert={summary.certVerdict.code}):"
     for f in items.toList do

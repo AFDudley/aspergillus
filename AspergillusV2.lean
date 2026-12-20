@@ -15,6 +15,8 @@ import AspergillusV2.ReachabilityAndLedger
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe.AntiUnify
+import AspergillusV2.Dedupe.Stitch
+import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.Dedupe
 import AspergillusV2.Fca
 import AspergillusV2.Certificate

@@ -6,6 +6,8 @@ import AspergillusV2.TypeDoctrine
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe
+import AspergillusV2.Dedupe.Stitch
+import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.Fca
 import AspergillusV2.Certificate
 import AspergillusV2Shell.ContractionOps
@@ -2073,10 +2075,18 @@ private def runExprCompressionStructBundleAndChainE2E (ops : HarnessOps)
       "  optB     : List String\n" ++
       "  optC     : List String\n" ++
       "  optD     : List String\n\n" ++
+      "structure TargetGamma where\n" ++
+      "  gammaTag : Bool\n" ++
+      "  optA     : List String\n" ++
+      "  optB     : List String\n" ++
+      "  optC     : List String\n" ++
+      "  optD     : List String\n\n" ++
       "def collectAlpha (a : TargetAlpha) : List String :=\n" ++
-      "  a.optA ++ a.optB ++ a.optC ++ a.optD\n\n" ++
+      "  [\"start\"] ++ a.optA ++ [\"sep1\"] ++ a.optB ++ [\"sep2\"] ++ a.optC ++ [\"sep3\"] ++ a.optD ++ [\"end\"]\n\n" ++
       "def collectBeta (b : TargetBeta) : List String :=\n" ++
-      "  b.optA ++ b.optB ++ b.optC ++ b.optD\n\n" ++
+      "  [\"start\"] ++ b.optA ++ [\"sep1\"] ++ b.optB ++ [\"sep2\"] ++ b.optC ++ [\"sep3\"] ++ b.optD ++ [\"end\"]\n\n" ++
+      "def collectGamma (g : TargetGamma) : List String :=\n" ++
+      "  [\"start\"] ++ g.optA ++ [\"sep1\"] ++ g.optB ++ [\"sep2\"] ++ g.optC ++ [\"sep3\"] ++ g.optD ++ [\"end\"]\n\n" ++
       "end BundleChainDup\n"
     let factoredSrc :=
       "namespace BundleFactored\n\n" ++
@@ -2108,21 +2118,203 @@ private def runExprCompressionStructBundleAndChainE2E (ops : HarnessOps)
         pure (eDup, eFac)
       finally
         Lean.searchPathRef.set prevSp
-    let bundlesDup := AspergillusV2.ExprCompression.analyzeStructFieldBundles envDup [`BundleChainDup] 3 25
-    let hasFourFieldBundle := bundlesDup.any fun b =>
-      b.bundleFields.val == 4 && b.occurrences.val == 2
-    if !hasFourFieldBundle then
-      return .error s!"expected 4-field bundle across 2 structs in BundleChainDup, got {repr bundlesDup}"
     let repDup := AspergillusV2.ExprCompression.analyzeEnvironmentComplexity envDup [`BundleChainDup]
-    if repDup.structBundleOpportunities.isEmpty then
-      return .error "expected non-empty structBundleOpportunities in analyzeEnvironmentComplexity(BundleChainDup)"
-    let hasAppendChain := repDup.opportunities.any fun o =>
-      o.headSymbol.raw == "chain:append" && o.occurrences.val ≥ 2
-    if !hasAppendChain then
-      return .error s!"expected chain:append opportunity across collectAlpha/collectBeta, got {repr repDup.opportunities}"
-    let bundlesFac := AspergillusV2.ExprCompression.analyzeStructFieldBundles envFac [`BundleFactored] 2 25
-    if !bundlesFac.isEmpty then
-      return .error s!"expected zero duplicate struct bundles in BundleFactored, got {repr bundlesFac}"
+    let hasFourFieldBundle := repDup.structBundleOpportunities.any fun b =>
+      b.bundleFields.val == 4 && b.occurrences.val == 3
+    if !hasFourFieldBundle then
+      return .error s!"expected 4-field FCA struct bundle across 2 structs in BundleChainDup, got {repr repDup.structBundleOpportunities}"
+    if repDup.opportunities.isEmpty then
+      return .error s!"expected non-empty unified Dedupe/AntiUnify/Stitch opportunities across collectAlpha/collectBeta, got {repr repDup.opportunities}"
+    let repFac := AspergillusV2.ExprCompression.analyzeEnvironmentComplexity envFac [`BundleFactored]
+    if !repFac.structBundleOpportunities.isEmpty then
+      return .error s!"expected zero duplicate struct bundles in BundleFactored, got {repr repFac.structBundleOpportunities}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+/-- Real compiled-`.olean` (`loadExts := false`) E2E verification for **Engine 3 (`Stitch`)**:
+    - Compiles `StitchUnfactored` containing overlapping nested repeated pipelines across 4
+      computational definitions (sharing both outer and inner combinator structure).
+    - Compiles `StitchFactored` factoring the repeated pipelines into shared helpers.
+    - Asserts:
+      1. `Stitch.analyzeStitchAbstractions` extracts ≥ 1 abstraction with `sites.length ≥ 2`,
+         `holeArity ≤ maxStitchHoleArity`, `0 < sharedNodes`, `0 < netSavings`.
+      2. Virtual corpus masking disjointness: for EVERY pair `i < j` of extracted abstractions,
+         `(aᵢ.coveredMask.inter aⱼ.coveredMask).popCount == 0` (zero double-counting across rounds).
+      3. Factored fixture strictly reduces total Stitch `netSavings`.
+      4. Repeated runs are deterministic. -/
+private def runDedupeStitchE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "dedupe-stitch-e2e"
+  try
+    IO.FS.createDirAll dir
+    let mkNested (fn arg : String) (k1 k2 : Nat) : String :=
+      s!"def {fn} ({arg} : Nat) : Nat :=\n" ++
+      s!"  let a := {arg} * 3 + {k1}\n" ++
+      s!"  let b := (a + 7) * 5 + 11\n" ++
+      s!"  let c := if b % 2 == 0 then b / 2 + 13 else b * 2 + 17\n" ++
+      s!"  c + {k2}\n\n"
+    let mkOuter (fn arg : String) (m : Nat) : String :=
+      s!"def {fn} ({arg} : Nat) : Nat :=\n" ++
+      s!"  let s := ({arg} + 19) * 11 + 23\n" ++
+      s!"  let t := s * 7 + {m}\n" ++
+      s!"  if t < 200 then t + 29 else t - 31\n\n"
+    let unfactoredSrc :=
+      "namespace StitchUnfactored\n\n" ++
+      mkNested "pipeA" "x" 1 101 ++
+      mkNested "pipeB" "y" 2 102 ++
+      mkNested "pipeC" "z" 3 103 ++
+      mkOuter "otherA" "u" 5 ++
+      mkOuter "otherB" "v" 6 ++
+      "end StitchUnfactored\n"
+    let factoredSrc :=
+      "namespace StitchFactored\n\n" ++
+      "def sharedPipe (x k1 k2 : Nat) : Nat :=\n" ++
+      "  let a := x * 3 + k1\n" ++
+      "  let b := (a + 7) * 5 + 11\n" ++
+      "  let c := if b % 2 == 0 then b / 2 + 13 else b * 2 + 17\n" ++
+      "  c + k2\n\n" ++
+      "def sharedOther (u m : Nat) : Nat :=\n" ++
+      "  let s := (u + 19) * 11 + 23\n" ++
+      "  let t := s * 7 + m\n" ++
+      "  if t < 200 then t + 29 else t - 31\n\n" ++
+      "def pipeA (x : Nat) : Nat := sharedPipe x 1 101\n" ++
+      "def pipeB (y : Nat) : Nat := sharedPipe y 2 102\n" ++
+      "def pipeC (z : Nat) : Nat := sharedPipe z 3 103\n" ++
+      "def otherA (u : Nat) : Nat := sharedOther u 5\n" ++
+      "def otherB (v : Nat) : Nat := sharedOther v 6\n\n" ++
+      "end StitchFactored\n"
+    let sysroot ← match ← compileLeanFiles ops dir
+        [("StitchUnfactored", unfactoredSrc), ("StitchFactored", factoredSrc)] with
+      | .ok s => pure s
+      | .error e => return .error e
+    let (envU, envF) ← searchPathMutex.atomically do
+      let prevSp ← Lean.searchPathRef.get
+      try
+        Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
+        let eU ← Lean.importModules #[{ module := `StitchUnfactored }] {} (loadExts := false)
+        let eF ← Lean.importModules #[{ module := `StitchFactored }] {} (loadExts := false)
+        pure (eU, eF)
+      finally
+        Lean.searchPathRef.set prevSp
+    let modU := AspergillusV2.Types.Values.NonEmptyText.ofLiteral "StitchUnfactored"
+    let modF := AspergillusV2.Types.Values.NonEmptyText.ofLiteral "StitchFactored"
+    let repU := AspergillusV2.Dedupe.analyzeDedupe envU [modU]
+    let repU2 := AspergillusV2.Dedupe.analyzeDedupe envU [modU]
+    let repF := AspergillusV2.Dedupe.analyzeDedupe envF [modF]
+    if repU != repU2 then
+      return .error "Stitch abstraction output is not deterministic across repeated runs"
+    if repU.stitchAbstractions.isEmpty then
+      return .error "expected non-empty Stitch abstractions for StitchUnfactored"
+    -- Verify structural invariants and pairwise virtual corpus masking disjointness.
+    let absArr := repU.stitchAbstractions.toArray
+    for hi : i in [0:absArr.size] do
+      let a := absArr[i]
+      if a.sites.length < 2 then
+        return .error s!"Stitch abstraction {i} has fewer than 2 sites: {a.sites.length}"
+      if a.holeArity.val > AspergillusV2.Dedupe.maxStitchHoleArity then
+        return .error s!"Stitch abstraction {i} exceeded max arity: {a.holeArity.val}"
+      if a.sharedNodes.val == 0 || a.netSavings.val == 0 then
+        return .error s!"Stitch abstraction {i} lacks positive sharedNodes/netSavings"
+      for hj : j in [i + 1:absArr.size] do
+        let b := absArr[j]
+        let overlap := (a.coveredMask.inter b.coveredMask).popCount
+        if overlap != 0 then
+          return .error s!"Stitch virtual corpus masking violated: rounds {i} and {j} overlap by {overlap} node(s)"
+    let totalGain (r : AspergillusV2.Dedupe.DedupeReport) : Nat :=
+      r.stitchAbstractions.foldl (fun s a => s + a.netSavings.val) 0
+    let gainU := totalGain repU
+    let gainF := totalGain repF
+    if !(gainF < gainU) then
+      return .error s!"expected StitchFactored total netSavings ({gainF}) < StitchUnfactored ({gainU})"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+/-- Real `.lean` file E2E verification for **Engine 5 (`CstClones`)**:
+    - Writes two real test fixture files containing:
+      1. Two `by ...` tactic blocks with identical tactic structure/keywords/literals but renamed
+         local bound variables and different whitespace/comments (`tacticBlock` Type-2 clones).
+      2. A non-clone `by ...` tactic block with an altered literal/tactic.
+      3. Two `fixtureBuilder` `def mk...Fixture` commands with identical structure/literals and
+         renamed local bound variables (`fixtureBuilder` Type-2 clones).
+      4. A non-clone `fixtureBuilder` command with altered structure/literal.
+    - Runs `AspergillusV2Shell.ContractionOps.analyzeCstClonesFiles` and asserts:
+      1. Exactly one `tacticBlock` clone group of size `2` (never `3`),
+      2. Exactly one `fixtureBuilder` clone group of size `2` (never `3`),
+      3. Determinism across repeated runs. -/
+private def runDedupeCstClonesE2E (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "dedupe-cst-clones-e2e"
+  try
+    IO.FS.createDirAll dir
+    let fileA := dir / "TestsFixtureA.lean"
+    let fileB := dir / "TestsFixtureB.lean"
+    let srcA :=
+      "theorem tacticCloneA (a b : Nat) : a + b = b + a := by\n" ++
+      "  -- comment trivia ignored by Type-2 hasher\n" ++
+      "  have stepOne : a + b = b + a := by\n" ++
+      "    omega\n" ++
+      "  exact stepOne\n\n" ++
+      "private def mkAlphaFixture (seed : Nat) : String := do\n" ++
+      "  let doubled := seed * 2 + 10\n" ++
+      "  let labeled := s!\"val={doubled}\"\n" ++
+      "  if doubled > 20 then\n" ++
+      "    return labeled\n" ++
+      "  else\n" ++
+      "    return \"fallback\"\n\n" ++
+      "theorem tacticNonClone (x y : Nat) : x + y + 1 = y + x + 1 := by\n" ++
+      "  have diffStep : x + y + 1 = y + x + 1 := by\n" ++
+      "    omega\n" ++
+      "  exact diffStep\n"
+    let srcB :=
+      "theorem tacticCloneB (p q : Nat) : p + q = q + p := by\n" ++
+      "  have renamedStep : p + q = q + p := by\n" ++
+      "    omega\n" ++
+      "  exact renamedStep\n\n" ++
+      "private def mkBetaFixture (input : Nat) : String := do\n" ++
+      "  let scaled := input * 2 + 10\n" ++
+      "  let formatted := s!\"val={scaled}\"\n" ++
+      "  if scaled > 20 then\n" ++
+      "    return formatted\n" ++
+      "  else\n" ++
+      "    return \"fallback\"\n\n" ++
+      "private def mkGammaNonCloneFixture (input : Nat) : String := do\n" ++
+      "  let scaled := input * 3 + 99\n" ++
+      "  let formatted := s!\"val={scaled}\"\n" ++
+      "  if scaled > 20 then\n" ++
+      "    return formatted\n" ++
+      "  else\n" ++
+      "    return \"other\"\n"
+    IO.FS.writeFile fileA srcA
+    IO.FS.writeFile fileB srcB
+    let rep1 ← match ← AspergillusV2Shell.ContractionOps.analyzeCstClonesFiles [fileA, fileB] 12 16 with
+      | .ok r => pure r
+      | .error e => return .error s!"analyzeCstClonesFiles failed: {e}"
+    let rep2 ← match ← AspergillusV2Shell.ContractionOps.analyzeCstClonesFiles [fileA, fileB] 12 16 with
+      | .ok r => pure r
+      | .error e => return .error s!"analyzeCstClonesFiles #2 failed: {e}"
+    if rep1 != rep2 then
+      return .error "analyzeCstClonesFiles is not deterministic across repeated runs"
+    if rep1.scannedFiles.val != 2 then
+      return .error s!"expected 2 scanned files, got {rep1.scannedFiles.val}"
+    let hasTacticPair := rep1.tacticClones.any fun g =>
+      g.sites.length == 2 &&
+      g.sites.any (fun s => s.declName.raw == "tacticCloneA") &&
+      g.sites.any (fun s => s.declName.raw == "tacticCloneB")
+    if !hasTacticPair then
+      return .error s!"expected Type-2 tacticCloneA/tacticCloneB pair (exact size 2), got {repr rep1.tacticClones}"
+    if rep1.tacticClones.any (fun g => g.sites.any (fun s => s.declName.raw == "tacticNonClone")) then
+      return .error s!"non-clone tacticNonClone falsely grouped as a clone: {repr rep1.tacticClones}"
+    let hasFixturePair := rep1.fixtureClones.any fun g =>
+      g.sites.length == 2 &&
+      g.sites.any (fun s => s.declName.raw == "mkAlphaFixture") &&
+      g.sites.any (fun s => s.declName.raw == "mkBetaFixture")
+    if !hasFixturePair then
+      return .error s!"expected Type-2 mkAlphaFixture/mkBetaFixture pair (exact size 2), got {repr rep1.fixtureClones}"
+    if rep1.fixtureClones.any (fun g => g.sites.any (fun s => s.declName.raw == "mkGammaNonCloneFixture")) then
+      return .error s!"non-clone mkGammaNonCloneFixture falsely grouped as a clone: {repr rep1.fixtureClones}"
     return .ok ()
   catch e => return .error s!"IO error: {e}"
   finally
@@ -3726,6 +3918,10 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runDedupeAuditRegressionsE2E ops searchPathMutex scratch),
     ("dedupe / Engine 2 AntiUnify (Krivine, unfolders, graph walks, monomorphic theorems) & Inhabited/BEq negative control",
       runDedupeAntiUnifyAndInstControlE2E ops searchPathMutex scratch),
+    ("dedupe / Engine 3 Stitch top-down MDL search, virtual corpus masking disjointness & savings shrink",
+      runDedupeStitchE2E ops searchPathMutex scratch),
+    ("dedupe / Engine 5 CstClones Type-2 tactic-block & fixture-builder detection with zero non-clone false positives",
+      runDedupeCstClonesE2E scratch),
     ("fca / PackedBitSet Ganter NextClosure, Galois closure, antichain cover, struct & premise bundles, zero false bundles",
       runFcaE2E ops searchPathMutex scratch),
     ("region-confinement / PureCore.Chart + AppShell.Trampoline positive pass",

@@ -351,7 +351,7 @@ private def hashKindTag : IRNodeKind → UInt64
   | .acProp op ops        => mix64 (mix64 0x10 (hashAcOp64 op)) ops.length.toUInt64
   | .erasedProp           => 0x11
 
-private def kindChildren : IRNodeKind → List FiniteCount
+def kindChildren : IRNodeKind → List FiniteCount
   | .bvar _ | .fvar _ | .mvar _ | .sort _ | .constRef _ | .selfRec _ | .lit _ | .erasedProp => []
   | .app fn args          => fn :: args
   | .lam d b              => [d, b]

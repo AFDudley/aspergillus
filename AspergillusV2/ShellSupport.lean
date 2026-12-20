@@ -4,6 +4,7 @@ import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.Contraction
+import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.Machine.Slice0
 
 /-!
@@ -404,5 +405,39 @@ def harvestSubtreeAnchorsPure (env : Lean.Environment) (inputCtx : Lean.Parser.I
   termination_by totalBytes - st.pos.byteIdx
   decreasing_by omega
   dedupAnchorsBySpan (go initSt []).reverse
+
+/-- Pure command-harvesting loop over `Lean.Parser.parseCommand` emitting Type-2-hashed
+    `CstBlockEntry` records for `by ...` tactic blocks and test/fixture builder commands.
+    Terminates strictly on remaining bytes `src.raw.size - st.pos.byteIdx` (zero fuel, zero `partial`). -/
+def harvestCstBlocksPure (env : Lean.Environment) (inputCtx : Lean.Parser.InputContext)
+    (filePath : NonEmptyText) (src : SourceBytes) (initSt : Lean.Parser.ModuleParserState)
+    (minTacticNodes : Nat := AspergillusV2.Dedupe.CstClones.defaultMinTacticCstNodes)
+    (minFixtureNodes : Nat := AspergillusV2.Dedupe.CstClones.defaultMinFixtureCstNodes) :
+    List AspergillusV2.Dedupe.CstClones.CstBlockEntry :=
+  let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
+  let totalBytes := src.raw.size
+  let rec go (st : Lean.Parser.ModuleParserState)
+      (acc : List AspergillusV2.Dedupe.CstClones.CstBlockEntry) :
+      List AspergillusV2.Dedupe.CstClones.CstBlockEntry :=
+    if _hlt : st.pos.byteIdx < totalBytes then
+      let (cmd, st', msgs) := Lean.Parser.parseCommand inputCtx pmctx st {}
+      if cmd.getKind == ``Lean.Parser.Command.eoi then
+        acc
+      else
+        let harvested :=
+          if msgs.hasErrors || cmd.hasMissing then []
+          else
+            AspergillusV2.Dedupe.CstClones.extractCstBlocksFromCommand
+              filePath src cmd minTacticNodes minFixtureNodes
+        let acc' := harvested.reverse ++ acc
+        if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
+          go st' acc'
+        else
+          acc'
+    else
+      acc
+  termination_by totalBytes - st.pos.byteIdx
+  decreasing_by omega
+  (go initSt []).reverse
 
 end AspergillusV2.ShellSupport

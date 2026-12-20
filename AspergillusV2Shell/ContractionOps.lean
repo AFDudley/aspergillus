@@ -1,6 +1,7 @@
 import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Contraction
+import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.ExprCompression
 import AspergillusV2.ShellSupport
 
@@ -210,11 +211,52 @@ def contractLeanFileWith (verify : System.FilePath → IO Bool) (filePath : Syst
   let initOffset := ByteOffset.ofProof initSrc.size initSrc.valid
   contractLoop env verify filePath initOffset initSrc initCandidates [] []
 
+/-- Parse a `.lean` source buffer using `env` + `Lean.Parser.parseHeader` +
+    `Lean.Parser.parseCommand` and harvest Type-2-normalized `CstBlockEntry` records for
+    Engine 5 (`AspergillusV2.Dedupe.CstClones`). -/
+def harvestCstBlocksWithEnv (env : Lean.Environment) (filePath : System.FilePath)
+    (src : SourceBytes)
+    (minTacticNodes : Nat := AspergillusV2.Dedupe.CstClones.defaultMinTacticCstNodes)
+    (minFixtureNodes : Nat := AspergillusV2.Dedupe.CstClones.defaultMinFixtureCstNodes) :
+    IO (Except String (List AspergillusV2.Dedupe.CstClones.CstBlockEntry)) := do
+  let some srcStr := String.fromUTF8? src.raw
+    | return .error s!"file '{filePath}' is not valid UTF-8"
+  let fpText := NonEmptyText.ofOr "<file>" filePath.toString
+  let inputCtx := Lean.Parser.mkInputContext srcStr fpText.raw
+  let (_, initSt, _) ←
+    match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
+    | .ok r => pure r
+    | .error e => return .error s!"Lean.Parser.parseHeader failed on '{filePath}': {e}"
+  return .ok (harvestCstBlocksPure env inputCtx fpText src initSt minTacticNodes minFixtureNodes)
+
+/-- Parse a list of real `.lean` files using one shared `Init`-hydrated parser environment and
+    produce an Engine 5 `CstCloneReport` (Type-2 tactic-block and fixture-builder clones). -/
+def analyzeCstClonesFiles (filePaths : List System.FilePath)
+    (minTacticNodes : Nat := AspergillusV2.Dedupe.CstClones.defaultMinTacticCstNodes)
+    (minFixtureNodes : Nat := AspergillusV2.Dedupe.CstClones.defaultMinFixtureCstNodes) :
+    IO (Except String AspergillusV2.Dedupe.CstClones.CstCloneReport) := do
+  let env ← loadParserEnv
+  let mut allEntries : List AspergillusV2.Dedupe.CstClones.CstBlockEntry := []
+  let mut scanned : Nat := 0
+  for fp in filePaths do
+    match ← (IO.FS.readBinFile fp).toBaseIO with
+    | .error _ => pure ()
+    | .ok rawBytes =>
+      match SourceBytes.parse rawBytes with
+      | .error _ => pure ()
+      | .ok src =>
+        match ← harvestCstBlocksWithEnv env fp src minTacticNodes minFixtureNodes with
+        | .error _ => pure ()
+        | .ok entries =>
+          scanned := scanned + 1
+          allEntries := entries.reverse ++ allEntries
+  return .ok (AspergillusV2.Dedupe.CstClones.analyzeCstClones scanned allEntries.reverse)
+
 /-- Load the compiled `.olean` modules listed in `targetModules` from `searchPath` (with an empty
     plugin array `#[]`, zero `ExternalTool` / `IO.Process` calls) and compute their deterministic
     elaborated-`Lean.Expr` complexity and ranked `AbstractionOpportunity` report. -/
 def analyzeOleanComplexity (searchPath : Lean.SearchPath) (targetModules : List Lean.Name)
-    (minSubtreeNodes : Nat := 12) (maxOpportunities : Nat := 25) :
+    (minSubtreeNodes : Nat := 4) (maxOpportunities : Nat := 25) :
     IO (Except String ElaborationComplexityReport) := do
   if targetModules.isEmpty then
     return .error "analyzeOleanComplexity: targetModules must be non-empty"
