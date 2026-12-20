@@ -54,11 +54,6 @@ theorem words_tailMasked (b : PackedBitSet) : tailMasked b.words b.universeBits 
 
 /-! ### Bitwise helper lemmas (isolated once; zero downstream bit-blasting) -/
 
-private theorem ui64_and_all_ones (x : UInt64) : x &&& (0xFFFFFFFFFFFFFFFF : UInt64) = x := by
-  apply UInt64.eq_of_toBitVec_eq
-  change x.toBitVec &&& BitVec.allOnes 64 = x.toBitVec
-  exact BitVec.and_allOnes
-
 private theorem ui64_and_idem (x : UInt64) : x &&& x = x := by
   apply UInt64.eq_of_toBitVec_eq
   exact BitVec.and_self
@@ -202,10 +197,6 @@ private theorem tailMask_word_bit_lt (n i : Nat) (hn : 0 < n) (hlast : i / 64 = 
   have hor := of_decide_eq_true hbit
   unfold wordCount at hlast
   rcases hor with hrem | hlt <;> omega
-
-private theorem div_lt_wordCount_iff (i n : Nat) :
-    i / 64 < wordCount n ↔ i < wordCount n * 64 := by
-  unfold wordCount; omega
 
 /-! ### Constructors and Basic Operations -/
 

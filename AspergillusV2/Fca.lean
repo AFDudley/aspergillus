@@ -468,14 +468,6 @@ private def MeetState.insertIfNew {n : FiniteCount} (st : MeetState n) (b : Pack
         | .inl heq => Std.HashSet.mem_insert.mpr (.inl (by rw [heq]; exact beq_self_eq_true b))
         | .inr htl => Std.HashSet.mem_insert.mpr (.inr (st.synced x htl)) }
 
-private theorem MeetState.insertIfNew_length_le {n : FiniteCount} (st : MeetState n) (b : PackedBitSet)
-    (hb : b.universeBits = n.val) :
-    st.seenList.length ≤ (st.insertIfNew b hb).seenList.length := by
-  unfold MeetState.insertIfNew
-  split
-  · exact Nat.le_refl _
-  · simp
-
 private def seedObjectsGo (ctx : FormalContext) (g : Nat) (st : MeetState ctx.attrCount) :
     MeetState ctx.attrCount :=
   if h : g < ctx.incidence.size then
@@ -493,15 +485,6 @@ private def meetWithObjectsGo (ctx : FormalContext) (b1 : PackedBitSet)
   else st
 termination_by ctx.incidence.size - g
 
-private theorem meetWithObjectsGo_length_le (ctx : FormalContext) (b1 : PackedBitSet)
-    (hb1 : b1.universeBits = ctx.attrCount.val) (g : Nat) (st : MeetState ctx.attrCount) :
-    st.seenList.length ≤ (meetWithObjectsGo ctx b1 hb1 g st).seenList.length := by
-  unfold meetWithObjectsGo
-  split
-  · exact Nat.le_trans (st.insertIfNew_length_le _ _) (meetWithObjectsGo_length_le ctx b1 hb1 (g + 1) _)
-  · exact Nat.le_refl _
-termination_by ctx.incidence.size - g
-
 private def expandFrontierGo (ctx : FormalContext) (frontier : List PackedBitSet)
     (hf : ∀ b ∈ frontier, b.universeBits = ctx.attrCount.val)
     (st : MeetState ctx.attrCount) : MeetState ctx.attrCount :=
@@ -512,16 +495,6 @@ private def expandFrontierGo (ctx : FormalContext) (frontier : List PackedBitSet
     have hf' : ∀ b ∈ rest, b.universeBits = ctx.attrCount.val := fun b hb =>
       hf b (List.mem_cons_of_mem _ hb)
     expandFrontierGo ctx rest hf' (meetWithObjectsGo ctx b1 hb1 0 st)
-
-private theorem expandFrontierGo_length_le (ctx : FormalContext) (frontier : List PackedBitSet)
-    (hf : ∀ b ∈ frontier, b.universeBits = ctx.attrCount.val)
-    (st : MeetState ctx.attrCount) :
-    st.seenList.length ≤ (expandFrontierGo ctx frontier hf st).seenList.length := by
-  induction frontier generalizing st with
-  | nil => exact Nat.le_refl _
-  | cons b1 rest ih =>
-    simp only [expandFrontierGo]
-    exact Nat.le_trans (meetWithObjectsGo_length_le ctx b1 _ 0 st) (ih _ _)
 
 private def concepts2PlusGo (ctx : FormalContext) (st : MeetState ctx.attrCount) :
     List PackedBitSet :=

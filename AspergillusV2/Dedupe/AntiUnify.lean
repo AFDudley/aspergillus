@@ -1359,15 +1359,6 @@ theorem bagJaccardGeOneThird_symm
             exact ihb acc
   simp only [bagJaccardGeOneThird, hgo bagA bagB 0, Nat.add_comm totalA totalB]
 
-/-- Anti-unifying any pair of `DedupeIR`s is strictly deterministic: identical inputs yield
-    identical skeletons and hole bindings.
-    Enforces: INV-DEDUPE-02 -/
-theorem antiUnify_deterministic
-    (lhs1 lhs2 rhs1 rhs2 : DedupeIR)
-    (hL : lhs1 = lhs2) (hR : rhs1 = rhs2) :
-    antiUnifyPair lhs1 rhs1 = antiUnifyPair lhs2 rhs2 := by
-  subst hL hR; rfl
-
 /-- Every `MdlCluster` carries at least two call-site instances by construction (verified directly
     over `MdlCluster.instances`).
     Enforces: INV-DEDUPE-02 -/

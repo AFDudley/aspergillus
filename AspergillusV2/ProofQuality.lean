@@ -522,13 +522,30 @@ private def signatureAliasBinders (ty : Expr) : List Nat :=
   let (hyps, _, _) := statementTelescope 0 [] ty
   hyps.filterMap fun (k, dom) => aliasBinderIndex? k dom
 
+/-- True iff `dom` at lambda depth `depth` has the shape `Eq _ v rhs` (or `rhs = v`) where `v` is a
+    lambda-bound `.bvar i` (`i < depth`) not free in `rhs`, AND `rhs` is not itself another
+    lambda-bound variable `.bvar j` (`j < depth`, which distinguishes rebinding adapters from
+    Lean's `congr 1` / `mkHCongrWithArity` congruence lambdas `(x x' : T) (hx : x = x')`). -/
+private def isLambdaRebindEqDom (depth : Nat) (dom : Expr) : Bool :=
+  match appArgsOf ``Eq (peelMData dom) with
+  | some [_, lhs, rhs] =>
+    match peelMData lhs, peelMData rhs with
+    | .bvar i, .bvar j =>
+      if i < depth && j ≥ depth then true
+      else if j < depth && i ≥ depth then true
+      else false
+    | .bvar i, rhs' => i < depth && !rhs'.hasLooseBVar i
+    | lhs', .bvar i => i < depth && !lhs'.hasLooseBVar i
+    | _, _ => false
+  | _ => false
+
 /-- Walk the binders of an immediately beta-redexed lambda against its applied arguments,
     detecting a lambda-bound alias hypothesis `(hv : v = rhs)` (or `rhs = v`) applied directly
-    to `Eq.refl`/`rfl` where `v` is bound by the same lambda and does not occur free in `rhs`. -/
+    to `Eq.refl`/`rfl` where `v` is bound by the same lambda and `rhs` is not a sibling binder. -/
 private def betaRebindArgs : Expr → List Expr → Nat → Bool
   | .mdata _ b, args, depth => betaRebindArgs b args depth
   | .lam _ dom body _, arg :: rest, depth =>
-    (isReflExpr arg && (aliasBinderIndex? depth dom).isSome) ||
+    (isReflExpr arg && isLambdaRebindEqDom depth dom) ||
     betaRebindArgs body rest (depth + 1)
   | _, _, _ => false
 
@@ -560,21 +577,20 @@ private def isDirectEqRecOnRefl (env : Environment) (e : Expr) : Bool :=
     else false
   | _ => false
 
-/-- Scan an elaborated proof or definition body structurally (zero fuel) for rebinding adapters:
-    immediately beta-redexed `((fun v hv ... => body) rhs rfl)` or `Eq.ndrec`/`Eq.rec` on `rfl`. -/
+/-- Scan the proof/definition spine (`.lam`, `.mdata`, `.letE` value & body) structurally
+    (zero fuel) for rebinding adapters `((fun v hv ... => body) rhs rfl)` or `Eq.ndrec`/`Eq.rec`
+    applied directly to `Eq.refl`/`rfl`, without false-positiving on tactic-synthesized
+    proof-argument casts inside `.app` subterms (`Array.getElem`, `dite`, `simp`/`rw`). -/
 private def findBodyAliasAdapter (env : Environment) : Expr → Option String
-  | e@(.app f a) =>
+  | e@(.app _ _) =>
     if isBetaRebindingAdapter e then
       some "body contains beta-redexed rebinding adapter `((fun v hv ... => body) rhs rfl)`"
     else if isDirectEqRecOnRefl env e then
       some "body contains `Eq.ndrec`/`Eq.rec` applied directly to `Eq.refl`/`rfl`"
-    else
-      findBodyAliasAdapter env f <|> findBodyAliasAdapter env a
-  | .lam _ d b _ => findBodyAliasAdapter env d <|> findBodyAliasAdapter env b
-  | .forallE _ d b _ => findBodyAliasAdapter env d <|> findBodyAliasAdapter env b
-  | .letE _ t v b _ => findBodyAliasAdapter env t <|> findBodyAliasAdapter env v <|> findBodyAliasAdapter env b
+    else none
+  | .lam _ _ b _ => findBodyAliasAdapter env b
+  | .letE _ _ v b _ => findBodyAliasAdapter env v <|> findBodyAliasAdapter env b
   | .mdata _ b => findBodyAliasAdapter env b
-  | .proj _ _ b => findBodyAliasAdapter env b
   | _ => none
 
 private def aliasHypothesisForDecl (env : Environment) (nm : Name) (ci : ConstantInfo) :

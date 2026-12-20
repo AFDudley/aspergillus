@@ -93,7 +93,6 @@ export AspergillusV2.Dedupe.AntiUnify (
   cloneMemberLe
   IsDagOrdered
   antiUnify_self_no_holes
-  antiUnify_deterministic
   mdlCluster_instances_ge_two
   mdlCluster_holeArity_le
   mdlCluster_savings_and_shared_pos
