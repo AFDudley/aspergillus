@@ -2766,8 +2766,13 @@ private def compilerExtViolationsInModules (env : Environment) (mods : Std.HashS
 
 private def isStructureDefaultFn (env : Environment) (nm : Name) : Bool :=
   match nm with
-  | .str (.str structNm fieldStr) _ =>
-    Lean.getDefaultFnForField? env structNm (.mkSimple fieldStr) == some nm
+  | .str (.str structNm fieldStr) suffix =>
+    let fieldNm := Name.mkSimple fieldStr
+    Lean.getDefaultFnForField? env structNm fieldNm == some nm ||
+    (suffix == "_inherited_default" &&
+      match Lean.findField? env structNm fieldNm with
+      | some baseNm => (Lean.getDefaultFnForField? env baseNm fieldNm).isSome
+      | none        => false)
   | _ => false
 
 private def parentConst? (env : Environment) (nm : Name) : Option (Name × ConstantInfo) :=

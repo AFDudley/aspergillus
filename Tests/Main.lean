@@ -2145,6 +2145,105 @@ private def runDedupeIrAndProofBloatE2E (ops : HarnessOps) (searchPathMutex : St
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- Regression suite for the Slice 1A adversarial audit fixes in `AspergillusV2.Dedupe` and
+    `isStructureDefaultFn`:
+    1. Structure inherited field defaults (`_inherited_default`) produce zero false positives.
+    2. 4-function mutual-recursion cliques (structural and well-founded) detect all 4 clone
+       pairs including entry functions whose downstream siblings' alphabetical names disagree
+       with call-graph DFS discovery order.
+    3. Cross-module callers of distinct root-level `private def` / `private def : Prop` constants
+       sharing a short name produce zero false-positive `duplicateDefinition` or
+       `duplicateTheoremStatement` findings. -/
+private def runDedupeAuditRegressionsE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "dedupe-audit-regressions"
+  try
+    IO.FS.createDirAll dir
+    let privASrc :=
+      "private def secretHelper (n : Nat) : Nat := n + 1\n" ++
+      "def callerA (n : Nat) : Nat := secretHelper n * 2 + secretHelper (n + 1) * 3 + n\n" ++
+      "private def secretPred (n : Nat) : Prop := n > 0\n" ++
+      "theorem usesPredA (n : Nat) (_h : secretPred n) : True := trivial\n"
+    let privBSrc :=
+      "private def secretHelper (n : Nat) : Nat := n * 100 + 7\n" ++
+      "def callerB (n : Nat) : Nat := secretHelper n * 2 + secretHelper (n + 1) * 3 + n\n" ++
+      "private def secretPred (n : Nat) : Prop := n = 42\n" ++
+      "theorem usesPredB (n : Nat) (_h : secretPred n) : True := trivial\n"
+    let auditSrc :=
+      "namespace DedupeAudit\n\n" ++
+      "structure BaseA where\n  x : Nat := 1 + 2 + 3 + 4\n  y : Nat := 5 + 6 + 7 + 8\n" ++
+      "structure BaseB where\n  x : Nat := 1 + 2 + 3 + 4\n  y : Nat := 5 + 6 + 7 + 8\n" ++
+      "structure ChildA extends BaseA where\n  z : Nat\n" ++
+      "structure ChildB extends BaseB where\n  z : Nat\n\n" ++
+      "mutual\n" ++
+      "  def m1_a : Nat → Nat\n    | 0 => 1\n    | n + 1 => m1_b n + 2\n" ++
+      "  def m1_b : Nat → Nat\n    | 0 => 3\n    | n + 1 => m1_c n + 4\n" ++
+      "  def m1_c : Nat → Nat\n    | 0 => 5\n    | n + 1 => m1_d n + 6\n" ++
+      "  def m1_d : Nat → Nat\n    | 0 => 7\n    | n + 1 => m1_a n + 8\n" ++
+      "end\n\n" ++
+      "mutual\n" ++
+      "  def m2_a : Nat → Nat\n    | 0 => 1\n    | n + 1 => m2_b n + 2\n" ++
+      "  def m2_b : Nat → Nat\n    | 0 => 3\n    | n + 1 => m2_z n + 4\n" ++
+      "  def m2_z : Nat → Nat\n    | 0 => 5\n    | n + 1 => m2_w n + 6\n" ++
+      "  def m2_w : Nat → Nat\n    | 0 => 7\n    | n + 1 => m2_a n + 8\n" ++
+      "end\n\n" ++
+      "mutual\n" ++
+      "  def w1_a (n : Nat) : Nat := if n = 0 then 1 else w1_b (n - 1) + 2\n  termination_by n\n" ++
+      "  def w1_b (n : Nat) : Nat := if n = 0 then 3 else w1_c (n - 1) + 4\n  termination_by n\n" ++
+      "  def w1_c (n : Nat) : Nat := if n = 0 then 5 else w1_d (n - 1) + 6\n  termination_by n\n" ++
+      "  def w1_d (n : Nat) : Nat := if n = 0 then 7 else w1_a (n - 1) + 8\n  termination_by n\n" ++
+      "end\n\n" ++
+      "mutual\n" ++
+      "  def w2_a (n : Nat) : Nat := if n = 0 then 1 else w2_b (n - 1) + 2\n  termination_by n\n" ++
+      "  def w2_b (n : Nat) : Nat := if n = 0 then 3 else w2_z (n - 1) + 4\n  termination_by n\n" ++
+      "  def w2_z (n : Nat) : Nat := if n = 0 then 5 else w2_w (n - 1) + 6\n  termination_by n\n" ++
+      "  def w2_w (n : Nat) : Nat := if n = 0 then 7 else w2_a (n - 1) + 8\n  termination_by n\n" ++
+      "end\n\n" ++
+      "end DedupeAudit\n"
+    let sysroot ← match ← compileLeanFiles ops dir
+        [("PrivRootA", privASrc), ("PrivRootB", privBSrc), ("DedupeAudit", auditSrc)] with
+      | .ok s => pure s
+      | .error e => return .error e
+    let env ← searchPathMutex.atomically do
+      let prevSp ← Lean.searchPathRef.get
+      try
+        Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
+        Lean.importModules #[{ module := `PrivRootA }, { module := `PrivRootB }, { module := `DedupeAudit }]
+          {} (loadExts := false)
+      finally
+        Lean.searchPathRef.set prevSp
+    let mods := [
+      NonEmptyText.ofLiteral "PrivRootA",
+      NonEmptyText.ofLiteral "PrivRootB",
+      NonEmptyText.ofLiteral "DedupeAudit"
+    ]
+    let rep := AspergillusV2.Dedupe.analyzeDedupe env mods {}
+    if !rep.exactTheoremClones.isEmpty then
+      return .error s!"expected zero theorem clones (private predicates must not collide), got {repr rep.exactTheoremClones}"
+    let hasMemberPair (a b : String) : Bool :=
+      rep.exactDefClones.any fun g =>
+        let names := g.members.map (·.declName.raw)
+        names.contains a && names.contains b
+    let expectedPairs := [
+      ("DedupeAudit.m1_a", "DedupeAudit.m2_a"),
+      ("DedupeAudit.m1_b", "DedupeAudit.m2_b"),
+      ("DedupeAudit.m1_c", "DedupeAudit.m2_z"),
+      ("DedupeAudit.m1_d", "DedupeAudit.m2_w"),
+      ("DedupeAudit.w1_a", "DedupeAudit.w2_a"),
+      ("DedupeAudit.w1_b", "DedupeAudit.w2_b"),
+      ("DedupeAudit.w1_c", "DedupeAudit.w2_z"),
+      ("DedupeAudit.w1_d", "DedupeAudit.w2_w")
+    ]
+    let missing := expectedPairs.filter fun (a, b) => !hasMemberPair a b
+    if !missing.isEmpty then
+      return .error s!"missing expected mutual-clique clone pairs {repr missing}; got {repr rep.exactDefClones}"
+    if rep.exactDefClones.length != expectedPairs.length then
+      return .error s!"expected exactly {expectedPairs.length} def clone groups (no _inherited_default or private-helper false positives), got {rep.exactDefClones.length}: {repr rep.exactDefClones}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 /-- Shared runner for standalone positive-control E2E fixtures: writes files, initializes a git
     repo, runs `lake build`, asserts `aspergillus --json check` passes cleanly, and cleans up. -/
 private def runPositiveFixtureE2E (ops : HarnessOps) (bin scratch : System.FilePath)
@@ -2808,6 +2907,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runExprCompressionStructBundleAndChainE2E ops searchPathMutex scratch),
     ("dedupe / DedupeIR parametric .interpStr folding, Channel C1 proofBloat isolation, and determinism",
       runDedupeIrAndProofBloatE2E ops searchPathMutex scratch),
+    ("dedupe / audit regressions: _inherited_default, transitive 4-clique mutual recursion, and private constant isolation",
+      runDedupeAuditRegressionsE2E ops searchPathMutex scratch),
     ("region-confinement / PureCore.Chart + AppShell.Trampoline positive pass",
       runRegionConfinementPositiveE2E ops bin scratch lakeEnv),
     ("meta-test-emitter-surface / metaLib + testLib + emitterLibs + hygienic elab + proved emitter + anchored surfaces positive pass",

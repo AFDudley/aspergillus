@@ -763,34 +763,94 @@ private def collectConstsDfsOrder (e : Expr)
     | .proj _ _ b      => collectConstsDfsOrder b (seen, st.2)
     | _                => (seen, st.2)
 
-/-- Build μ-self-recursion canonicalization map together with the deterministic DFS-ordered
+/-- Compiler-generated recursion-companion name suffixes stripped when mapping mutual-clique
+    references back to their base member name. -/
+private def recCompanionSuffixes : List String :=
+  ["_unsafe_rec", "_unary", "_mutual"]
+
+/-- Strip compiler-generated recursion-companion suffixes (`_unsafe_rec`, `_unary`, `_mutual`)
+    to recover the base mutual-clique member name. -/
+private def stripRecCompanionSuffix : Name → Name
+  | .str p s => if recCompanionSuffixes.contains s then p else .str p s
+  | other    => other
+
+/-- Transitive DFS walk over a mutual-recursion clique starting from `nm`, assigning sibling
+    indices in deterministic call-graph discovery order (terminating strictly on
+    `cliqueConsts.size - visited.length` via `visitedCardMeasure_lt`, zero fuel). -/
+private def walkCliqueDfs
+    (constMap : Std.HashMap Name ConstantInfo)
+    (cliqueConsts : Std.HashMap Name ConstantInfo)
+    (visited : List Name) (hnd : visited.Nodup) (hsub : ∀ n ∈ visited, n ∈ cliqueConsts)
+    (orderRev : List Name) (selfMap : Std.HashMap Name Nat) (nextIdx : Nat)
+    (stack : List Name) : Std.HashMap Name Nat × List Name × Nat :=
+  let insertFamily (m : Std.HashMap Name Nat) (base : Name) (idx : Nat) : Std.HashMap Name Nat :=
+    ((((m.insert base idx).insert (base ++ `_unsafe_rec) idx).insert (base ++ `_unary) idx).insert (base ++ `_mutual) idx)
+  match stack with
+  | [] => (selfMap, orderRev, nextIdx)
+  | cur :: rest =>
+    match hfind : cliqueConsts[cur]? with
+    | none =>
+      walkCliqueDfs constMap cliqueConsts visited hnd hsub orderRev selfMap nextIdx rest
+    | some (.defnInfo cdv) =>
+      if hnot : cur ∉ visited then
+        have hmem : cur ∈ cliqueConsts := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
+        have hnd' : (cur :: visited).Nodup := List.nodup_cons.mpr ⟨hnot, hnd⟩
+        have hsub' : ∀ n ∈ cur :: visited, n ∈ cliqueConsts := fun n hn =>
+          match List.mem_cons.mp hn with
+          | .inl heq => heq ▸ hmem
+          | .inr htl => hsub n htl
+        let (selfMap', orderRev', nextIdx') :=
+          if selfMap.contains cur then (selfMap, orderRev, nextIdx)
+          else (insertFamily selfMap cur nextIdx, cur :: orderRev, nextIdx + 1)
+        let curBody := recoverDefBody constMap cur cdv
+        let (_, revConsts) := collectConstsDfsOrder curBody ({}, [])
+        let callees :=
+          revConsts.reverse.filterMap fun c =>
+            let base := stripRecCompanionSuffix c
+            if cliqueConsts.contains base && !(cur :: visited).contains base then some base
+            else none
+        walkCliqueDfs constMap cliqueConsts (cur :: visited) hnd' hsub'
+          orderRev' selfMap' nextIdx' (callees ++ rest)
+      else
+        walkCliqueDfs constMap cliqueConsts visited hnd hsub orderRev selfMap nextIdx rest
+    | some _ =>
+      walkCliqueDfs constMap cliqueConsts visited hnd hsub orderRev selfMap nextIdx rest
+termination_by (cliqueConsts.size - visited.length, stack.length)
+decreasing_by
+  all_goals simp_wf
+  all_goals first
+    | exact Prod.Lex.left _ _ (visitedCardMeasure_lt cliqueConsts visited cur hnd hsub ‹_› ‹_›)
+    | (apply Prod.Lex.right; omega)
+
+/-- Build μ-self-recursion canonicalization map together with the deterministic transitive DFS
     mutual-recursion clique list (`[nm, ...]`): maps `nm` (and its `_unsafe_rec`/`_unary`/
-    `_mutual` companions) to `0`, and any mutual-clique siblings in `dv.all` in deterministic DFS
-    encounter order to `1, 2, ...`. -/
-private def buildSelfRecClique (nm : Name) (dv : DefinitionVal) (body : Expr) :
-    Std.HashMap Name Nat × List Name :=
+    `_mutual` companions) to `0`, and any mutual-clique siblings in `dv.all` in deterministic
+    transitive call-graph DFS order to `1, 2, ...`. -/
+private def buildSelfRecClique (constMap : Std.HashMap Name ConstantInfo)
+    (nm : Name) (dv : DefinitionVal) : Std.HashMap Name Nat × List Name :=
   let insertFamily (m : Std.HashMap Name Nat) (base : Name) (idx : Nat) : Std.HashMap Name Nat :=
     ((((m.insert base idx).insert (base ++ `_unsafe_rec) idx).insert (base ++ `_unary) idx).insert (base ++ `_mutual) idx)
   let m0 := insertFamily {} nm 0
   if dv.all.length ≤ 1 then (m0, [nm])
   else
-    let allSet : Std.HashSet Name := dv.all.foldl (fun s c => s.insert c) {}
-    let (_, revConsts) := collectConstsDfsOrder body ({}, [])
+    let cliqueConsts : Std.HashMap Name ConstantInfo :=
+      dv.all.foldl (init := {}) fun m c =>
+        match constMap[c]? with
+        | some ci => m.insert c ci
+        | none    => m
     let (m1, orderRev1, nextIdx) :=
-      revConsts.reverse.foldl (init := (m0, [nm], 1)) fun (acc, ord, k) c =>
-        let base := match c with | .str p "_unsafe_rec" => p | other => other
-        if allSet.contains base && !acc.contains base then
-          (insertFamily acc base k, base :: ord, k + 1)
-        else (acc, ord, k)
-    -- Assign any remaining clique members deterministically by name order.
+      walkCliqueDfs constMap cliqueConsts [] List.nodup_nil (fun _ h => nomatch h)
+        [nm] m0 1 [nm]
+    -- Assign any genuinely unreachable clique members deterministically by name order.
     let remaining := (dv.all.filter fun c => !m1.contains c).mergeSort fun a b => a.toString ≤ b.toString
     let (m2, orderRev2, _) :=
       remaining.foldl (init := (m1, orderRev1, nextIdx)) fun (acc, ord, k) c =>
         (insertFamily acc c k, c :: ord, k + 1)
     (m2, orderRev2.reverse)
 
-private def buildSelfRecMap (nm : Name) (dv : DefinitionVal) (body : Expr) : Std.HashMap Name Nat :=
-  (buildSelfRecClique nm dv body).1
+private def buildSelfRecMap (constMap : Std.HashMap Name ConstantInfo)
+    (nm : Name) (dv : DefinitionVal) : Std.HashMap Name Nat :=
+  (buildSelfRecClique constMap nm dv).1
 
 /-! ### Section 6: Hash-Consed DAG `DedupeIR` Lowering Engine -/
 
@@ -825,9 +885,51 @@ private def internNode (st : LowerState) (kind : IRNodeKind) : FiniteCount × Lo
     let ktbl' := ktbl.insert kind idx
     (FiniteCount.saturate idx, (nodes', ktbl', ememo, pcache, mcache))
 
-/-- Deterministic lexicographic comparison of two `DedupeIR` node IDs within the SAME node table
-    (primary key: 64-bit Merkle hash; exact structural tie-breaker via index ordering since
-    identical `IRNodeKind`s are hash-consed to identical indices). -/
+/-- Render a deterministic canonical structural key of `ir` rooted at `idx` (terminates strictly
+    on `idx`, zero fuel). Length-prefixes names and string literals so even guillemet-quoted names
+    containing punctuation are strictly injective. Used both for hash-tie breaking in
+    `compareNodeId` (insertion-order independence) and to partition hash buckets of size ≥ 2 so
+    64-bit hash collisions can never cause a false positive in Engine 1. -/
+private def renderCanonicalNode (nodes : Array IRNode) (idx : Nat) : String :=
+  match nodes[idx]? with
+  | none => "!"
+  | some node =>
+    let ch (c : FiniteCount) : String :=
+      if _h : c.val < idx then renderCanonicalNode nodes c.val else "!"
+    let chList (cs : List FiniteCount) : String :=
+      ",".intercalate (cs.map ch)
+    let nmKey (nm : Name) : String :=
+      let s := nm.toString
+      s!"{s.length}:{s}"
+    match node.kind with
+    | .bvar k               => s!"b{k.val}"
+    | .fvar nm              => s!"f:{nmKey nm}"
+    | .mvar nm              => s!"m:{nmKey nm}"
+    | .sort .prop           => "P"
+    | .sort .typeSort       => "T"
+    | .constRef nm          => s!"c:{nmKey nm}"
+    | .selfRec k            => s!"μ{k.val}"
+    | .lit (.natLit v)      => s!"n:{v.val}"
+    | .lit (.strLit s)      => s!"s:{s.raw.length}:{s.raw}"
+    | .lit .emptyStrLit     => "s:0:"
+    | .app fn args          => s!"({ch fn} {chList args})"
+    | .lam d b              => s!"(λ:{ch d}.{ch b})"
+    | .forallE d b          => s!"(∀:{ch d}.{ch b})"
+    | .letE t v b           => s!"(let:{ch t}={ch v}.{ch b})"
+    | .proj sn fi tgt       => s!"(p:{nmKey sn}.{fi.val} {ch tgt})"
+    | .matchCases sk ds als => s!"(M:{ch sk}[{chList ds}][{chList als}])"
+    | .interpStr parts      => s!"(I:[{chList parts}])"
+    | .symProp .eq l r      => s!"(={ch l},{ch r})"
+    | .symProp .ne l r      => s!"(≠{ch l},{ch r})"
+    | .symProp .iff l r     => s!"(↔{ch l},{ch r})"
+    | .acProp .conj ops     => s!"(∧[{chList ops}])"
+    | .acProp .disj ops     => s!"(∨[{chList ops}])"
+    | .erasedProp           => "∅"
+termination_by idx
+
+/-- Deterministic insertion-order-independent comparison of two `DedupeIR` node IDs within the
+    SAME node table (primary key: 64-bit Merkle hash; exact hash-tie breaker via canonical
+    structural key so orientation never depends on source/insertion order). -/
 private def compareNodeId (nodes : Array IRNode) (a b : FiniteCount) : Ordering :=
   if a.val == b.val then .eq
   else
@@ -835,7 +937,7 @@ private def compareNodeId (nodes : Array IRNode) (a b : FiniteCount) : Ordering 
     let hb := nodeHashAt nodes b
     if ha < hb then .lt
     else if ha > hb then .gt
-    else compare a.val b.val
+    else compare (renderCanonicalNode nodes a.val) (renderCanonicalNode nodes b.val)
 
 private def nodeIdLe (nodes : Array IRNode) (a b : FiniteCount) : Bool :=
   match compareNodeId nodes a b with
@@ -965,9 +1067,9 @@ private def lowerExprGo
     | .bvar idx =>
       recordMemo (internNode st (.bvar (FiniteCount.saturate idx)))
     | .fvar fid =>
-      recordMemo (internNode st (.fvar (userName fid.name)))
+      recordMemo (internNode st (.fvar fid.name))
     | .mvar mid =>
-      recordMemo (internNode st (.mvar (userName mid.name)))
+      recordMemo (internNode st (.mvar mid.name))
     | .sort lvl =>
       let sk := match lvl with | .zero => .prop | _ => .typeSort
       recordMemo (internNode st (.sort sk))
@@ -994,9 +1096,9 @@ private def lowerExprGo
                 | .inl heq => heq ▸ hmem
                 | .inr htl => hsub n htl
               recordMemo (lowerExprGo constMap matcherMap mode false {} (nm :: unfolded) hnd' hsub' sdv.value st)
-            else recordMemo (internNode st (.constRef (userName nm)))
-          | _ => recordMemo (internNode st (.constRef (userName nm)))
-        else recordMemo (internNode st (.constRef (userName nm)))
+            else recordMemo (internNode st (.constRef nm))
+          | _ => recordMemo (internNode st (.constRef nm))
+        else recordMemo (internNode st (.constRef nm))
     | .lam _ dom body _ =>
       let (dId, st1) := lowerExprGo constMap matcherMap mode diCosmo selfRecMap unfolded hnd hsub dom st
       let (bId, st2) := lowerExprGo constMap matcherMap mode diCosmo selfRecMap unfolded hnd hsub body st1
@@ -1012,7 +1114,7 @@ private def lowerExprGo
       recordMemo (internNode st3 (.letE tId vId bId))
     | .proj structName idx target =>
       let (tId, st1) := lowerExprGo constMap matcherMap mode diCosmo selfRecMap unfolded hnd hsub target st
-      recordMemo (internNode st1 (.proj (userName structName) (FiniteCount.saturate idx) tId))
+      recordMemo (internNode st1 (.proj structName (FiniteCount.saturate idx) tId))
     | .app f0 a0 =>
       -- Check parametric `s!"..."` String HAppend/ToString chain folding first.
       if mode == .parametric && (isStringAppendCall (.app f0 a0)).isSome then
@@ -1060,7 +1162,7 @@ private def lowerExprGo
               let (rId, st2) := lowerExprGo constMap matcherMap mode diCosmo selfRecMap unfolded hnd hsub rhs st1
               let (lo, hi) := orientPair st2.1 lId rId
               recordMemo (internNode st2 (.symProp .eq lo hi))
-            | _ => recordMemo (internNode st (.constRef (userName c)))
+            | _ => recordMemo (internNode st (.constRef c))
           else if diCosmo && c == ``Ne && args.length == 3 then
             match args with
             | [_, lhs, rhs] =>
@@ -1070,7 +1172,7 @@ private def lowerExprGo
               let (rId, st2) := lowerExprGo constMap matcherMap mode diCosmo selfRecMap unfolded hnd hsub rhs st1
               let (lo, hi) := orientPair st2.1 lId rId
               recordMemo (internNode st2 (.symProp .ne lo hi))
-            | _ => recordMemo (internNode st (.constRef (userName c)))
+            | _ => recordMemo (internNode st (.constRef c))
           else if diCosmo && c == ``Not && args.length == 1 then
             match args with
             | [inner] =>
@@ -1089,7 +1191,7 @@ private def lowerExprGo
                 let (fnId, st1) := lowerExprGo constMap matcherMap mode diCosmo selfRecMap unfolded hnd hsub fnRaw st
                 let (inId, st2) := lowerExprGo constMap matcherMap mode diCosmo selfRecMap unfolded hnd hsub inner st1
                 recordMemo (internNode st2 (.app fnId [inId]))
-            | _ => recordMemo (internNode st (.constRef (userName c)))
+            | _ => recordMemo (internNode st (.constRef c))
           else if diCosmo && c == ``Iff && args.length == 2 then
             match args with
             | [lhs, rhs] =>
@@ -1099,7 +1201,7 @@ private def lowerExprGo
               let (rId, st2) := lowerExprGo constMap matcherMap mode diCosmo selfRecMap unfolded hnd hsub rhs st1
               let (lo, hi) := orientPair st2.1 lId rId
               recordMemo (internNode st2 (.symProp .iff lo hi))
-            | _ => recordMemo (internNode st (.constRef (userName c)))
+            | _ => recordMemo (internNode st (.constRef c))
           else if diCosmo && (c == ``And || c == ``Or) && args.length == 2 then
             let acOp : AcPropOp := if c == ``And then .conj else .disj
             let opName : Name := if c == ``And then ``And else ``Or
@@ -1116,7 +1218,7 @@ private def lowerExprGo
               let (opIds, st1) := lowerList flat (by simpa [hE] using hflatLt) st
               let sortedOps := opIds.mergeSort (nodeIdLe st1.1)
               recordMemo (internNode st1 (.acProp acOp sortedOps))
-            | _ => recordMemo (internNode st (.constRef (userName c)))
+            | _ => recordMemo (internNode st (.constRef c))
           else
             -- Matcher lowering (`Match.Extension`, `loadExts := false`-safe).
             match matcherMap[c]? with
@@ -1153,8 +1255,8 @@ private def lowerExprGo
                           lowerExprGo constMap matcherMap mode false {} (c :: unfolded) hnd' hsub' mdv.value st
                         (sid, (n1, k1, em1, pc1, mc1.insert c sid.val))
                       else
-                        internNode st (.constRef (userName c))
-                    | _ => internNode st (.constRef (userName c))
+                        internNode st (.constRef c)
+                    | _ => internNode st (.constRef c)
                 let (discrIds, st1) := lowerList discrExprs (by simpa [hE] using hdiscrLt) stSkel
                 let (altIds, st2) := lowerList altExprs (by simpa [hE] using haltLt) st1
                 let (matchId, st3) := internNode st2 (.matchCases skelId discrIds altIds)
@@ -1436,43 +1538,6 @@ private def lowerTheoremSpec
 
 /-! ### Section 8: Exact Structural Equivalence Check (Zero Hash-Collision False Positives) -/
 
-/-- Render a deterministic canonical structural key of `ir` rooted at `idx` (terminates strictly
-    on `idx`, zero fuel). Used ONLY to partition hash buckets of size ≥ 2 so 64-bit hash
-    collisions can never cause a false positive in Engine 1. -/
-private def renderCanonicalNode (nodes : Array IRNode) (idx : Nat) : String :=
-  match nodes[idx]? with
-  | none => "!"
-  | some node =>
-    let ch (c : FiniteCount) : String :=
-      if _h : c.val < idx then renderCanonicalNode nodes c.val else "!"
-    let chList (cs : List FiniteCount) : String :=
-      ",".intercalate (cs.map ch)
-    match node.kind with
-    | .bvar k               => s!"b{k.val}"
-    | .fvar nm              => s!"f:{nm}"
-    | .mvar nm              => s!"m:{nm}"
-    | .sort .prop           => "P"
-    | .sort .typeSort       => "T"
-    | .constRef nm          => s!"c:{nm}"
-    | .selfRec k            => s!"μ{k.val}"
-    | .lit (.natLit v)      => s!"n:{v.val}"
-    | .lit (.strLit s)      => s!"s:{s.raw.length}:{s.raw}"
-    | .lit .emptyStrLit     => "s:0:"
-    | .app fn args          => s!"({ch fn} {chList args})"
-    | .lam d b              => s!"(λ:{ch d}.{ch b})"
-    | .forallE d b          => s!"(∀:{ch d}.{ch b})"
-    | .letE t v b           => s!"(let:{ch t}={ch v}.{ch b})"
-    | .proj sn fi tgt       => s!"(p:{sn}.{fi.val} {ch tgt})"
-    | .matchCases sk ds als => s!"(M:{ch sk}[{chList ds}][{chList als}])"
-    | .interpStr parts      => s!"(I:[{chList parts}])"
-    | .symProp .eq l r      => s!"(={ch l},{ch r})"
-    | .symProp .ne l r      => s!"(≠{ch l},{ch r})"
-    | .symProp .iff l r     => s!"(↔{ch l},{ch r})"
-    | .acProp .conj ops     => s!"(∧[{chList ops}])"
-    | .acProp .disj ops     => s!"(∨[{chList ops}])"
-    | .erasedProp           => "∅"
-termination_by idx
-
 private def renderCanonicalIR (ir : DedupeIR) : String :=
   renderCanonicalNode ir.nodes ir.root.val
 
@@ -1504,7 +1569,7 @@ def lowerCompDefParametric (env : Environment) (targetModules : List NonEmptyTex
   let modSet : Std.HashSet String := targetModules.foldl (fun s m => s.insert m.raw) {}
   let matcherMap := collectMatcherInfoMap env modSet
   let body := recoverDefBody constMap nm dv
-  let selfRecMap := buildSelfRecMap nm dv body
+  let selfRecMap := buildSelfRecMap constMap nm dv
   (lowerExpr constMap matcherMap .compDef .parametric false selfRecMap {} body).1
 
 private def cloneMemberLe (a b : CloneMember) : Bool :=
@@ -1593,7 +1658,7 @@ def analyzeDedupe
                   (dc, tc, db, tb, bl, pc)
                 else
                   let body := recoverDefBody constMap nm dv
-                  let (selfRecMap, cliqueOrder) := buildSelfRecClique nm dv body
+                  let (selfRecMap, cliqueOrder) := buildSelfRecClique constMap nm dv
                   let (bodyIR, pc1) :=
                     lowerExpr constMap matcherMap .compDef .exact false selfRecMap pc body
                   let (typeIR, pc2) :=
