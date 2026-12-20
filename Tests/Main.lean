@@ -11,8 +11,12 @@ import AspergillusV2.Dedupe.Stitch
 import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.Fca
 import AspergillusV2.Certificate
+import AspergillusV2.Temper.Naming
+import AspergillusV2.Temper.Bundle
+import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.TemperOps
+import AspergillusV2Shell.TemperBundleShrinkOps
 import AspergillusV2Shell.CertificateOps
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.TestHarness
@@ -4035,6 +4039,370 @@ private def runTemperOpsE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperBundleShrinkE2E (ops : HarnessOps)
+    (searchPathMutex : Std.Mutex Unit) (scratch : System.FilePath) :
+    IO (Except String Unit) := do
+  let dir := scratch / "temper-bundle-shrink-e2e"
+  let baseSrc :=
+    "namespace Temper6AFixtureBase\n" ++
+    "structure ExistingPair where\n" ++
+    "  leftVal : Nat\n" ++
+    "  rightFlag : Bool\n" ++
+    "def CollidingName : Nat := 7\n" ++
+    "end Temper6AFixtureBase\n"
+  let env ←
+    try
+      IO.FS.createDirAll dir
+      let sysroot ←
+        match ← compileLeanFiles ops dir [("Temper6AFixtureBase", baseSrc)] with
+        | .ok sr => pure sr
+        | .error e => return .error s!"compiling Temper6AFixtureBase failed: {e}"
+      let sp : Lean.SearchPath := [dir, sysroot / "lib" / "lean"]
+      let loaded ← searchPathMutex.atomically do
+        AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `Temper6AFixtureBase }]
+      match loaded with
+      | .ok e => pure e
+      | .error err => return .error s!"preloadEnvWithParsers failed: {err}"
+    catch e =>
+      let _ ← (IO.FS.removeDirAll dir).toBaseIO
+      return .error s!"setup failed: {e}"
+  try
+    let mkNe (s : String) : IO AspergillusV2.Types.Values.NonEmptyText :=
+      match AspergillusV2.Types.Values.NonEmptyText.parse s with
+      | .ok v => pure v
+      | .error e => throw (IO.userError e)
+    let mkFc (n : Nat) := AspergillusV2.Types.Values.FiniteCount.saturate n
+    let natKey ← mkNe (AspergillusV2.Temper.Naming.canonicalExprKey (.const `Nat []))
+    let boolKey ← mkNe (AspergillusV2.Temper.Naming.canonicalExprKey (.const `Bool []))
+    let strKey ← mkNe (AspergillusV2.Temper.Naming.canonicalExprKey (.const `String []))
+    let fNat ← mkNe "count"
+    let fBool ← mkNe "active"
+    let fStr ← mkNe "label"
+    let existingSigs := AspergillusV2.Temper.Naming.extractExistingStructSigs env []
+    let existingNames : Std.HashSet Lean.Name :=
+      env.constants.fold (init := ({} : Std.HashSet Lean.Name)) fun acc nm _ => acc.insert nm
+    let glossaryMd :=
+      "- **ChannelLease**: tracks active distinct channel lease parameters\n" ++
+      "- **CollidingName**: intentionally collides with existing def\n"
+    let glossary := AspergillusV2.Temper.Naming.parseGlossaryMarkdown glossaryMd
+
+    -- 1. Naming: Di-Cosmo isomorphic reuse takes precedence (different field names & order!).
+    let reuseSpec : AspergillusV2.Temper.Naming.ConceptNameSpec := {
+      conceptIndex   := mkFc 0
+      predicateStems := [← mkNe "channel"]
+      carrierStems   := [← mkNe "lease"]
+      fields         := [{ fieldName := fBool, canonicalTypeKey := boolKey },
+                         { fieldName := fNat, canonicalTypeKey := natKey }]
+    }
+    let reuseRes := AspergillusV2.Temper.Naming.resolveConceptName
+      existingSigs existingNames glossary `Temper6AFixtureBase reuseSpec
+    match reuseRes.outcome with
+    | .resolved nm .reusedExisting _ =>
+      if nm != `Temper6AFixtureBase.ExistingPair then
+        return .error s!"expected reuse of ExistingPair, got {nm}"
+    | other =>
+      return .error s!"expected .reusedExisting, got {repr other}"
+
+    -- 2. Naming: glossary.md match when no isomorphic struct exists.
+    let glossSpec : AspergillusV2.Temper.Naming.ConceptNameSpec := {
+      conceptIndex   := mkFc 1
+      predicateStems := [← mkNe "channel"]
+      carrierStems   := [← mkNe "lease"]
+      fields         := [{ fieldName := fNat, canonicalTypeKey := natKey },
+                         { fieldName := fStr, canonicalTypeKey := strKey }]
+    }
+    let glossRes := AspergillusV2.Temper.Naming.resolveConceptName
+      existingSigs existingNames glossary `Temper6AFixtureBase glossSpec
+    match glossRes.outcome with
+    | .resolved nm .fromGlossary _ =>
+      if nm != `Temper6AFixtureBase.ChannelLease then
+        return .error s!"expected glossary match ChannelLease, got {nm}"
+      if AspergillusV2.Temper.Naming.hasNumericGensymSuffixName nm then
+        return .error s!"glossary name unexpectedly had gensym suffix: {nm}"
+    | other =>
+      return .error s!"expected .fromGlossary, got {repr other}"
+
+    -- 3. Naming: PascalCase synthesis when neither reuse nor glossary matches.
+    let synthSpec : AspergillusV2.Temper.Naming.ConceptNameSpec := {
+      conceptIndex   := mkFc 2
+      predicateStems := [← mkNe "valid"]
+      carrierStems   := [← mkNe "state"]
+      fields         := [{ fieldName := fStr, canonicalTypeKey := strKey },
+                         { fieldName := fBool, canonicalTypeKey := boolKey }]
+    }
+    let synthRes := AspergillusV2.Temper.Naming.resolveConceptName
+      existingSigs existingNames glossary `Temper6AFixtureBase synthSpec
+    match synthRes.outcome with
+    | .resolved nm .synthesizedPascal _ =>
+      if nm != `Temper6AFixtureBase.ValidState then
+        return .error s!"expected synthesized ValidState, got {nm}"
+      if AspergillusV2.Temper.Naming.hasNumericGensymSuffixName nm then
+        return .error s!"synthesized name unexpectedly had gensym suffix: {nm}"
+    | other =>
+      return .error s!"expected .synthesizedPascal, got {repr other}"
+
+    -- 4. Naming: incompatible collision emits .skippedCollision (zero _1 numbering!).
+    let collSpec : AspergillusV2.Temper.Naming.ConceptNameSpec := {
+      conceptIndex   := mkFc 3
+      predicateStems := [← mkNe "colliding"]
+      carrierStems   := [← mkNe "name"]
+      fields         := [{ fieldName := fStr, canonicalTypeKey := strKey },
+                         { fieldName := fStr, canonicalTypeKey := strKey }]
+    }
+    let collRes := AspergillusV2.Temper.Naming.resolveConceptName
+      existingSigs existingNames glossary `Temper6AFixtureBase collSpec
+    match collRes.outcome with
+    | .skippedCollision nm _ =>
+      if nm != `Temper6AFixtureBase.CollidingName then
+        return .error s!"expected collision on CollidingName, got {nm}"
+    | other =>
+      return .error s!"expected .skippedCollision, got {repr other}"
+
+    -- Two distinct concepts colliding on ValidState: second skips cleanly (zero _1 suffix!).
+    let pairRes := AspergillusV2.Temper.Naming.resolveConceptNames
+      existingSigs existingNames glossary `Temper6AFixtureBase [synthSpec, synthSpec]
+    match pairRes with
+    | [r1, r2] =>
+      match r1.outcome, r2.outcome with
+      | .resolved nm1 .synthesizedPascal _, .skippedCollision nm2 _ =>
+        if nm1 != nm2 then return .error s!"expected duplicate collision on {nm1}, got {nm2}"
+      | o1, o2 =>
+        return .error s!"expected (resolved, skippedCollision), got ({repr o1}, {repr o2})"
+    | _ => return .error "expected exactly 2 resolved concept names"
+
+    -- 5. Bundle E2E via TemperBundleShrinkOps.runBundlePass:
+    -- emits bundled structure + @[simp] projections + @[ext], rewrites members topologically,
+    -- elaborates in-process & kernel-replays cleanly.
+    let bundleDocStr :=
+      "-- keep header comment\n" ++
+      "theorem memberCaller (n : Nat) (f : Bool) : (if f then n else n) = n := by\n" ++
+      "  cases f <;> rfl\n\n" ++
+      "theorem memberLeaf (n : Nat) (f : Bool) : n + (if f then 0 else 0) = n := by\n" ++
+      "  cases f <;> simp\n"
+    let bundleDocBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse bundleDocStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let bundleCmds ←
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans env "BundleDoc.lean" bundleDocBytes with
+      | .ok (_, cs) => pure cs
+      | .error e => return .error s!"bundle parse failed: {e}"
+    let (cmdCaller, cmdLeaf) ←
+      match bundleCmds with
+      | [c0, c1] => pure (c0, c1)
+      | other => return .error s!"expected 2 commands for bundle doc, got {other.length}"
+    let zeroAnchor : AspergillusV2.SyntaxPatch.SubtreeAnchor := {
+      nodeKind := ← mkNe "insert"
+      span := AspergillusV2.SyntaxPatch.ByteSpan.ofProof
+        AspergillusV2.Types.Values.ByteOffset.zero AspergillusV2.Types.Values.ByteOffset.zero (Nat.le_refl 0)
+    }
+    let bundleSpec : AspergillusV2.Temper.Bundle.ConceptBundleSpec := {
+      conceptIndex := mkFc 0
+      nameSpec := {
+        conceptIndex   := mkFc 0
+        predicateStems := [← mkNe "distinct"]
+        carrierStems   := [← mkNe "channel"]
+        fields         := [{ fieldName := fNat, canonicalTypeKey := natKey },
+                           { fieldName := fBool, canonicalTypeKey := boolKey }]
+      }
+      insertAnchor := zeroAnchor
+      fields := [
+        { fieldName := fNat, fieldTypeSrc := ← mkNe "Nat", canonicalTypeKey := natKey },
+        { fieldName := fBool, fieldTypeSrc := ← mkNe "Bool", canonicalTypeKey := boolKey }
+      ]
+      members := [
+        { declName := `memberCaller
+          sourceSpan := cmdCaller.anchor.span
+          nodeKind := cmdCaller.anchor.nodeKind
+          rewrittenSrc := ← mkNe
+            "theorem memberCaller (c : DistinctChannel) : (if c.active then c.count else c.count) = c.count := by\n  cases c.active <;> rfl\n"
+          topoDepth := mkFc 1 },
+        { declName := `memberLeaf
+          sourceSpan := cmdLeaf.anchor.span
+          nodeKind := cmdLeaf.anchor.nodeKind
+          rewrittenSrc := ← mkNe
+            "theorem memberLeaf (c : DistinctChannel) : c.count + (if c.active then 0 else 0) = c.count := by\n  cases c.active <;> simp\n"
+          topoDepth := mkFc 0 }
+      ]
+    }
+    -- Pass empty existingSigs (via empty targetModules filter not matching; use explicit bundle without ExistingPair)
+    let strFieldSpec : AspergillusV2.Temper.Bundle.ConceptBundleSpec := {
+      bundleSpec with
+      nameSpec := {
+        bundleSpec.nameSpec with
+        fields := [{ fieldName := fNat, canonicalTypeKey := natKey },
+                   { fieldName := fStr, canonicalTypeKey := strKey }]
+      }
+      fields := [
+        { fieldName := fNat, fieldTypeSrc := ← mkNe "Nat", canonicalTypeKey := natKey },
+        { fieldName := fStr, fieldTypeSrc := ← mkNe "String", canonicalTypeKey := strKey }
+      ]
+      members := [
+        { declName := `memberCaller
+          sourceSpan := cmdCaller.anchor.span
+          nodeKind := cmdCaller.anchor.nodeKind
+          rewrittenSrc := ← mkNe
+            "theorem memberCaller (c : DistinctChannel) : (if c.label.isEmpty then c.count else c.count) = c.count := by\n  cases h : c.label.isEmpty <;> rfl\n"
+          topoDepth := mkFc 1 },
+        { declName := `memberLeaf
+          sourceSpan := cmdLeaf.anchor.span
+          nodeKind := cmdLeaf.anchor.nodeKind
+          rewrittenSrc := ← mkNe
+            "theorem memberLeaf (c : DistinctChannel) : c.count + (if c.label.isEmpty then 0 else 0) = c.count := by\n  cases h : c.label.isEmpty <;> simp\n"
+          topoDepth := mkFc 0 }
+      ]
+    }
+    let bundleRep ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runBundlePass env "BundleDoc.lean"
+          bundleDocBytes [strFieldSpec] "" `BundleOut with
+      | .ok r => pure r
+      | .error e => return .error s!"runBundlePass failed: {e}"
+    let some bundleOutStr := String.fromUTF8? bundleRep.afterSource.raw
+      | return .error "bundle output is not valid UTF-8"
+    if !hasSub bundleOutStr "structure DistinctChannel where" then
+      return .error s!"bundle output missing structure DistinctChannel:\n{bundleOutStr}"
+    if !hasSub bundleOutStr "@[simp] theorem DistinctChannel.count_mk" then
+      return .error s!"bundle output missing @[simp] projection lemma:\n{bundleOutStr}"
+    if !hasSub bundleOutStr "@[ext] theorem DistinctChannel.ext" then
+      return .error s!"bundle output missing @[ext] lemma:\n{bundleOutStr}"
+    if bundleRep.rewrittenDecls != [`memberLeaf, `memberCaller] then
+      return .error s!"expected topological rewrite order [memberLeaf, memberCaller], got {repr bundleRep.rewrittenDecls}"
+
+    -- Collision bundle produces zero patches.
+    let collBundleSpec : AspergillusV2.Temper.Bundle.ConceptBundleSpec := {
+      strFieldSpec with
+      nameSpec := collSpec
+    }
+    let collPlan := AspergillusV2.Temper.Bundle.planConceptBundle collRes collBundleSpec
+    if !collPlan.allPatches.isEmpty then
+      return .error s!"expected zero patches for skipped collision, got {collPlan.allPatches.length}"
+
+    -- 6. ShrinkProof E2E via TemperBundleShrinkOps.runShrinkProofPass:
+    -- shrinks bloated multi-step tactic proof, passes all 4 gate checks, runs Contraction,
+    -- is byte-identical on repeat, and is idempotent on a second run (0 accepted edits).
+    let bloatedStr :=
+      "private def deadUnusedHelper (x : Nat) : Nat := x + 1\n\n" ++
+      "theorem bloatedAdd (a b : Nat) : (a + 0) + b = b + a := by\n" ++
+      "  have h1 : a + 0 = a := Nat.add_zero a\n" ++
+      "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
+      "  rw [h1]\n" ++
+      "  exact h2\n"
+    let bloatedBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse bloatedStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let shrinkRep1 ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass env "Bloated.lean" bloatedBytes with
+      | .ok r => pure r
+      | .error e => return .error s!"runShrinkProofPass #1 failed: {e}"
+    let shrinkRep2 ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass env "Bloated.lean" bloatedBytes with
+      | .ok r => pure r
+      | .error e => return .error s!"runShrinkProofPass #2 failed: {e}"
+    if shrinkRep1.accepted.isEmpty then
+      return .error s!"expected at least one accepted shrink, got 0 (rejected={shrinkRep1.rejected.length})"
+    if shrinkRep1.afterMetrics.cstNodes.val ≥ shrinkRep1.beforeMetrics.cstNodes.val then
+      return .error s!"expected CST shrink: {shrinkRep1.afterMetrics.cstNodes.val} >= {shrinkRep1.beforeMetrics.cstNodes.val}"
+    if shrinkRep1.afterMetrics.dagNodes.val > shrinkRep1.beforeMetrics.dagNodes.val then
+      return .error s!"proof-DAG exploded: {shrinkRep1.afterMetrics.dagNodes.val} > {shrinkRep1.beforeMetrics.dagNodes.val}"
+    if shrinkRep1.afterMetrics.axioms != .standardOnly then
+      return .error s!"expected standardOnly axioms after shrink, got {repr shrinkRep1.afterMetrics.axioms}"
+    if shrinkRep1.afterSource.raw != shrinkRep2.afterSource.raw then
+      return .error "runShrinkProofPass is not byte-identical across repeated runs"
+    let some afterStr := String.fromUTF8? shrinkRep1.afterSource.raw
+      | return .error "shrink output is not valid UTF-8"
+    if hasSub afterStr "deadUnusedHelper" then
+      return .error s!"expected post-shrink Contraction to strip deadUnusedHelper, got:\n{afterStr}"
+    -- Fixpoint idempotence: second run on already-shrunk output performs 0 edits.
+    let shrinkIdemp ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass env "Bloated.lean" shrinkRep1.afterSource with
+      | .ok r => pure r
+      | .error e => return .error s!"runShrinkProofPass idempotence check failed: {e}"
+    if !shrinkIdemp.accepted.isEmpty || shrinkIdemp.afterSource.raw != shrinkRep1.afterSource.raw then
+      return .error s!"ShrinkProof not idempotent: accepted={shrinkIdemp.accepted.length}, bytesChanged={shrinkIdemp.afterSource.raw != shrinkRep1.afterSource.raw}"
+
+    -- 7. ShrinkGate negative controls:
+    let baseM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
+      { cstNodes := mkFc 40, dagNodes := mkFc 20, heartbeats := mkFc 1000, axioms := .standardOnly }
+    -- (a) Proof-DAG explosion rejected.
+    let dagBadM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
+      { cstNodes := mkFc 10, dagNodes := mkFc 21, heartbeats := mkFc 900, axioms := .standardOnly }
+    match AspergillusV2.Temper.ShrinkProof.evaluateShrinkGate baseM dagBadM with
+    | .rejected rs =>
+      if !rs.contains .dagExploded then
+        return .error s!"expected .dagExploded, got {repr rs}"
+    | .accepted =>
+      return .error "ShrinkGate wrongly accepted proof-DAG explosion"
+    -- (b) Heartbeat ceiling (> 1.10x) rejected.
+    let hbBadM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
+      { cstNodes := mkFc 10, dagNodes := mkFc 15, heartbeats := mkFc 1101, axioms := .standardOnly }
+    match AspergillusV2.Temper.ShrinkProof.evaluateShrinkGate baseM hbBadM with
+    | .rejected rs =>
+      if !rs.contains .heartbeatExceeded then
+        return .error s!"expected .heartbeatExceeded, got {repr rs}"
+    | .accepted =>
+      return .error "ShrinkGate wrongly accepted >1.10x heartbeat candidate"
+    -- (c) Non-standard axiom (`sorryAx` / `native_decide`) rejected via real elaborator probe.
+    let axBaseSrc := "theorem tAx : (List.range 3).length = 3 := by\n  simp\n"
+    let axBaseBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse axBaseSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let axElab ← AspergillusV2Shell.TemperOps.elaborateCandidate env "AxProbe.lean" axBaseBytes
+    let some axSpan := (AspergillusV2.Temper.ShrinkProof.selectClosedTacticSpans axElab.tactics).head?
+      | return .error "expected closed tactic span in AxProbe.lean"
+    let sorryBadM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
+      { cstNodes := mkFc 5, dagNodes := mkFc 5, heartbeats := mkFc 100,
+        axioms := .nonStandard [{ declName := `tAx, axiomName := ``sorryAx }] }
+    match AspergillusV2.Temper.ShrinkProof.evaluateShrinkGate baseM sorryBadM with
+    | .rejected rs =>
+      if !rs.contains .nonStandardAxiom then
+        return .error s!"expected .nonStandardAxiom for sorryAx, got {repr rs}"
+    | .accepted =>
+      return .error "ShrinkGate wrongly accepted sorryAx candidate"
+    let ndSrc := "theorem tAx : (List.range 3).length = 3 := by native_decide\n"
+    let ndBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse ndSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let ndElab ← AspergillusV2Shell.TemperOps.elaborateCandidate env "NdProbe.lean" ndBytes
+    let ndMetrics : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
+      { cstNodes := mkFc 5, dagNodes := mkFc 5, heartbeats := mkFc 100,
+        axioms := if ndElab.nonStandardAxioms.isEmpty then .standardOnly
+                  else .nonStandard ndElab.nonStandardAxioms }
+    let _ := axSpan
+    match AspergillusV2.Temper.ShrinkProof.evaluateShrinkGate baseM ndMetrics with
+    | .rejected rs =>
+      if !rs.contains .nonStandardAxiom then
+        return .error s!"expected .nonStandardAxiom for native_decide, got {repr rs}"
+    | .accepted =>
+      return .error "ShrinkGate wrongly accepted native_decide candidate"
+
+    -- 8. Outer fixpoint termination driver (`INV-TEMP-07`).
+    let initRank : AspergillusV2.Temper.ShrinkProof.TemperFixpointRank :=
+      { openFindingsAndClusters := mkFc 2, totalCstNodes := mkFc 50, totalSourceBytes := mkFc 500 }
+    let fxStep : (cur : AspergillusV2.Temper.ShrinkProof.TemperFixpointRank) →
+        AspergillusV2.Temper.ShrinkProof.TemperFixpointStepOutcome cur := fun cur =>
+      if h : 0 < cur.openFindingsAndClusters.val then
+        let next : AspergillusV2.Temper.ShrinkProof.TemperFixpointRank :=
+          { cur with openFindingsAndClusters := mkFc (cur.openFindingsAndClusters.val - 1) }
+        .progressed .bundle next (by
+          rw [AspergillusV2.Temper.ShrinkProof.temperRankLt_iff]
+          left
+          dsimp only [next, mkFc]
+          simp only [AspergillusV2.Types.Values.FiniteCount.saturate_val_eq_min]
+          omega)
+      else .converged
+    let fxRes := AspergillusV2.Temper.ShrinkProof.runTemperFixpoint fxStep initRank
+    if fxRes.finalRank.openFindingsAndClusters.val != 0 ||
+        fxRes.appliedPasses != [.bundle, .bundle] then
+      return .error s!"unexpected fixpoint result: {repr fxRes}"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -4103,7 +4471,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("certificate / transitive closure attacks (alteredReachableDef, unentailedStatement, axiomWeakened) and valid Tier-2 bridge",
       runCertificateE2E ops searchPathMutex scratch),
     ("temper-ops / SyntaxPatch disjoint splicing, comment preservation, Lean.PrettyPrinter reprint, in-process Elab/InfoTree/heartbeats/replay",
-      runTemperOpsE2E ops searchPathMutex scratch)]
+      runTemperOpsE2E ops searchPathMutex scratch),
+    ("temper-bundle-shrink / Temper.Naming, Temper.Bundle, Temper.ShrinkProof, negative controls (DAG/heartbeat/axiom), determinism & idempotence",
+      runTemperBundleShrinkE2E ops searchPathMutex scratch)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

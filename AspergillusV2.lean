@@ -14,6 +14,10 @@ import AspergillusV2.ModuleRoleAllowlist
 import AspergillusV2.ReachabilityAndLedger
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.Contraction
+import AspergillusV2.Temper.Naming
+import AspergillusV2.Temper.Bundle
+import AspergillusV2.Temper.ShrinkProof
+import AspergillusV2.Temper.BundleShrinkSupport
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe.AntiUnify
 import AspergillusV2.Dedupe.Stitch

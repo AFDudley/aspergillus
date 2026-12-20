@@ -90,6 +90,8 @@ Contraction, and `ExprCompression` invariants end-to-end through the compiled
   Every shell refusal event drives any non-terminal state cleanly to `.done (.refused r)` without panicking or leaking partial state.
 - **INV-TEMP-05** (`machine-clause`, rung: `Proof`, Contraction & ChangeSet Monotonicity):
   `Contraction.runContraction` terminates by well-founded rank (`contraction_terminates`, zero fuel), never increases `sourceBytes`, and preserves the oracle predicate; `SyntaxPatch.DisjointPatches` preserves exact byte-length accounting and untouched prefixes, and `SyntaxPatch.ChangeSet` enforces strict lexicographic monotonicity (`ChangeSet.rank_decreases`).
+- **INV-TEMP-07** (`machine-clause`, rung: `Proof`, Temper Fixpoint Termination & Proof-Shrink Soundness):
+  The combined `Contraction → Local → Hoist → Bundle → ShrinkProof` outer loop carries a kernel well-founded lexicographic termination proof (`temperFixpoint_terminates`, zero fuel) over `(openFindingsAndClusters, totalCstNodes, totalSourceBytes)`, and `Temper.ShrinkProof.evaluateShrinkGate` accepts candidate proof replacements strictly when axioms are standard-only, CST nodes strictly decrease, `DedupeIR` proof-DAG nodes do not increase, and deterministic heartbeats stay within `1.10x` of baseline.
 
 ## 6. Formal Double Loop: Inner-Loop & Outer-Loop E2E Invariants (`process.md` §8.0, §8.4, §8.8)
 
