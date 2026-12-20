@@ -4,13 +4,19 @@ import AspergillusV2.Certificate
 import AspergillusV2.Dedupe
 import AspergillusV2.Machine.Slice0
 import AspergillusV2.ReachabilityAndLedger
+import AspergillusV2.ShellSupport
+import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
 import AspergillusV2Shell.Store
 import AspergillusV2Shell.Doctrine
+import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.ContractionOps
+import AspergillusV2Shell.TemperOps
+import AspergillusV2Shell.TemperLocalHoistOps
+import AspergillusV2Shell.TemperBundleShrinkOps
 
 /-!
   Thin Topology-2 effect trampoline (`AspergillusV2Shell.Trampoline`).
@@ -29,6 +35,8 @@ open AspergillusV2.Certificate
 open AspergillusV2.Dedupe
 open AspergillusV2.Machine.Slice0
 open AspergillusV2.ReachabilityAndLedger
+open AspergillusV2.ShellSupport
+open AspergillusV2.Temper.ShrinkProof
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
@@ -55,91 +63,290 @@ private def runDoctrine (repo : TargetRepo) : IO Event := do
   | .ok (.violations (v :: vs)) => pure (.doctrineViolations ⟨v, vs⟩)
   | .ok (.clean summary) => pure (.doctrineClean summary.toCleanReport)
 
+private def buildTemperAuditEvent (repoRoot : System.FilePath) (loaded : LoadedRepoEnv)
+    (targetMods : List NonEmptyText) (protectedRootCount : Nat) (certVerdict : CertVerdict) :
+    IO Event := do
+  let snap := loaded.disc.snapshot
+  let dedupeRep := analyzeDedupe loaded.env targetMods
+  let cstPaths : List System.FilePath :=
+    ((loaded.disc.modToRelPath.toList.map (·.2)).mergeSort (· ≤ ·)).map fun rel =>
+      repoRoot / System.FilePath.mk rel
+  let cstCloneCount ←
+    match ← AspergillusV2Shell.ContractionOps.analyzeCstClonesFiles cstPaths with
+    | .ok rep => pure (rep.tacticClones.length + rep.fixtureClones.length)
+    | .error _ => pure 0
+  let defFindings : List TemperFinding :=
+    dedupeRep.exactDefClones.map fun g =>
+      let v := defCloneGroupToViolation g
+      { kind := .duplicateDef, target := v.target, detail := v.detail }
+  let thmFindings : List TemperFinding :=
+    dedupeRep.exactTheoremClones.map fun g =>
+      let v := thmCloneGroupToViolation g
+      { kind := .duplicateTheorem, target := v.target, detail := v.detail }
+  let contractionFindings : List TemperFinding :=
+    findDeadPrivateDecls loaded.env targetMods loaded.disc.checkedModules
+  let certFindings : List TemperFinding :=
+    match certVerdict with
+    | .refused fs =>
+      fs.toList.map fun f =>
+        { kind   := .certFailure
+          target := NonEmptyText.ofOr "<cert>" f.rootName.toString
+          detail := f.detail }
+    | .unchangedExact | .entailedByBridge _ => []
+  let summary : TemperSummary := {
+    packageName           := snap.packageName
+    dedupeDefClones       := FiniteCount.saturate dedupeRep.exactDefClones.length
+    dedupeTheoremClones   := FiniteCount.saturate dedupeRep.exactTheoremClones.length
+    stitchAbstractions    := FiniteCount.saturate dedupeRep.stitchAbstractions.length
+    cstCloneGroups        := FiniteCount.saturate cstCloneCount
+    proofBloatHotspots    := FiniteCount.saturate dedupeRep.proofBloatHotspots.length
+    contractionCandidates := FiniteCount.saturate contractionFindings.length
+    protectedRoots        := FiniteCount.saturate protectedRootCount
+    certVerdict           := certVerdict
+  }
+  let allFindings := defFindings ++ thmFindings ++ contractionFindings ++ certFindings
+  match allFindings with
+  | []      => pure (.temperClean summary)
+  | f :: fs => pure (.temperFindings summary ⟨f, fs⟩)
+
+private def readEnforcesNames (repoRoot : System.FilePath) (loaded : LoadedRepoEnv) :
+    IO (List Lean.Name) := do
+  let invariantsMdPath := repoRoot / "docs" / "invariants.md"
+  match ← (IO.FS.readFile invariantsMdPath).toBaseIO with
+  | .ok _ => pure (extractEnforcesDeclNames loaded.env loaded.disc.checkedModules)
+  | .error _ => pure []
+
+private def rollbackFileSnapshots (snaps : List (System.FilePath × ByteArray)) : IO Unit := do
+  for (fp, origBytes) in snaps do
+    let _ ← (IO.FS.writeBinFile fp origBytes).toBaseIO
+
+private def temperSingleFilePass (searchPath : Lean.SearchPath)
+    (protectedRoots : List ProtectedRoot)
+    (modName relPath : String) (imports : Array Lean.Import)
+    (curRaw : ByteArray) : IO (Except String (ByteArray × Nat × Nat)) := do
+  let curSrc ←
+    match SourceBytes.parse curRaw with
+    | .ok sb => pure sb
+    | .error e => return .error s!"invalid source buffer for '{relPath}': {e}"
+  let baseEnv ←
+    match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers searchPath imports with
+    | .ok e => pure e
+    | .error e => return .error s!"preloadEnvWithParsers failed for '{relPath}': {e}"
+  let modNe := NonEmptyText.ofOr "<mod>" modName
+  let initCst ←
+    match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath curSrc with
+    | .ok (_, cmds) => pure (AspergillusV2.Temper.BundleShrinkSupport.countCommandsCstNodes cmds)
+    | .error _ => pure 0
+  -- Pass 1 & 2: Temper.Local (reexport, alias, scalar if-chain) + Temper.Hoist.
+  let afterLocalHoist ←
+    match ← AspergillusV2Shell.TemperLocalHoistOps.applyLocalAndHoistFixpoint
+        baseEnv modNe relPath curSrc protectedRoots [modNe] with
+    | .ok (nextSrc, _, _) => pure nextSrc
+    | .error e => return .error s!"Local/Hoist failed on '{relPath}': {e}"
+  -- Pass 3: Temper.ShrinkProof + post-shrink ContractionOps cleanup.
+  let afterShrink ←
+    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
+        baseEnv relPath afterLocalHoist 200000 true with
+    | .ok rep => pure rep.afterSource
+    | .error _ => pure afterLocalHoist
+  if afterShrink.raw == curRaw then
+    return .ok (curRaw, initCst, initCst)
+  else
+    let afterCst ←
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath afterShrink with
+      | .ok (_, cmds) => pure (AspergillusV2.Temper.BundleShrinkSupport.countCommandsCstNodes cmds)
+      | .error _ => pure initCst
+    return .ok (afterShrink.raw, initCst, afterCst)
+
+private def runTemperOuterLoop (searchPath : Lean.SearchPath)
+    (protectedRoots : List ProtectedRoot)
+    (targets : List (String × String × System.FilePath × Array Lean.Import))
+    (bufs : Std.HashMap String ByteArray)
+    (curRank : TemperFixpointRank) : IO (Except String (Std.HashMap String ByteArray × Bool)) := do
+  let mut curBufs := bufs
+  let mut changedAny := false
+  let mut nextCstTotal : Nat := 0
+  let mut nextBytesTotal : Nat := 0
+  for (modName, relPath, _, imports) in targets do
+    match curBufs[modName]? with
+    | none => pure ()
+    | some bs =>
+      match ← temperSingleFilePass searchPath protectedRoots modName relPath imports bs with
+      | .error e => return .error e
+      | .ok (nextBs, _, afterCst) =>
+        nextCstTotal := nextCstTotal + afterCst
+        nextBytesTotal := nextBytesTotal + nextBs.size
+        if nextBs != bs then
+          curBufs := curBufs.insert modName nextBs
+          changedAny := true
+  if !changedAny then
+    return .ok (curBufs, false)
+  let nextRank : TemperFixpointRank := {
+    openFindingsAndClusters := curRank.openFindingsAndClusters
+    totalCstNodes           := FiniteCount.saturate nextCstTotal
+    totalSourceBytes        := FiniteCount.saturate nextBytesTotal
+  }
+  if _hDec : TemperRankLt nextRank curRank then
+    match ← runTemperOuterLoop searchPath protectedRoots targets curBufs nextRank with
+    | .error e => return .error e
+    | .ok (finalBufs, _) => return .ok (finalBufs, true)
+  else
+    return .ok (curBufs, true)
+termination_by rankTriple curRank
+decreasing_by
+  exact _hDec
+
+private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv) : IO Event := do
+  let targetMods := selectTemperTargetModules preLoaded.disc.snapshot preLoaded.disc.checkedModules
+  let enforcesNames ← readEnforcesNames repoRoot preLoaded
+  let roots := collectProtectedRoots preLoaded.env enforcesNames
+  let preClosure := computeProtectedClosure preLoaded.env roots
+  let targetSet : Std.HashSet String := targetMods.foldl (fun s m => s.insert m.raw) {}
+  -- Read original bytes, parse imports, and measure initial CST one module at a time so only a
+  -- single preloaded `Environment` is live in memory at once.
+  let mut snapshots : List (System.FilePath × ByteArray) := []
+  let mut rawEntries : List (String × List String) := []
+  let mut metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import) := {}
+  let mut initBufs : Std.HashMap String ByteArray := {}
+  let mut initCst : Nat := 0
+  let mut initBytes : Nat := 0
+  for m in targetMods do
+    match preLoaded.disc.modToRelPath[m.raw]? with
+    | none => pure ()
+    | some relPath =>
+      let fp := repoRoot / System.FilePath.mk relPath
+      match ← (IO.FS.readBinFile fp).toBaseIO with
+      | .error e =>
+        return .temperRefused (mkRefusal "temper: " s!"cannot read '{relPath}': {e}"
+          (NonEmptyText.ofLiteral "ensure all target module files are readable"))
+      | .ok origBytes =>
+        let sb ←
+          match SourceBytes.parse origBytes with
+          | .ok s => pure s
+          | .error e =>
+            return .temperRefused (mkRefusal "temper: " s!"invalid source buffer '{relPath}': {e}"
+              (NonEmptyText.ofLiteral "ensure target modules are valid UTF-8 and within maxFileBytes"))
+        let imports ←
+          match ← AspergillusV2Shell.TemperOps.parseModuleImports relPath sb with
+          | .ok imps => pure imps
+          | .error e =>
+            return .temperRefused (mkRefusal "temper: " s!"cannot parse header of '{relPath}': {e}"
+              (NonEmptyText.ofLiteral "fix syntax errors before running `aspergillus temper`"))
+        let fileCst ← do
+          match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers preLoaded.searchPath imports with
+          | .error e =>
+            return .temperRefused (mkRefusal "temper: " s!"preloadEnvWithParsers failed for '{relPath}': {e}"
+              (NonEmptyText.ofLiteral "ensure parent .olean artifacts are built via `lake build`"))
+          | .ok baseEnv =>
+            match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath sb with
+            | .ok (_, cmds) => pure (AspergillusV2.Temper.BundleShrinkSupport.countCommandsCstNodes cmds)
+            | .error _ => pure 0
+        let localDeps := (imports.toList.map (·.module.toString)).filter targetSet.contains
+        snapshots := (fp, origBytes) :: snapshots
+        rawEntries := (m.raw, localDeps) :: rawEntries
+        metaMap := metaMap.insert m.raw (relPath, fp, imports)
+        initBufs := initBufs.insert m.raw origBytes
+        initCst := initCst + fileCst
+        initBytes := initBytes + origBytes.size
+  let orderedNames := topoSortModuleNames rawEntries.reverse
+  let orderedTargets : List (String × String × System.FilePath × Array Lean.Import) :=
+    orderedNames.filterMap fun nm =>
+      metaMap[nm]?.map fun (rel, fp, imps) => (nm, rel, fp, imps)
+  let initDedupe := analyzeDedupe preLoaded.env targetMods
+  let initDead := findDeadPrivateDecls preLoaded.env targetMods preLoaded.disc.checkedModules
+  let initOpen := initDedupe.exactDefClones.length + initDedupe.exactTheoremClones.length + initDead.length
+  let initRank : TemperFixpointRank := {
+    openFindingsAndClusters := FiniteCount.saturate initOpen
+    totalCstNodes           := FiniteCount.saturate initCst
+    totalSourceBytes        := FiniteCount.saturate initBytes
+  }
+  -- Run deterministic pass pipeline to fixpoint (governed by `TemperFixpointRank`).
+  let (finalBufs, changedAny) ←
+    match ← runTemperOuterLoop preLoaded.searchPath roots orderedTargets initBufs initRank with
+    | .ok r => pure r
+    | .error e =>
+      rollbackFileSnapshots snapshots
+      return .temperRefused (mkRefusal "temper: " e
+        (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
+  if !changedAny then
+    let certVerdict := verifyProtectedClosure preLoaded.env preLoaded.env preClosure
+    return ← buildTemperAuditEvent repoRoot preLoaded targetMods roots.length certVerdict
+  -- Atomically write modified buffers to disk, tracking snapshots for full rollback on any failure.
+  let mut wroteAny := false
+  for (fp, origBytes) in snapshots do
+    match orderedTargets.find? (fun (_, _, tFp, _) => tFp == fp) with
+    | none => pure ()
+    | some (modName, _, _, _) =>
+      match finalBufs[modName]? with
+      | none => pure ()
+      | some newBytes =>
+        if newBytes != origBytes then
+          match ← (IO.FS.writeBinFile fp newBytes).toBaseIO with
+          | .ok () => wroteAny := true
+          | .error e =>
+            rollbackFileSnapshots snapshots
+            return .temperRefused (mkRefusal "temper: " s!"failed writing '{fp}': {e}"
+              (NonEmptyText.ofLiteral "check filesystem permissions and rerun"))
+  if !wroteAny then
+    let certVerdict := verifyProtectedClosure preLoaded.env preLoaded.env preClosure
+    return ← buildTemperAuditEvent repoRoot preLoaded targetMods roots.length certVerdict
+  -- Run one real `lake build` and roll back atomically on failure.
+  match ← AspergillusV2Shell.ExternalTool.runTool .lake #["build"] .probeExitStatus (some repoRoot) with
+  | .error e =>
+    rollbackFileSnapshots snapshots
+    return .temperRefused (mkRefusal "temper: " s!"post-temper `lake build` failed to execute: {e}"
+      (NonEmptyText.ofLiteral "all edits were rolled back; check lake toolchain configuration"))
+  | .ok (.exitedNonZero code stdout stderr) =>
+    rollbackFileSnapshots snapshots
+    let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
+    return .temperRefused (mkRefusal "temper: "
+      s!"post-temper `lake build` failed (exit {code}); rolled back all edits: {detail}"
+      (NonEmptyText.ofLiteral "inspect the temper pass refusal and run `aspergillus temper --check`"))
+  | .ok (.exitedZero _ _) =>
+    -- Reload post-temper environment and verify `Certificate` against pre-temper protected closure.
+    match ← (loadRepoLeanEnv repoRoot preLoaded.disc).run with
+    | .error r =>
+      rollbackFileSnapshots snapshots
+      return .temperRefused (mkRefusal "temper: "
+        s!"failed reloading post-temper environment; rolled back all edits: {r.reason.raw}"
+        r.remedy)
+    | .ok postLoaded =>
+      let certVerdict := verifyProtectedClosure preLoaded.env postLoaded.env preClosure
+      match certVerdict with
+      | .refused fs =>
+        rollbackFileSnapshots snapshots
+        let detail := "; ".intercalate (fs.toList.map fun f => s!"{f.rootName}: {f.detail.raw}")
+        return .temperRefused (mkRefusal "temper: "
+          s!"post-temper Certificate refused protected closure; rolled back all edits: {detail}"
+          (NonEmptyText.ofLiteral "protected roots must remain unchanged or carry a verified bridge"))
+      | .unchangedExact | .entailedByBridge _ =>
+        buildTemperAuditEvent repoRoot postLoaded targetMods roots.length certVerdict
+
 private def runTemperAudit (tMode : TemperMode) (repo : TargetRepo) : IO Event := do
-  match tMode with
-  | .apply =>
+  let repoRoot := System.FilePath.mk repo.path.raw
+  match ← (checkBuildGraph repoRoot).run with
+  | .error r => pure (.temperRefused r)
+  | .ok (.noLeanProject pkgName) =>
+    pure (.temperClean (TemperSummary.empty pkgName))
+  | .ok (.violations vs) =>
+    let detail := "; ".intercalate (vs.map fun v => s!"{v.tag.code}: {v.target.raw}")
     pure (.temperRefused (mkRefusal "temper: "
-      "mutating `temper` rewrite passes land in Slices 5-6"
-      (NonEmptyText.ofLiteral "run `aspergillus temper --check` for the read-only audit")))
-  | .checkOnly =>
-    let repoRoot := System.FilePath.mk repo.path.raw
-    match ← (checkBuildGraph repoRoot).run with
+      s!"build-graph check failed before temper: {detail}"
+      (NonEmptyText.ofLiteral "run `aspergillus check` and fix build-graph violations first")))
+  | .ok (.readyForEnv disc) =>
+    match ← (loadRepoLeanEnv repoRoot disc).run with
     | .error r => pure (.temperRefused r)
-    | .ok (.noLeanProject pkgName) =>
-      pure (.temperClean (TemperSummary.empty pkgName))
-    | .ok (.violations vs) =>
-      let detail := "; ".intercalate (vs.map fun v => s!"{v.tag.code}: {v.target.raw}")
-      pure (.temperRefused (mkRefusal "temper: "
-        s!"build-graph check failed before temper audit: {detail}"
-        (NonEmptyText.ofLiteral "run `aspergillus check` and fix build-graph violations first")))
-    | .ok (.readyForEnv disc) =>
-      match ← (loadRepoLeanEnv repoRoot disc).run with
-      | .error r => pure (.temperRefused r)
-      | .ok loaded =>
-        let snap := loaded.disc.snapshot
-        let testLibName? : Option String :=
-          match snap.exophial.testLib with
-          | .named n => some n.raw
-          | .unnamed => none
-        let shellLibName? : Option String :=
-          match snap.exophial.shellLib with
-          | .named n => some n.raw
-          | .unnamed => none
-        let pureMods : List NonEmptyText :=
-          (snap.libs.filter fun l =>
-            testLibName? != some l.name.raw && shellLibName? != some l.name.raw).flatMap (·.modules)
-        let targetMods := if pureMods.isEmpty then loaded.disc.checkedModules else pureMods
-        let dedupeRep := analyzeDedupe loaded.env targetMods
-        let cstPaths : List System.FilePath :=
-          ((loaded.disc.modToRelPath.toList.map (·.2)).mergeSort (· ≤ ·)).map fun rel =>
-            repoRoot / System.FilePath.mk rel
-        let cstCloneCount ←
-          match ← AspergillusV2Shell.ContractionOps.analyzeCstClonesFiles cstPaths with
-          | .ok rep => pure (rep.tacticClones.length + rep.fixtureClones.length)
-          | .error _ => pure 0
-        let defFindings : List TemperFinding :=
-          dedupeRep.exactDefClones.map fun g =>
-            let v := defCloneGroupToViolation g
-            { kind := .duplicateDef, target := v.target, detail := v.detail }
-        let thmFindings : List TemperFinding :=
-          dedupeRep.exactTheoremClones.map fun g =>
-            let v := thmCloneGroupToViolation g
-            { kind := .duplicateTheorem, target := v.target, detail := v.detail }
-        let contractionFindings : List TemperFinding :=
-          findDeadPrivateDecls loaded.env targetMods loaded.disc.checkedModules
-        -- Self-Certificate sanity check over ledger-anchored protected roots.
-        let prodLedgerMods := loaded.disc.checkedModules
-        let invariantsMdPath := repoRoot / "docs" / "invariants.md"
-        let enforcesNames ←
-          match ← (IO.FS.readFile invariantsMdPath).toBaseIO with
-          | .ok _ => pure (extractEnforcesDeclNames loaded.env prodLedgerMods)
-          | .error _ => pure []
+    | .ok loaded =>
+      match tMode with
+      | .apply =>
+        runTemperApply repoRoot loaded
+      | .checkOnly =>
+        let targetMods := selectTemperTargetModules loaded.disc.snapshot loaded.disc.checkedModules
+        let enforcesNames ← readEnforcesNames repoRoot loaded
         let roots := collectProtectedRoots loaded.env enforcesNames
         let closure := computeProtectedClosure loaded.env roots
         let certVerdict := verifyProtectedClosure loaded.env loaded.env closure
-        let certFindings : List TemperFinding :=
-          match certVerdict with
-          | .refused fs =>
-            fs.toList.map fun f =>
-              { kind   := .certFailure
-                target := NonEmptyText.ofOr "<cert>" f.rootName.toString
-                detail := f.detail }
-          | .unchangedExact | .entailedByBridge _ => []
-        let summary : TemperSummary := {
-          packageName           := snap.packageName
-          dedupeDefClones       := FiniteCount.saturate dedupeRep.exactDefClones.length
-          dedupeTheoremClones   := FiniteCount.saturate dedupeRep.exactTheoremClones.length
-          stitchAbstractions    := FiniteCount.saturate dedupeRep.stitchAbstractions.length
-          cstCloneGroups        := FiniteCount.saturate cstCloneCount
-          proofBloatHotspots    := FiniteCount.saturate dedupeRep.proofBloatHotspots.length
-          contractionCandidates := FiniteCount.saturate contractionFindings.length
-          protectedRoots        := FiniteCount.saturate roots.length
-          certVerdict           := certVerdict
-        }
-        let allFindings := defFindings ++ thmFindings ++ contractionFindings ++ certFindings
-        match allFindings with
-        | []      => pure (.temperClean summary)
-        | f :: fs => pure (.temperFindings summary ⟨f, fs⟩)
+        buildTemperAuditEvent repoRoot loaded targetMods roots.length certVerdict
 
 private def executeEffect : Effect → IO Event
   | .resolveRepoPath selection  => resolveRepoPath selection

@@ -241,6 +241,9 @@ def runShrinkProofPass (baseEnv : Environment) (fileName : String) (src : Source
     IO.FS.createDirAll tmpDir
     let tmpFile := tmpDir / fileName
     try
+      match tmpFile.parent with
+      | some p => IO.FS.createDirAll p
+      | none   => pure ()
       IO.FS.writeBinFile tmpFile curSrc.raw
       let oracle : System.FilePath → IO Bool := fun fp => do
         match ← (IO.FS.readBinFile fp).toBaseIO with

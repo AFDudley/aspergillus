@@ -669,4 +669,48 @@ def sortTacticSnapshots (ts : List TacticSnapshot) : List TacticSnapshot :=
       (a.span.startByte.val == b.span.startByte.val &&
         a.span.endByte.val ≤ b.span.endByte.val)
 
+/-! ### Section 6: Pure Temper Module Selection & Topological Sort -/
+
+/-- Select pure target modules from a validated `BuildGraphSnapshot` (excluding `testLib` and
+    `shellLib`), falling back to `checkedModules` when no separate pure library exists. -/
+def selectTemperTargetModules (snap : BuildGraphSnapshot) (checkedModules : List NonEmptyText) :
+    List NonEmptyText :=
+  let testLibName? : Option String :=
+    match snap.exophial.testLib with
+    | .named n => some n.raw
+    | .unnamed => none
+  let shellLibName? : Option String :=
+    match snap.exophial.shellLib with
+    | .named n => some n.raw
+    | .unnamed => none
+  let pureMods : List NonEmptyText :=
+    (snap.libs.filter fun l =>
+      testLibName? != some l.name.raw && shellLibName? != some l.name.raw).flatMap (·.modules)
+  if pureMods.isEmpty then checkedModules else pureMods
+
+/-- Deterministic topological sort of `(moduleName, localImports)` entries (dependencies first,
+    ties broken lexicographically). Terminates strictly on `rem.length` (zero fuel, zero `partial`). -/
+def topoSortModuleNames (entries : List (String × List String)) : List String :=
+  let sorted := entries.mergeSort fun a b => a.1 ≤ b.1
+  let rec go (rem : List (String × List String)) (emitted : Std.HashSet String)
+      (acc : List String) : List String :=
+    match rem with
+    | [] => acc.reverse
+    | head :: tail =>
+      let ready := (head :: tail).filter fun (_, deps) =>
+        deps.all fun d => emitted.contains d
+      match ready with
+      | (nm, _) :: _ =>
+        let rem' := (head :: tail).filter fun e => e.1 != nm
+        if _h : rem'.length < (head :: tail).length then
+          go rem' (emitted.insert nm) (nm :: acc)
+        else acc.reverse
+      | [] =>
+        go tail (emitted.insert head.1) (head.1 :: acc)
+  termination_by rem.length
+  decreasing_by
+    · exact _h
+    · simp
+  go sorted {} []
+
 end AspergillusV2.ShellSupport

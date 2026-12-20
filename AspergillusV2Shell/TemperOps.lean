@@ -65,6 +65,23 @@ def preloadEnvWithParsers (searchPath : Lean.SearchPath) (imports : Array Lean.I
   finally
     Lean.searchPathRef.set prevSearchPath
 
+/-- Extract `Array Lean.Import` directly from a `.lean` buffer's header via `Lean.Parser.parseHeader`
+    and `Lean.Elab.headerToImports`. -/
+def parseModuleImports (fileName : String) (src : SourceBytes) :
+    IO (Except String (Array Lean.Import)) := do
+  let some srcStr := String.fromUTF8? src.raw
+    | return .error s!"file '{fileName}' is not valid UTF-8"
+  let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let (hdr, _, hdrMsgs) ←
+    match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
+    | .ok r => pure r
+    | .error e => return .error s!"Lean.Parser.parseHeader failed on '{fileName}': {e}"
+  if hdrMsgs.hasErrors then
+    let errs ← hdrMsgs.toList.filterMapM fun msg =>
+      if msg.severity == .error then do pure (some (← msg.toString)) else pure none
+    return .error s!"header parse error in '{fileName}': {String.intercalate "; " errs}"
+  return .ok (Lean.Elab.headerToImports hdr)
+
 /-- Parse a `.lean` source buffer into `(headerSyntax, commands)` with exact original byte spans. -/
 def parseCommandsWithSpans (env : Environment) (fileName : String) (src : SourceBytes) :
     IO (Except String (Lean.Syntax × List ParsedCommand)) := do
@@ -133,11 +150,22 @@ def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : Source
     | return failClosed s!"candidate '{fileName}' is not valid UTF-8"
   let effOpts := opts.set `maxHeartbeats maxHeartbeats
   let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let (_, initParserSt, hdrMsgs) ←
+    match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
+    | .ok r => pure r
+    | .error e =>
+      return failClosed s!"Lean.Parser.parseHeader failed on '{fileName}': {e}"
+  if hdrMsgs.hasErrors then
+    let mut hdrErrs : List String := []
+    for msg in hdrMsgs.toList do
+      if msg.severity == .error then
+        hdrErrs := (← msg.toString) :: hdrErrs
+    return failClosed s!"header parse error in '{fileName}': {String.intercalate "; " hdrErrs.reverse}"
   let cmdState0 := Elab.Command.mkState baseEnv {} effOpts
   let cmdState := { cmdState0 with infoState := { cmdState0.infoState with enabled := true } }
   let hb0 ← IO.getNumHeartbeats
   let st ←
-    match ← (Elab.IO.processCommands inputCtx {} cmdState).toBaseIO with
+    match ← (Elab.IO.processCommands inputCtx initParserSt cmdState).toBaseIO with
     | .ok r => pure r
     | .error e =>
       let hb1 ← IO.getNumHeartbeats

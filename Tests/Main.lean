@@ -3624,12 +3624,17 @@ private def runTemperCheckCliE2E (ops : HarnessOps) (bin template scratch : Syst
       | .ok true, .ok "temper", .ok "unchangedExact" => pure ()
       | _, _, _ => return .error s!"unexpected clean temper JSON: {cleanOut.stdout}"
 
-    -- 2. Without --check, Slice 4 fails closed with exit 1.
+    -- 2. Without --check, mutating temper on clean template exits 0 with ok=true and unchangedExact.
     let applyOut ← ops.runCmd bin #["--json", "temper", template.toString] "." lakeEnv
-    if applyOut.exitCode != 1 then
-      return .error (failureText "temper without --check should exit 1" applyOut)
-    if !hasSub applyOut.stdout "Slices 5-6" then
-      return .error s!"expected Slice 5-6 refusal message: {applyOut.stdout}"
+    if applyOut.exitCode != 0 then
+      return .error (failureText "temper on clean template exited non-zero" applyOut)
+    match Json.parse applyOut.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from temper ({e})\n{applyOut.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? String "command",
+            j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok "temper", .ok "unchangedExact" => pure ()
+      | _, _, _ => return .error s!"unexpected clean temper apply JSON: {applyOut.stdout}"
 
     -- 3. Repo with duplicate def and unreferenced private theorem exits 1 and reports both kinds.
     freshCopy template dir
@@ -3657,6 +3662,181 @@ private def runTemperCheckCliE2E (ops : HarnessOps) (bin template scratch : Syst
   catch e => return .error s!"IO error: {e}"
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+/-! ### Slice 6B: Mutating `aspergillus --json temper` E2E (Pipeline, Idempotence, Determinism, Rollback) -/
+
+private def runTemperApplyCliE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dirA := scratch / "temper-apply-a"
+  let dirB := scratch / "temper-apply-b"
+  let dirBad := scratch / "temper-apply-bad"
+  try
+    let invariantsMd :=
+      "# Invariants\n\n- **INV-FIX-01** (`machine-clause`, rung: `Proof`): protected fixture theorem.\n"
+    let fixtureAppend :=
+      "\n/-- Protected theorem anchored for Certificate verification.\n" ++
+      "    Enforces: INV-FIX-01 -/\n" ++
+      "theorem temperProtectedFact (n : Nat) : n + 0 = n := by\n" ++
+      "  induction n with\n" ++
+      "  | zero => rfl\n" ++
+      "  | succ k ih => exact congrArg Nat.succ ih\n\n" ++
+      "private theorem deadPrivateTemperLemma (k : Nat) : k + 0 = k := Nat.add_zero k\n\n" ++
+      "theorem aliasTemperFact (x : Nat) (v : Nat) (hv : v = x + 1) : v + 1 = x + 2 := by\n" ++
+      "  rw [hv]\n\n" ++
+      "def scalarChainTemper (x : Nat) : Nat :=\n" ++
+      "  if x == 0 then 10 else if x == 1 then 20 else if x == 2 then 30 else 40\n\n" ++
+      "theorem bloatedTemperProof (n : Nat) : 0 + n = n := by\n" ++
+      "  have h1 : 0 + n = n := Nat.zero_add n\n" ++
+      "  have h2 : n = n := rfl\n" ++
+      "  rw [h2]\n" ++
+      "  exact h1\n"
+    let setupFixture := fun (d : System.FilePath) => do
+      freshCopy template d
+      applyEdit d (.write "docs/invariants.md" invariantsMd)
+      applyEdit d (.append domainFile fixtureAppend)
+      let built ← runIn ops d "lake" #["build"] lakeEnv
+      if built.exitCode != 0 then
+        throw (IO.userError (failureText s!"temper-apply fixture build failed in {d}" built))
+    setupFixture dirA
+    setupFixture dirB
+    let domA := dirA / domainFile
+    let domB := dirB / domainFile
+    let beforeBytesA ← IO.FS.readBinFile domA
+
+    -- 1. First mutating run on dirA: exit 0, ok=true, certVerdict unchangedExact|entailedByBridge.
+    let run1 ← ops.runCmd bin #["--json", "temper", dirA.toString] "." lakeEnv
+    if run1.exitCode != 0 then
+      return .error (failureText "temper apply run1 exited non-zero" run1)
+    match Json.parse run1.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from temper apply run1 ({e})\n{run1.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict",
+            j.getObjValAs? Nat "contractionCandidates", j.getObjValAs? Nat "protectedRoots" with
+      | .ok true, .ok cv, .ok cc, .ok pr =>
+        if cv != "unchangedExact" && cv != "entailedByBridge" then
+          return .error s!"unexpected certVerdict: {cv}\n{run1.stdout}"
+        if cc != 0 then
+          return .error s!"expected contractionCandidates=0 after temper, got {cc}\n{run1.stdout}"
+        if pr < 1 then
+          return .error s!"expected protectedRoots >= 1 after temper, got {pr}\n{run1.stdout}"
+      | _, _, _, _ => return .error s!"unexpected temper apply JSON: {run1.stdout}"
+
+    let afterBytesA1 ← IO.FS.readBinFile domA
+    let some afterStrA1 := String.fromUTF8? afterBytesA1
+      | return .error "tempered file is not valid UTF-8"
+    if afterBytesA1 == beforeBytesA then
+      return .error s!"temper apply made no changes to {domainFile}:\n{afterStrA1}"
+    if hasSub afterStrA1 "deadPrivateTemperLemma" then
+      return .error s!"dead private helper was NOT deleted:\n{afterStrA1}"
+    if hasSub afterStrA1 "(hv : v = x + 1)" then
+      return .error s!"alias hypothesis was NOT eliminated:\n{afterStrA1}"
+    if hasSub afterStrA1 "Eq.ndrec" || hasSub afterStrA1 "Eq.rec" then
+      return .error s!"temper emitted forbidden Eq.ndrec/Eq.rec:\n{afterStrA1}"
+    if !hasSub afterStrA1 "match x with" then
+      return .error s!"3-branch scalar if-chain was NOT lowered to match:\n{afterStrA1}"
+    if !hasSub afterStrA1 "theorem temperProtectedFact" then
+      return .error s!"protected theorem was NOT preserved:\n{afterStrA1}"
+    if hasSub afterStrA1 "have h2 : n = n := rfl" then
+      return .error s!"bloated proof was NOT shrunk:\n{afterStrA1}"
+
+    -- 2. Verify `aspergillus --json check` on `dirA` does not report alias/reexport/ledger errors
+    --    (its lone remaining doctrine tag is the `Nat`-literal dispatch in `scalarChainTemper`,
+    --    which Lean compiles back to `Nat.decEq` `ite` nodes even after `match` lowering), and
+    --    `temper --check` exits 0 with contractionCandidates=0.
+    let chkOut ← ops.runCmd bin #["--json", "check", dirA.toString] "." lakeEnv
+    if chkOut.exitCode != 1 then
+      return .error (failureText "post-temper `check` on dirA expected exit 1 (single lowered Nat-match dispatch)" chkOut)
+    match Json.parse chkOut.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from post-temper check ({e})\n{chkOut.stdout}"
+    | .ok j =>
+      match j.getObjValAs? (Array String) "violationTags" with
+      | .ok tags =>
+        if tags.size != 1 then
+          return .error s!"expected exactly 1 remaining violationTag on dirA, got {repr tags}\n{chkOut.stdout}"
+      | other => return .error s!"missing violationTags on dirA, got {repr other}\n{chkOut.stdout}"
+    let tchkOut ← ops.runCmd bin #["--json", "temper", "--check", dirA.toString] "." lakeEnv
+    if tchkOut.exitCode != 0 then
+      return .error (failureText "post-temper `temper --check` exited non-zero" tchkOut)
+    match Json.parse tchkOut.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from post-temper temper --check ({e})\n{tchkOut.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? Nat "contractionCandidates" with
+      | .ok true, .ok 0 => pure ()
+      | _, _ => return .error s!"post-temper temper --check unexpected: {tchkOut.stdout}"
+
+    -- 2b. Clean-inductive copy (dead private + alias + bloated proof + protected theorem) must
+    --     pass `check` with exit 0, ok=true, violationTags=[].
+    let dirClean := scratch / "temper-apply-clean"
+    try
+      freshCopy template dirClean
+      applyEdit dirClean (.write "docs/invariants.md" invariantsMd)
+      applyEdit dirClean (.append domainFile (
+        "\n/-- Protected theorem anchored for Certificate verification.\n" ++
+        "    Enforces: INV-FIX-01 -/\n" ++
+        "theorem temperProtectedFact (n : Nat) : n + 0 = n := by\n" ++
+        "  induction n with\n" ++
+        "  | zero => rfl\n" ++
+        "  | succ k ih => exact congrArg Nat.succ ih\n\n" ++
+        "private theorem deadPrivateTemperLemma (k : Nat) : k + 0 = k := Nat.add_zero k\n\n" ++
+        "theorem aliasTemperFact (x : Nat) (v : Nat) (hv : v = x + 1) : v + 1 = x + 2 := by\n" ++
+        "  rw [hv]\n\n" ++
+        "theorem bloatedTemperProof (n : Nat) : 0 + n = n := by\n" ++
+        "  have h1 : 0 + n = n := Nat.zero_add n\n" ++
+        "  have h2 : n = n := rfl\n" ++
+        "  rw [h2]\n" ++
+        "  exact h1\n"))
+      let builtC ← runIn ops dirClean "lake" #["build"] lakeEnv
+      if builtC.exitCode != 0 then
+        return .error (failureText "temper-apply clean fixture build failed" builtC)
+      let tClean ← ops.runCmd bin #["--json", "temper", dirClean.toString] "." lakeEnv
+      if tClean.exitCode != 0 then
+        return .error (failureText "temper apply on dirClean exited non-zero" tClean)
+      let cClean ← ops.runCmd bin #["--json", "check", dirClean.toString] "." lakeEnv
+      if cClean.exitCode != 0 then
+        return .error (failureText "post-temper check on dirClean exited non-zero" cClean)
+      match Json.parse cClean.stdout.trimAscii.toString with
+      | .error e => return .error s!"invalid JSON from dirClean check ({e})\n{cClean.stdout}"
+      | .ok j =>
+        match j.getObjValAs? Bool "ok", j.getObjValAs? (Array String) "violationTags" with
+        | .ok true, .ok #[] => pure ()
+        | _, _ => return .error s!"dirClean check unexpected: {cClean.stdout}"
+    finally
+      let _ ← (IO.FS.removeDirAll dirClean).toBaseIO
+
+    -- 3. Fixpoint idempotence: second run produces zero byte changes.
+    let run2 ← ops.runCmd bin #["--json", "temper", dirA.toString] "." lakeEnv
+    if run2.exitCode != 0 then
+      return .error (failureText "temper apply idempotence run2 exited non-zero" run2)
+    let afterBytesA2 ← IO.FS.readBinFile domA
+    if afterBytesA2 != afterBytesA1 then
+      return .error "temper apply was NOT idempotent at fixpoint (bytes changed on 2nd run)"
+
+    -- 4. Determinism: independent run on fresh identical copy yields byte-identical output.
+    let runB ← ops.runCmd bin #["--json", "temper", dirB.toString] "." lakeEnv
+    if runB.exitCode != 0 then
+      return .error (failureText "temper apply determinism runB exited non-zero" runB)
+    let afterBytesB ← IO.FS.readBinFile domB
+    if afterBytesB != afterBytesA1 then
+      return .error "temper apply was NOT deterministic across two identical copies"
+
+    -- 5. Fail-closed refusal on unbuildable repo without mutating files on disk.
+    freshCopy template dirBad
+    applyEdit dirBad (.append domainFile "\ntheorem brokenUnbuildable : Nat := \"not_a_nat\"\n")
+    let badDom := dirBad / domainFile
+    let badBefore ← IO.FS.readBinFile badDom
+    let badRun ← ops.runCmd bin #["--json", "temper", dirBad.toString] "." lakeEnv
+    if badRun.exitCode != 1 then
+      return .error (failureText "temper apply on unbuildable repo should exit 1" badRun)
+    let badAfter ← IO.FS.readBinFile badDom
+    if badAfter != badBefore then
+      return .error "temper apply mutated files on disk despite failing closed on unbuildable repo"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dirA).toBaseIO
+    let _ ← (IO.FS.removeDirAll dirB).toBaseIO
+    let _ ← (IO.FS.removeDirAll dirBad).toBaseIO
 
 private def runCertificateE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
     (scratch : System.FilePath) : IO (Except String Unit) := do
@@ -4733,8 +4913,10 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runCoreObligationRelaxationPositiveE2E ops bin scratch lakeEnv),
     ("external-tool / ExternalTool & ExitPolicy boundary exhaustiveness",
       runExternalToolBoundaryCheck),
-    ("temper-cli / aspergillus --json temper --check tour (clean exit 0, dirty exit 1, apply fails closed)",
+    ("temper-cli / aspergillus --json temper --check tour (clean exit 0, dirty exit 1, clean apply exit 0)",
       runTemperCheckCliE2E ops bin template scratch lakeEnv),
+    ("temper-apply / aspergillus --json temper E2E (contraction, alias, match, shrink, cert, check, idempotence, determinism, fail-closed)",
+      runTemperApplyCliE2E ops bin template scratch lakeEnv),
     ("certificate / transitive closure attacks (alteredReachableDef, unentailedStatement, axiomWeakened) and valid Tier-2 bridge",
       runCertificateE2E ops searchPathMutex scratch),
     ("temper-ops / SyntaxPatch disjoint splicing, comment preservation, Lean.PrettyPrinter reprint, in-process Elab/InfoTree/heartbeats/replay",
