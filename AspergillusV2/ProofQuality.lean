@@ -134,7 +134,7 @@ private def appNodes : Expr → List Expr
 
 /-- Peel proof-term wrappers that restate their argument unchanged: `have h := p; h`, `id p`,
     `Eq.mp rfl p`, `(p.symm).symm`. Every result is a subterm of the input (structural recursion). -/
-private def peelProofWrappers : Expr → Expr
+def peelProofWrappers : Expr → Expr
   | .mdata _ b => peelProofWrappers b
   | .letE _ _ v (.bvar 0) _ => peelProofWrappers v
   | e@(.app (.app (.const nm _) _) x) => if nm == ``id then peelProofWrappers x else e

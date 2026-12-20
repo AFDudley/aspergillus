@@ -25,6 +25,8 @@ import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.Dedupe
 import AspergillusV2.Fca
 import AspergillusV2.Certificate
+import AspergillusV2.Temper.Local
+import AspergillusV2.Temper.Hoist
 import AspergillusV2.Cli
 import AspergillusV2.Machine.Slice0
 import AspergillusV2.TestHarnessSpec

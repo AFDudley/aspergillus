@@ -11,11 +11,15 @@ import AspergillusV2.Dedupe.Stitch
 import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.Fca
 import AspergillusV2.Certificate
+import AspergillusV2.ProofQuality
+import AspergillusV2.Temper.Local
+import AspergillusV2.Temper.Hoist
 import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.TemperOps
+import AspergillusV2Shell.TemperLocalHoistOps
 import AspergillusV2Shell.TemperBundleShrinkOps
 import AspergillusV2Shell.CertificateOps
 import AspergillusV2Shell.ExternalTool
@@ -4403,6 +4407,269 @@ private def runTemperBundleShrinkE2E (ops : HarnessOps)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperLocalE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dir := scratch / s!"temper-local-e2e-{nonce}"
+  IO.FS.createDirAll dir
+  try
+    let sysroot ← Lean.findSysroot
+    let env ← searchPathMutex.atomically do
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers
+          [sysroot / "lib" / "lean"] #[{ module := `Init }] with
+      | .ok e => pure e
+      | .error err => throw (IO.userError s!"preloadEnvWithParsers failed: {err}")
+
+    -- 1. Reexport wrapper theorem deletion + protected-root preservation + caller redirection.
+    let reexpSrc :=
+      "theorem baseFact (n : Nat) : n + 0 = n := by\n" ++
+      "  induction n with\n" ++
+      "  | zero => rfl\n" ++
+      "  | succ k ih => exact congrArg Nat.succ ih\n" ++
+      "theorem wrapDrop (n : Nat) : n + 0 = n := baseFact n\n" ++
+      "theorem wrapProtected (n : Nat) : n + 0 = n := baseFact n\n" ++
+      "theorem callerOfWrap (n : Nat) : n + 0 = n := wrapDrop n\n"
+    let reexpBytes ←
+      match SourceBytes.parse reexpSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let protRoots : List AspergillusV2.Certificate.ProtectedRoot :=
+      [{ name := `wrapProtected, reason := .enforcesLedger },
+       { name := `callerOfWrap, reason := .exportedTargetApi }]
+    let (reexpOut1, reexpPlan1, reexpElab1) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyReexportCleanup env "Reexp.lean" reexpBytes protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"applyReexportCleanup failed: {e}"
+    let some reexpStr1 := String.fromUTF8? reexpOut1.raw
+      | return .error "reexport output invalid UTF-8"
+    if hasSub reexpStr1 "theorem wrapDrop" then
+      return .error s!"non-protected wrapper was NOT deleted:\n{reexpStr1}"
+    if !hasSub reexpStr1 "theorem wrapProtected" then
+      return .error s!"protected wrapper was wrongly deleted:\n{reexpStr1}"
+    if !hasSub reexpStr1 "theorem callerOfWrap (n : Nat) : n + 0 = n := baseFact n" then
+      return .error s!"caller was NOT redirected to baseFact:\n{reexpStr1}"
+    if !reexpElab1.isAccepted then
+      return .error s!"reexport output failed elaboration: {repr reexpElab1.errors}"
+    if reexpPlan1.deleted.length != 1 || !reexpPlan1.skippedProtected.contains `wrapProtected then
+      return .error s!"unexpected reexport plan: deleted={reexpPlan1.deleted.length}, skipped={repr reexpPlan1.skippedProtected}"
+    -- Determinism (2nd run on original input) & fixpoint idempotence (run on output).
+    let (reexpOut2, _, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyReexportCleanup env "Reexp.lean" reexpBytes protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"reexport 2nd run failed: {e}"
+    if reexpOut2 != reexpOut1 then
+      return .error "reexport cleanup was not deterministic"
+    let (reexpFix, reexpFixPlan, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyReexportCleanup env "Reexp.lean" reexpOut1 protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"reexport idempotence run failed: {e}"
+    if reexpFix != reexpOut1 || !reexpFixPlan.deleted.isEmpty then
+      return .error "reexport cleanup was not idempotent at fixpoint"
+
+    -- 2. Alias hypothesis elimination (unused + used, zero Eq.ndrec) + indexed induction fail-closed.
+    let aliasSrc :=
+      "theorem unusedAlias (x : Nat) (v : Nat) (hv : v = x + 1) : x + 0 = x := by\n" ++
+      "  clear hv\n" ++
+      "  exact Nat.add_zero x\n\n" ++
+      "theorem callerUnused (x : Nat) : x + 0 = x := unusedAlias x (x + 1) rfl\n\n" ++
+      "theorem usedAlias (x : Nat) (v : Nat) (hv : v = x + 1) : v + 1 = x + 2 := by\n" ++
+      "  rw [hv]\n\n" ++
+      "theorem callerUsed (x : Nat) : (x + 1) + 1 = x + 2 := usedAlias x (x + 1) rfl\n\n" ++
+      "theorem indexedInd (n : Nat) (v : Nat) (hv : v = n + 0) : v = n := by\n" ++
+      "  cases v with\n" ++
+      "  | zero => exact hv\n" ++
+      "  | succ k => exact hv\n"
+    let aliasBytes ←
+      match SourceBytes.parse aliasSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let aliasProt : List AspergillusV2.Certificate.ProtectedRoot :=
+      [{ name := `callerUnused, reason := .exportedTargetApi },
+       { name := `callerUsed, reason := .exportedTargetApi }]
+    let (aliasOut1, aliasRes1, aliasElab1) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyAliasCleanup env "Alias.lean" aliasBytes aliasProt with
+      | .ok r => pure r
+      | .error e => return .error s!"applyAliasCleanup failed: {e}"
+    let some aliasStr1 := String.fromUTF8? aliasOut1.raw
+      | return .error "alias output invalid UTF-8"
+    if !aliasElab1.isAccepted then
+      return .error s!"alias output failed elaboration: {repr aliasElab1.errors}\n{aliasStr1}"
+    if hasSub aliasStr1 "Eq.ndrec" || hasSub aliasStr1 "Eq.rec" || hasSub aliasStr1 "(fun v hv" then
+      return .error s!"alias cleanup emitted forbidden rebinding adapter:\n{aliasStr1}"
+    if hasSub aliasStr1 "(hv : v = x + 1)" then
+      return .error s!"alias hypothesis binder remained on unusedAlias/usedAlias:\n{aliasStr1}"
+    if !hasSub aliasStr1 "cases v with" || !hasSub aliasStr1 "(hv : v = n + 0)" then
+      return .error s!"genuine v-indexed induction did not fail closed untouched:\n{aliasStr1}"
+    if !aliasRes1.any (fun r => r.outcome == .deleteUnused) ||
+        !aliasRes1.any (fun r => r.outcome == .substituteUsed) ||
+        !aliasRes1.any (fun r => r.outcome == .failClosedIndexedInduction) then
+      return .error s!"expected deleteUnused, substituteUsed, and failClosedIndexedInduction outcomes, got {repr (aliasRes1.map (·.outcome))}"
+    -- Verify via real compiled .olean + `ProofQuality.aliasHypothesisViolations` that
+    -- unusedAlias and usedAlias dropped to 0 aliasHypothesis violations!
+    let oleanDir := dir / "alias-oleans"
+    IO.FS.createDirAll oleanDir
+    let _ ←
+      match ← compileLeanFiles ops oleanDir [("AliasBefore", aliasSrc), ("AliasAfter", aliasStr1)] with
+      | .ok s => pure s
+      | .error e => return .error s!"alias olean compile failed: {e}"
+    let (pqBeforeEnv, pqAfterEnv) ← searchPathMutex.atomically do
+      let prev ← Lean.searchPathRef.get
+      try
+        Lean.searchPathRef.set [oleanDir, sysroot / "lib" / "lean"]
+        let b ← Lean.importModules #[{ module := `AliasBefore }] {} (loadExts := false)
+        let a ← Lean.importModules #[{ module := `AliasAfter }] {} (loadExts := false)
+        pure (b, a)
+      finally
+        Lean.searchPathRef.set prev
+    let beforeAliasViols := AspergillusV2.ProofQuality.aliasHypothesisViolations pqBeforeEnv
+      [NonEmptyText.ofLiteral "AliasBefore"]
+    let afterAliasViols := AspergillusV2.ProofQuality.aliasHypothesisViolations pqAfterEnv
+      [NonEmptyText.ofLiteral "AliasAfter"]
+    if beforeAliasViols.length < 3 then
+      return .error s!"expected ≥ 3 aliasHypothesis violations before cleanup, got {beforeAliasViols.length}: {repr beforeAliasViols}"
+    let afterNonIndexed := afterAliasViols.filter (fun v => v.target.raw != "indexedInd")
+    if !afterNonIndexed.isEmpty then
+      return .error s!"aliasHypothesis violations persisted after cleanup: {repr afterNonIndexed}"
+    -- Determinism & fixpoint idempotence.
+    let (aliasOut2, _, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyAliasCleanup env "Alias.lean" aliasBytes aliasProt with
+      | .ok r => pure r
+      | .error e => return .error s!"alias 2nd run failed: {e}"
+    if aliasOut2 != aliasOut1 then
+      return .error "alias cleanup was not deterministic"
+    let (aliasFix, _, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyAliasCleanup env "Alias.lean" aliasOut1 aliasProt with
+      | .ok r => pure r
+      | .error e => return .error s!"alias idempotence run failed: {e}"
+    if aliasFix != aliasOut1 then
+      return .error s!"alias cleanup was not idempotent:\n--- first ---\n{aliasStr1}\n--- second ---\n{String.fromUTF8? aliasFix.raw}"
+
+    -- 3. rawScalarIfChain 3-branch literal if-ladder lowered to match.
+    let ifSrc :=
+      "def dispatchCode (x : Nat) : Nat :=\n" ++
+      "  if x == 0 then 10\n" ++
+      "  else if x == 1 then 20\n" ++
+      "  else if x == 2 then 30\n" ++
+      "  else 40\n"
+    let ifBytes ←
+      match SourceBytes.parse ifSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let (ifOut1, ifCands1, ifElab1) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyScalarIfChainLowering env "IfChain.lean" ifBytes [] with
+      | .ok r => pure r
+      | .error e => return .error s!"applyScalarIfChainLowering failed: {e}"
+    let some ifStr1 := String.fromUTF8? ifOut1.raw
+      | return .error "if-chain output invalid UTF-8"
+    if !ifElab1.isAccepted then
+      return .error s!"lowered match failed elaboration: {repr ifElab1.errors}\n{ifStr1}"
+    if ifCands1.length != 1 then
+      return .error s!"expected 1 lowered scalar if-chain, got {ifCands1.length}"
+    if !hasSub ifStr1 "match x with" || !hasSub ifStr1 "| 0 => 10" ||
+        !hasSub ifStr1 "| 1 => 20" || !hasSub ifStr1 "| 2 => 30" || !hasSub ifStr1 "| _ => 40" then
+      return .error s!"lowered match missing expected arms:\n{ifStr1}"
+    -- Determinism & fixpoint idempotence.
+    let (ifOut2, _, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyScalarIfChainLowering env "IfChain.lean" ifBytes [] with
+      | .ok r => pure r
+      | .error e => return .error s!"if-chain 2nd run failed: {e}"
+    if ifOut2 != ifOut1 then
+      return .error "if-chain lowering was not deterministic"
+    let (ifFix, ifFixCands, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyScalarIfChainLowering env "IfChain.lean" ifOut1 [] with
+      | .ok r => pure r
+      | .error e => return .error s!"if-chain idempotence run failed: {e}"
+    if ifFix != ifOut1 || !ifFixCands.isEmpty then
+      return .error "if-chain lowering was not idempotent at fixpoint"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+private def runTemperHoistE2E (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dir := scratch / s!"temper-hoist-e2e-{nonce}"
+  IO.FS.createDirAll dir
+  try
+    let sysroot ← Lean.findSysroot
+    let env ← searchPathMutex.atomically do
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers
+          [sysroot / "lib" / "lean"] #[{ module := `Init }] with
+      | .ok e => pure e
+      | .error err => throw (IO.userError s!"preloadEnvWithParsers failed: {err}")
+
+    let cloneSrc :=
+      "def evalSpineAlpha (n : Nat) : Nat :=\n" ++
+      "  (((n + 1) * 2 + (n + 3)) * 4 + (n + 5)) + 10\n\n" ++
+      "def evalSpineBeta (n : Nat) : Nat :=\n" ++
+      "  (((n + 1) * 2 + (n + 3)) * 4 + (n + 5)) + 20\n\n" ++
+      "def evalSpineGamma (n : Nat) : Nat :=\n" ++
+      "  (((n + 1) * 2 + (n + 3)) * 4 + (n + 5)) + 30\n"
+    let cloneBytes ←
+      match SourceBytes.parse cloneSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let modNm := NonEmptyText.ofLiteral "HoistFixture"
+    let protRoots : List AspergillusV2.Certificate.ProtectedRoot :=
+      [{ name := `evalSpineAlpha, reason := .exportedTargetApi },
+       { name := `evalSpineBeta, reason := .exportedTargetApi },
+       { name := `evalSpineGamma, reason := .exportedTargetApi }]
+    let (hoistOut1, hoistRep1, hoistElab1) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env modNm "HoistFixture.lean" cloneBytes protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"applyHoistPass failed: {e}"
+    let some hoistStr1 := String.fromUTF8? hoistOut1.raw
+      | return .error "hoist output invalid UTF-8"
+    if !hoistElab1.isAccepted then
+      return .error s!"hoist output failed elaboration: {repr hoistElab1.errors}\n{hoistStr1}"
+    let some plan := hoistRep1.accepted.head?
+      | return .error s!"expected ≥ 1 accepted hoist plan, got none (collisions={repr hoistRep1.skippedCollisions}, noStem={hoistRep1.skippedNoStem.val}, nonShrink={hoistRep1.skippedNonShrinking.val}, overlap={hoistRep1.skippedOverlap.val})"
+    if plan.hoistedName.raw != "evalSpine" then
+      return .error s!"expected clean stem name 'evalSpine', got '{plan.hoistedName.raw}'"
+    if AspergillusV2.Temper.Hoist.hasTrailingNumericSuffix plan.hoistedName.raw then
+      return .error s!"hoisted name carries forbidden numeric suffix: '{plan.hoistedName.raw}'"
+    if !hasSub hoistStr1 "private def evalSpine" then
+      return .error s!"missing hoisted private def:\n{hoistStr1}"
+    if !hasSub hoistStr1 "@[simp] private theorem evalSpine_eq" then
+      return .error s!"missing @[simp] unfolding lemma:\n{hoistStr1}"
+    if !hasSub hoistStr1 "evalSpine n 10" || !hasSub hoistStr1 "evalSpine n 20" || !hasSub hoistStr1 "evalSpine n 30" then
+      return .error s!"clone bodies did not delegate to evalSpine:\n{hoistStr1}"
+    if !(plan.after.dagNodes.val < plan.before.dagNodes.val) ||
+        !(plan.after.cstNodes.val < plan.before.cstNodes.val) then
+      return .error s!"expected strict DAG & CST shrink, got before=({plan.before.dagNodes.val},{plan.before.cstNodes.val}) after=({plan.after.dagNodes.val},{plan.after.cstNodes.val})"
+
+    -- Determinism & fixpoint idempotence.
+    let (hoistOut2, _, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env modNm "HoistFixture.lean" cloneBytes protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"hoist 2nd run failed: {e}"
+    if hoistOut2 != hoistOut1 then
+      return .error "hoist pass was not deterministic"
+    let (hoistFix, hoistFixRep, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env modNm "HoistFixture.lean" hoistOut1 protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"hoist idempotence run failed: {e}"
+    if hoistFix != hoistOut1 || !hoistFixRep.accepted.isEmpty then
+      return .error s!"hoist pass was not idempotent at fixpoint (accepted={hoistFixRep.accepted.length})"
+
+    -- Name collision refusal (must skip cleanly instead of emitting `evalSpine_1`).
+    let (colOut, colRep, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env modNm "HoistFixture.lean"
+          cloneBytes protRoots [] ["evalSpine"] with
+      | .ok r => pure r
+      | .error e => return .error s!"hoist collision run failed: {e}"
+    if !colRep.accepted.isEmpty || colOut != cloneBytes then
+      return .error s!"hoist collision did not skip cleanly:\n{String.fromUTF8? colOut.raw}"
+    if !colRep.skippedCollisions.any (fun c => c.raw == "evalSpine") then
+      return .error s!"expected 'evalSpine' in skippedCollisions, got {repr colRep.skippedCollisions}"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -4472,6 +4739,10 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runCertificateE2E ops searchPathMutex scratch),
     ("temper-ops / SyntaxPatch disjoint splicing, comment preservation, Lean.PrettyPrinter reprint, in-process Elab/InfoTree/heartbeats/replay",
       runTemperOpsE2E ops searchPathMutex scratch),
+    ("temper-local / reexport deletion (protected preserved), alias elimination (zero Eq.ndrec, indexed fail-closed), scalar if-chain match lowering, determinism & idempotence",
+      runTemperLocalE2E ops searchPathMutex scratch),
+    ("temper-hoist / Channel A stem hoisting, @[simp] lemma, strict DAG+CST shrink, collision skip, determinism & idempotence",
+      runTemperHoistE2E searchPathMutex scratch),
     ("temper-bundle-shrink / Temper.Naming, Temper.Bundle, Temper.ShrinkProof, negative controls (DAG/heartbeat/axiom), determinism & idempotence",
       runTemperBundleShrinkE2E ops searchPathMutex scratch)]
   let maxWorkers ← resolveMaxWorkers
