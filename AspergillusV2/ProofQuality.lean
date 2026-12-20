@@ -37,6 +37,11 @@ open AspergillusV2.TypeDoctrine
 private def mkViolation (tag : ViolationTag) (nm : Name) (detail : String) : ViolationKind :=
   mkViol tag (userName nm).toString detail
 
+private def mkAliasViolation (nm : Name) (detail : String) : ViolationKind :=
+  ViolationKind.aliasHypothesis
+    (NonEmptyText.ofOr "<target>:" (userName nm).toString)
+    (NonEmptyText.ofOr "violation: " detail)
+
 /-- Shared declaration identity header (name and defining module). -/
 private structure DeclHeader where
   name   : Name
@@ -489,6 +494,109 @@ private def missingApiViolations (env : Environment) (ds : List Candidate) : Lis
           s!"{relevantThms.length} theorems over recursive/matching definitions but zero `@[simp]`/`@[grind]` lemmas (build a small equational API)")
       else none
 
+/-! ### Class 8: `aliasHypothesis` (`docs/phase-1-plan.md`, `lean-temper/docs/design.md` §5.1–5.2 & §9) -/
+
+/-- True iff `e` (unwrapping `mdata`) is an application of `Eq.refl` or `rfl`. -/
+private def isReflExpr (e : Expr) : Bool :=
+  match (peelMData e).getAppFn with
+  | .const nm _ => nm == ``Eq.refl || nm == ``rfl
+  | _           => false
+
+/-- If `dom` at binder depth `k` has the shape `Eq _ lhs rhs` where one side is a bound variable
+    `.bvar i` (`i < k`) and that variable does not occur free in the other side, return its
+    0-based binder index `k - 1 - i` from the outermost binder. -/
+private def aliasBinderIndex? (k : Nat) (dom : Expr) : Option Nat :=
+  match appArgsOf ``Eq (peelMData dom) with
+  | some [_, lhs, rhs] =>
+    match peelMData lhs, peelMData rhs with
+    | .bvar i, rhs' =>
+      if i < k && !rhs'.hasLooseBVar i then some (k - 1 - i) else none
+    | lhs', .bvar i =>
+      if i < k && !lhs'.hasLooseBVar i then some (k - 1 - i) else none
+    | _, _ => none
+  | _ => none
+
+/-- Signature alias binders in `ty`: any binder `(v : T)` paired with a later equality hypothesis
+    `(hv : v = rhs)` or `(hv : rhs = v)` where `v` does not occur free in `rhs`. -/
+private def signatureAliasBinders (ty : Expr) : List Nat :=
+  let (hyps, _, _) := statementTelescope 0 [] ty
+  hyps.filterMap fun (k, dom) => aliasBinderIndex? k dom
+
+/-- Walk the binders of an immediately beta-redexed lambda against its applied arguments,
+    detecting a lambda-bound alias hypothesis `(hv : v = rhs)` (or `rhs = v`) applied directly
+    to `Eq.refl`/`rfl` where `v` is bound by the same lambda and does not occur free in `rhs`. -/
+private def betaRebindArgs : Expr → List Expr → Nat → Bool
+  | .mdata _ b, args, depth => betaRebindArgs b args depth
+  | .lam _ dom body _, arg :: rest, depth =>
+    (isReflExpr arg && (aliasBinderIndex? depth dom).isSome) ||
+    betaRebindArgs body rest (depth + 1)
+  | _, _, _ => false
+
+/-- True iff `e` is an immediately beta-redexed rebinding lambda `((fun v hv ... => body) rhs rfl)`. -/
+private def isBetaRebindingAdapter (e : Expr) : Bool :=
+  match peelMData e.getAppFn with
+  | .lam .. => betaRebindArgs e.getAppFn e.getAppArgs.toList 0
+  | _       => false
+
+/-- True iff `e` is an `Eq.ndrec`/`Eq.rec` emitted internally by Lean's `split` tactic
+    (macro-scoped motive binder applied to `Eq.refl` of the exact same discriminant, with a
+    `Match.Extension` matcher constant in the motive). -/
+private def isSplitGeneratedEqRec (env : Environment) (e : Expr) : Bool :=
+  match e.getAppArgs.toList with
+  | _ :: a :: .lam nm _ mBody _ :: _ :: b :: _ =>
+    a.eqv b && nm.hasMacroScopes &&
+    mBody.getUsedConstants.any (fun c => (matcherInfoOf env c).isSome)
+  | _ => false
+
+/-- True iff `e` is `Eq.ndrec` or `Eq.rec` applied directly to `Eq.refl`/`rfl` (argument index 5),
+    excluding internal `split`-tactic `Eq.ndrec` scaffolding. -/
+private def isDirectEqRecOnRefl (env : Environment) (e : Expr) : Bool :=
+  match peelMData e.getAppFn with
+  | .const nm _ =>
+    if nm == ``Eq.ndrec || nm == ``Eq.rec then
+      match e.getAppArgs.toList.drop 5 with
+      | h :: _ => isReflExpr h && !isSplitGeneratedEqRec env e
+      | []     => false
+    else false
+  | _ => false
+
+/-- Scan an elaborated proof or definition body structurally (zero fuel) for rebinding adapters:
+    immediately beta-redexed `((fun v hv ... => body) rhs rfl)` or `Eq.ndrec`/`Eq.rec` on `rfl`. -/
+private def findBodyAliasAdapter (env : Environment) : Expr → Option String
+  | e@(.app f a) =>
+    if isBetaRebindingAdapter e then
+      some "body contains beta-redexed rebinding adapter `((fun v hv ... => body) rhs rfl)`"
+    else if isDirectEqRecOnRefl env e then
+      some "body contains `Eq.ndrec`/`Eq.rec` applied directly to `Eq.refl`/`rfl`"
+    else
+      findBodyAliasAdapter env f <|> findBodyAliasAdapter env a
+  | .lam _ d b _ => findBodyAliasAdapter env d <|> findBodyAliasAdapter env b
+  | .forallE _ d b _ => findBodyAliasAdapter env d <|> findBodyAliasAdapter env b
+  | .letE _ t v b _ => findBodyAliasAdapter env t <|> findBodyAliasAdapter env v <|> findBodyAliasAdapter env b
+  | .mdata _ b => findBodyAliasAdapter env b
+  | .proj _ _ b => findBodyAliasAdapter env b
+  | _ => none
+
+private def aliasHypothesisForDecl (env : Environment) (nm : Name) (ci : ConstantInfo) :
+    List ViolationKind :=
+  let pair? := match ci with
+    | .thmInfo tv  => some (tv.type, tv.value)
+    | .defnInfo dv => some (dv.type, dv.value)
+    | _            => none
+  match pair? with
+  | none => []
+  | some (ty, val) =>
+    let sigViol :=
+      match signatureAliasBinders ty with
+      | [] => []
+      | _  =>
+        [mkAliasViolation nm
+          "signature introduces alias binder `(v : T)` with `(hv : v = rhs)` or `(hv : rhs = v)` where `v` is not free in `rhs`"]
+    let bodyViol :=
+      match findBodyAliasAdapter env val with
+      | some detail => [mkAliasViolation nm detail]
+      | none        => []
+    sigViol ++ bodyViol
 /-! ### Entry point -/
 
 private def inspectedCandidates (env : Environment) (pureMods : List NonEmptyText) : List Candidate :=
@@ -502,10 +610,18 @@ private def inspectedCandidates (env : Environment) (pureMods : List NonEmptyTex
     | none => acc
   foldConstants env [] step
 
+/-- Detect signature alias binders and proof-body rebinding adapters across all non-auxiliary
+    `.thmInfo` and `.defnInfo` declarations of `pureMods` in `env` (`loadExts := false`-safe,
+    zero fuel, zero `partial`).
+    Enforces: INV-PROOF-ALIAS-01 -/
+def aliasHypothesisViolations (env : Environment) (pureMods : List NonEmptyText) :
+    List ViolationKind :=
+  (inspectedCandidates env pureMods).flatMap fun d => aliasHypothesisForDecl env d.name d.info
+
 private def violationLess (a b : ViolationKind) : Bool :=
   a.target.raw < b.target.raw || (a.target.raw == b.target.raw && a.tag.code < b.tag.code)
 
-/-- Run all six software-proof quality detectors over the declarations of `pureMods` in `env`
+/-- Run all seven software-proof quality detectors over the declarations of `pureMods` in `env`
     (duplicate theorem statements are enforced all-scope by `AspergillusV2.Dedupe`).
     Output is sorted by target then tag, so results are deterministic. -/
 def checkProofQuality (env : Environment) (pureMods : List NonEmptyText) : List ViolationKind :=
@@ -513,7 +629,8 @@ def checkProofQuality (env : Environment) (pureMods : List NonEmptyText) : List 
   let perDecl := ds.flatMap fun d =>
     reexportViolations env d ++ trivialCasesViolations env d ++ negationViolations env d ++
     scalarChainViolations env d ++ conjViolations env d ++ bitBlastViolations d
-  let all := perDecl ++ missingApiViolations env ds
+  let all := perDecl ++ missingApiViolations env ds ++
+    aliasHypothesisViolations env pureMods
   (all.toArray.qsort violationLess).toList
 
 end AspergillusV2.ProofQuality

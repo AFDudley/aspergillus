@@ -946,14 +946,6 @@ theorem estimatedSavings_pos {occ nodes : Nat} (hOcc : 2 ≤ occ) (hNodes : 0 < 
   unfold estimatedSavingsCalc
   exact Nat.mul_pos (by omega) hNodes
 
-/-- `analyzeEnvironmentComplexity` is purely deterministic: equal inputs produce identical reports. -/
-theorem analyzeEnvironmentComplexity_deterministic
-    (env1 env2 : Environment) (mods1 mods2 : List Name) (min1 min2 max1 max2 : Nat)
-    (hEnv : env1 = env2) (hMods : mods1 = mods2) (hMin : min1 = min2) (hMax : max1 = max2) :
-    analyzeEnvironmentComplexity env1 mods1 min1 max1 =
-      analyzeEnvironmentComplexity env2 mods2 min2 max2 := by
-  subst hEnv hMods hMin hMax; rfl
-
 /-- Returned abstraction opportunities are bounded by `maxOpportunities`. -/
 theorem analyzeEnvironmentComplexity_opportunities_le
     (env : Environment) (targetModules : List Name) (minSubtreeNodes maxOpportunities : Nat) :
@@ -961,14 +953,6 @@ theorem analyzeEnvironmentComplexity_opportunities_le
       maxOpportunities := by
   unfold analyzeEnvironmentComplexity
   exact List.length_take_le _ _
-
-/-- `analyzeStructFieldBundles` is purely deterministic: equal inputs produce identical opportunities. -/
-theorem analyzeStructFieldBundles_deterministic
-    (env1 env2 : Environment) (mods1 mods2 : List Name) (min1 min2 max1 max2 : Nat)
-    (hEnv : env1 = env2) (hMods : mods1 = mods2) (hMin : min1 = min2) (hMax : max1 = max2) :
-    analyzeStructFieldBundles env1 mods1 min1 max1 =
-      analyzeStructFieldBundles env2 mods2 min2 max2 := by
-  subst hEnv hMods hMin hMax; rfl
 
 /-- Returned struct field-bundle opportunities are bounded by `maxOpportunities`. -/
 theorem analyzeStructFieldBundles_bounded

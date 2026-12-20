@@ -92,7 +92,12 @@ Contraction, and `ExprCompression` invariants end-to-end through the compiled
 - **INV-TEST-04** (`machine-clause`, rung: `Check`, Adversarial Duals):
   Slice 0 closes with mechanical sabotage verification plus fresh independent adversarial red-teaming (Safety Red Team + Size Red Team) producing zero executable bypasses against the real compiled binary.
 
-## 7. Domain Assumptions (`D` — External Boundaries)
+## 7. Proof Quality (`docs/phase-1-plan.md`)
+
+- **INV-PROOF-ALIAS-01** (`machine-clause`, rung: `Check`):
+  No non-auxiliary theorem or definition in pure modules carries a signature alias binder `(v : T)` paired with `(hv : v = rhs)` or `(hv : rhs = v)` where `v` does not occur free in `rhs`, nor a proof-body rebinding adapter (`((fun v hv ... => body) rhs rfl)` or `Eq.ndrec`/`Eq.rec` applied directly to `Eq.refl`/`rfl`).
+
+## 8. Domain Assumptions (`D` — External Boundaries)
 
 - **DA-GIT-01** (`domain-assumption`, boundary: `Git`):
   `git ls-files` accurately enumerates tracked and non-ignored `.lean` files in a repository when `GIT_*` redirection vars are scrubbed.

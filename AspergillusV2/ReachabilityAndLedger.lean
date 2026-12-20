@@ -541,27 +541,6 @@ def checkInvariantLedgerCoverage
     (tag : TypeDoctrine.ViolationTag) (f : LedgerFinding) :
     (f.toViolationWithTag tag).tag = tag := rfl
 
-/-- `checkMainReachability` is purely deterministic: equal inputs produce identical findings. -/
-theorem checkMainReachability_deterministic
-    (env1 env2 : Environment) (snap1 snap2 : BuildGraphSnapshot)
-    (bg1 bg2 : BuildGraphReport) (anc1 anc2 : List Name)
-    (hEnv : env1 = env2) (hSnap : snap1 = snap2) (hBg : bg1 = bg2) (hAnc : anc1 = anc2) :
-    checkMainReachability env1 snap1 bg1 anc1 = checkMainReachability env2 snap2 bg2 anc2 := by
-  subst hEnv hSnap hBg hAnc; rfl
-
-/-- `parseInvariantsMdMachineClauses` is purely deterministic: equal inputs produce identical lists. -/
-theorem parseInvariantsMdMachineClauses_deterministic
-    (md1 md2 : NonEmptyText) (hMd : md1 = md2) :
-    parseInvariantsMdMachineClauses md1 = parseInvariantsMdMachineClauses md2 := by
-  subst hMd; rfl
-
-/-- `checkInvariantLedgerCoverage` is purely deterministic: equal inputs produce identical findings. -/
-theorem checkInvariantLedgerCoverage_deterministic
-    (env1 env2 : Environment) (mods1 mods2 : List NonEmptyText) (md1 md2 : NonEmptyText)
-    (hEnv : env1 = env2) (hMods : mods1 = mods2) (hMd : md1 = md2) :
-    checkInvariantLedgerCoverage env1 mods1 md1 = checkInvariantLedgerCoverage env2 mods2 md2 := by
-  subst hEnv hMods hMd; rfl
-
 /-- Whenever `invariantsMd` declares at least one `machine-clause` and `prodModules` contains no
     `/-- Enforces: ... -/` bindings, `checkInvariantLedgerCoverage` is guaranteed non-empty
     (fail-closed coverage enforcement for `INV-SPEC-04`). -/

@@ -78,6 +78,7 @@ inductive ViolationTag where
   -- Canonical `DedupeIR` exact α/μ & Di Cosmo type-iso clone gates (`AspergillusV2.Dedupe`).
   | duplicateDefinition
   | duplicateTheoremStatement
+  | aliasHypothesis
   -- Metaprogramming, source-budget, and surface-anchoring doctrine classes.
   | stringSplicedCodegen
   | budgetOverrideInSource
@@ -124,6 +125,7 @@ def code : ViolationTag → String
   | .manualBitBlastOrMissingSimpApi  => "manualBitBlastOrMissingSimpApi"
   | .duplicateDefinition             => "duplicateDefinition"
   | .duplicateTheoremStatement       => "duplicateTheoremStatement"
+  | .aliasHypothesis                 => "aliasHypothesis"
   | .stringSplicedCodegen            => "stringSplicedCodegen"
   | .budgetOverrideInSource          => "budgetOverrideInSource"
   | .unanchoredEmitter               => "unanchoredEmitter"
@@ -163,6 +165,7 @@ def all : List ViolationTag := [
   .manualBitBlastOrMissingSimpApi,
   .duplicateDefinition,
   .duplicateTheoremStatement,
+  .aliasHypothesis,
   .stringSplicedCodegen,
   .budgetOverrideInSource,
   .unanchoredEmitter,
@@ -201,6 +204,9 @@ namespace ViolationKind
 
 def shellBypassesRegion (declName : NonEmptyText) (detail : NonEmptyText) : ViolationKind :=
   { tag := .shellBypassesRegion, target := declName, detail := detail }
+
+def aliasHypothesis (declName : NonEmptyText) (detail : NonEmptyText) : ViolationKind :=
+  { tag := .aliasHypothesis, target := declName, detail := detail }
 
 def render (v : ViolationKind) : String :=
   s!"[{v.tag.code}] {v.target.raw}: {v.detail.raw}"
@@ -864,19 +870,18 @@ private theorem isNamedLib_eq_false {pkg : PackageName} {l : LibTargetSnapshot}
   | unnamed => rfl
   | named s => exact nonEmptyText_beq_eq_false (fun hEq => h (by rw [hEq]))
 
-private theorem mem_checkRoleExists {label : String} {libNames : List String} {pkg : PackageName}
-    {nm : NonEmptyText} (hPkg : pkg = .named nm) (hMissing : nm.raw ∉ libNames) :
+private theorem mem_checkRoleExists {label : String} {libNames : List String}
+    {nm : NonEmptyText} (hMissing : nm.raw ∉ libNames) :
     mkViol .invalidBuildGraph "lakefile.toml"
         s!"[exophial].{label} '{nm.raw}' is not a declared [[lean_lib]]" ∈
-      checkRoleExists label libNames pkg := by
-  simp [checkRoleExists, hPkg, hMissing]
+      checkRoleExists label libNames (.named nm) := by
+  simp [checkRoleExists, hMissing]
 
-private theorem mem_checkRoleDisjoint {lblA lblB : String} {a b : PackageName} {nm : NonEmptyText}
-    (ha : a = .named nm) (hb : b = .named nm) :
+private theorem mem_checkRoleDisjoint {lblA lblB : String} {nm : NonEmptyText} :
     mkViol .invalidBuildGraph "lakefile.toml"
         s!"[exophial].{lblA} and {lblB} cannot both be '{nm.raw}'" ∈
-      checkRoleDisjoint lblA lblB a b := by
-  simp [checkRoleDisjoint, ha, hb, nonEmptyText_beq_self]
+      checkRoleDisjoint lblA lblB (.named nm) (.named nm) := by
+  simp [checkRoleDisjoint, nonEmptyText_beq_self]
 
 private theorem mem_checkBuildGraphSnapshot_of_role {snap : BuildGraphSnapshot} {v : ViolationKind}
     (hv : v ∈ checkRoleConsistency snap
@@ -911,8 +916,8 @@ theorem checkBuildGraphSnapshot_unknown_metaLib (snap : BuildGraphSnapshot) (nm 
     exact hMissing
   refine ⟨_, mem_checkBuildGraphSnapshot_of_role (by
     unfold checkRoleConsistency
-    simp only [List.mem_append]
-    exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr (mem_checkRoleExists hMeta hNotMem)))))))))))), rfl⟩
+    simp only [List.mem_append, hMeta]
+    exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr (mem_checkRoleExists hNotMem)))))))))))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` whose `[exophial].testLib` names an undeclared library
     produces an `.invalidBuildGraph` violation. -/
@@ -925,8 +930,8 @@ theorem checkBuildGraphSnapshot_unknown_testLib (snap : BuildGraphSnapshot) (nm 
     exact hMissing
   refine ⟨_, mem_checkBuildGraphSnapshot_of_role (by
     unfold checkRoleConsistency
-    simp only [List.mem_append]
-    exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr (mem_checkRoleExists hTest hNotMem))))))))))), rfl⟩
+    simp only [List.mem_append, hTest]
+    exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr (mem_checkRoleExists hNotMem))))))))))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` where `[exophial].metaLib` collides with `[exophial].shellLib`
     produces an `.invalidBuildGraph` violation. -/
@@ -935,8 +940,8 @@ theorem checkBuildGraphSnapshot_metaLib_eq_shellLib (snap : BuildGraphSnapshot) 
     ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph :=
   ⟨_, mem_checkBuildGraphSnapshot_of_role (by
     unfold checkRoleConsistency
-    simp only [List.mem_append]
-    exact .inl (.inl (.inl (.inl (.inl (.inr (mem_checkRoleDisjoint hMeta hShell))))))), rfl⟩
+    simp only [List.mem_append, hMeta, hShell]
+    exact .inl (.inl (.inl (.inl (.inl (.inr mem_checkRoleDisjoint)))))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` where `[exophial].testLib` collides with `[exophial].metaLib`
     produces an `.invalidBuildGraph` violation. -/
@@ -945,8 +950,8 @@ theorem checkBuildGraphSnapshot_testLib_eq_metaLib (snap : BuildGraphSnapshot) (
     ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph :=
   ⟨_, mem_checkBuildGraphSnapshot_of_role (by
     unfold checkRoleConsistency
-    simp only [List.mem_append]
-    exact .inl (.inl (.inl (.inl (.inr (mem_checkRoleDisjoint hMeta hTest)))))), rfl⟩
+    simp only [List.mem_append, hMeta, hTest]
+    exact .inl (.inl (.inl (.inl (.inr mem_checkRoleDisjoint))))), rfl⟩
 
 /-- Every `BuildGraphSnapshot` where `[exophial].testLib` collides with `testDriver`
     produces an `.invalidBuildGraph` violation. -/
@@ -955,8 +960,8 @@ theorem checkBuildGraphSnapshot_testLib_eq_testDriver (snap : BuildGraphSnapshot
     ∃ v ∈ checkBuildGraphSnapshot snap, v.tag = .invalidBuildGraph :=
   ⟨_, mem_checkBuildGraphSnapshot_of_role (by
     unfold checkRoleConsistency
-    simp only [List.mem_append]
-    exact .inl (.inr (mem_checkRoleDisjoint hTest hTd))), rfl⟩
+    simp only [List.mem_append, hTest, hTd]
+    exact .inl (.inr mem_checkRoleDisjoint)), rfl⟩
 
 /-- Every `BuildGraphSnapshot` where a `metaLib` root overlaps any other library's root
     produces an `.invalidBuildGraph` violation. -/

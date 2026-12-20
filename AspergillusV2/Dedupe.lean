@@ -1810,16 +1810,6 @@ def checkDedupe
 @[simp] theorem thmCloneGroupToViolation_tag (g : ExactTheoremCloneGroup) :
     (thmCloneGroupToViolation g).tag = .duplicateTheoremStatement := rfl
 
-/-- `analyzeDedupe` is purely deterministic: equal inputs produce identical reports. -/
-theorem analyzeDedupe_deterministic
-    (env1 env2 : Environment) (mods1 mods2 : List NonEmptyText)
-    (sub1 sub2 : Std.HashSet Name) (minD1 minD2 minB1 minB2 maxB1 maxB2 : Nat)
-    (hEnv : env1 = env2) (hMods : mods1 = mods2) (hSub : sub1 = sub2)
-    (hMinD : minD1 = minD2) (hMinB : minB1 = minB2) (hMaxB : maxB1 = maxB2) :
-    analyzeDedupe env1 mods1 sub1 minD1 minB1 maxB1 =
-      analyzeDedupe env2 mods2 sub2 minD2 minB2 maxB2 := by
-  subst hEnv hMods hSub hMinD hMinB hMaxB; rfl
-
 /-- Channel C1 `proofBloatHotspots` output is strictly bounded by `maxProofBloatHotspots`. -/
 theorem analyzeDedupe_proofBloat_bounded
     (env : Environment) (targetModules : List NonEmptyText)
@@ -1858,13 +1848,5 @@ theorem reportToBlockingViolations_eq_nil_iff (rep : DedupeReport) :
     reportToBlockingViolations rep = [] ↔
       rep.exactDefClones = [] ∧ rep.exactTheoremClones = [] := by
   simp [reportToBlockingViolations]
-
-/-- `checkDedupe` is purely deterministic: equal inputs produce identical violation lists. -/
-theorem checkDedupe_deterministic
-    (env1 env2 : Environment) (mods1 mods2 : List NonEmptyText)
-    (pq1 pq2 : List ViolationKind)
-    (hEnv : env1 = env2) (hMods : mods1 = mods2) (hPq : pq1 = pq2) :
-    checkDedupe env1 mods1 pq1 = checkDedupe env2 mods2 pq2 := by
-  subst hEnv hMods hPq; rfl
 
 end AspergillusV2.Dedupe

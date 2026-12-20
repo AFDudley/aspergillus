@@ -154,9 +154,14 @@ private def ghostModuleProbe : IO (List ViolationKind) := do
     1. direct and transitive `sorryAx` (inherited through an imported non-sysroot module) are
        caught by `checkEnvironment` / `checkReachableAxiomsBatch`, and
     2. `sorryAx` in a shell/exe def is caught by `checkProdSafety`. -/
+private def testTmpRoot : IO System.FilePath := do
+  match ← IO.getEnv "TMPDIR" with
+  | some d => return if d.isEmpty then "/tmp" else System.FilePath.mk d
+  | none   => return "/tmp"
+
 private def sorryOleanProbe (ops : HarnessOps) : IO (List ViolationKind) := do
   let nonce ← IO.monoNanosNow
-  let dir : System.FilePath := s!"/tmp/aspergillus-sorry-probe-{nonce}"
+  let dir : System.FilePath := (← testTmpRoot) / s!"aspergillus-sorry-probe-{nonce}"
   IO.FS.createDirAll dir
   try
     let files : List (String × String) := [
@@ -991,6 +996,31 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
         factsModule "" "recursive module with five theorems and no simp/grind lemma",
         factsModule "\n@[simp] def simpDef : Nat := 1\n" "recursive module with five theorems whose only @[simp] is on a def",
         factsModule "\nattribute [simp] Nat.add_comm\n" "recursive module with five theorems whose only simp is `attribute [simp]` of a foreign theorem" ]⟩
+  | .aliasHypothesis => .binary ⟨
+      patch "signature alias binder (v : T) (hv : v = rhs)"
+        (.append domainFile
+          "\ntheorem sigAliasLeft (x v : Nat) (_hv : v = x + 1) : v = x + 1 := _hv\n"),
+      [ patch "symmetric signature alias binder (v : T) (hv : rhs = v)"
+          (.append domainFile
+            "\ntheorem sigAliasRight (x v : Nat) (_hv : x + 1 = v) : x + 1 = v := _hv\n"),
+        patch "signature alias across intervening binder (de Bruijn shift)"
+          (.append domainFile
+            "\ntheorem sigAliasShifted (x v k : Nat) (_hv : v = x + 1) : v + k = x + 1 + k := by omega\n"),
+        patch "signature alias on non-Nat type (Color)"
+          (.append domainFile
+            "\ntheorem sigAliasColor (c v : FixtureDomain.Color) (_hv : v = c.next) : v = c.next := _hv\n"),
+        patch "definition signature alias binder (v : T) (hv : v = rhs)"
+          (.append domainFile
+            "\ndef defSigAlias (x v : Nat) (_hv : v = x + 1) : Nat := v\n"),
+        patch "proof-body beta-redexed rebinding lambda ((fun v hv => body) rhs rfl)"
+          (.append domainFile
+            "\ntheorem bodyBetaRebind (x : Nat) : x + 0 = x :=\n  (fun (v : Nat) (_hv : v = x + 0) => show v = x by omega) (x + 0) rfl\n"),
+        patch "proof-body Eq.ndrec applied directly to rfl"
+          (.append domainFile
+            "\ntheorem bodyNdrecRefl (a : Nat) (p : a = a) : a = a :=\n  Eq.ndrec (motive := fun x => x = a) p (rfl : a = a)\n"),
+        patch "proof-body Eq.rec applied directly to Eq.refl"
+          (.append domainFile
+            "\ntheorem bodyEqRecRefl (a : Nat) (p : a = a) : a = a :=\n  Eq.rec (motive := fun x _ => x = a) p (Eq.refl a)\n") ]⟩
   | .stringSplicedCodegen => .binary ⟨
       patch "string-spliced runParserCategory + elabCommand in production exe"
         (.prepend mainFile "import Lean\n")
@@ -1351,6 +1381,16 @@ private def idiomEdits : List FileEdit := [
     "  def mutTwoA : Nat → Nat | 0 => 9 | n + 1 => mutTwoB n + 3\n" ++
     "  def mutTwoB : Nat → Nat | 0 => 0 | n + 1 => mutTwoA n + 2\n" ++
     "end\n\n" ++
+    "theorem generalizeCasesClean (c : FixtureDomain.Color) : c.next.next.next = c.next := by\n" ++
+    "  generalize h : c.next = y\n" ++
+    "  cases y <;> cases c <;> simp [FixtureDomain.Color.next] at h ⊢\n\n" ++
+    "theorem generalizeIndClean (f : Nat → Nat) (n : Nat) : f n = f n := by\n" ++
+    "  generalize _h : f n = y\n" ++
+    "  induction y with\n" ++
+    "  | zero => rfl\n" ++
+    "  | succ _ _ih => rfl\n\n" ++
+    "theorem nonAliasEqHypClean (f g : Nat → Nat) (x : Nat) (h : f x = g x) : g x = f x := h.symm\n\n" ++
+    "theorem selfDepEqHypClean (f : Nat → Nat) (x : Nat) (h : x = f x) : f x = x := h.symm\n\n" ++
     "end FixtureIdioms\n\n" ++
     "/-- Last command of the file: infix operators and tactics are unknown to the `loadExts := false` parser. -/\n" ++
     "theorem lastLe (a b : Nat) (h : a ≤ b) : a ≤ b + 1 := by omega\n"),
@@ -2631,22 +2671,17 @@ def decodeSignal (bs : ByteArray) : Except NonEmptyText Signal :=
   else
     .error (NonEmptyText.ofLiteral "signal must be 1 byte")
 
-private theorem byteArray_eq_singleton_of_getD (bs : ByteArray) (b : UInt8)
-    (hsz : bs.size = 1) (h0 : bs.data.getD 0 99 = b) :
-    ByteArray.mk #[b] = bs := by
+private theorem byteArray_eq_singleton (bs : ByteArray) (hsz : bs.size = 1) :
+    ByteArray.mk #[bs.data.getD 0 99] = bs := by
   cases bs with
   | mk arr =>
     cases arr with
     | mk xs =>
       cases xs with
       | nil => simp [ByteArray.size] at hsz
-      | cons x rest =>
+      | cons _ rest =>
         cases rest with
-        | nil =>
-          have hx : x = b := by
-            simpa [Array.getD] using h0
-          subst hx
-          rfl
+        | nil => simp [Array.getD]
         | cons _ _ => simp [ByteArray.size] at hsz
 
 theorem signal_strictDecoderCert :
@@ -2660,10 +2695,14 @@ theorem signal_strictDecoderCert :
       split at h
       · next heq =>
         cases h
-        exact byteArray_eq_singleton_of_getD bs 0 hsz heq
+        have hs := byteArray_eq_singleton bs hsz
+        rw [heq] at hs
+        exact hs
       · next heq =>
         cases h
-        exact byteArray_eq_singleton_of_getD bs 1 hsz heq
+        have hs := byteArray_eq_singleton bs hsz
+        rw [heq] at hs
+        exact hs
       · cases h
     · cases h
 
@@ -2938,7 +2977,7 @@ def main : IO UInt32 := do
   selfCheck ops failures bin
   cliTour ops failures bin
   let nonce ← IO.monoNanosNow
-  let scratch : System.FilePath := s!"/tmp/aspergillus-v2-test-{nonce}"
+  let scratch : System.FilePath := (← testTmpRoot) / s!"aspergillus-v2-test-{nonce}"
   IO.FS.createDirAll scratch
   let mut poolPassed : Nat := 0
   try
