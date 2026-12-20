@@ -3,6 +3,7 @@ import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
 import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
+import AspergillusV2.Dedupe.AntiUnify
 
 /-!
   Single authoritative Lean 4 deduplication core (`AspergillusV2.Dedupe`).
@@ -44,119 +45,59 @@ open AspergillusV2.Types.Values
 open AspergillusV2.KernelEnv
 open AspergillusV2.TypeDoctrine
 
-/-! ### Section 1: Closed Domain Types (Zero Raw Primitives) -/
+/-! ### Section 1: Closed Domain Types (Re-exported from `AntiUnify` + Engine 1 / Report Types) -/
 
-/-- Strict disjoint channel partition preventing mixed-world ranking starvation by construction. -/
-inductive DedupeChannel where
-  | compDef
-  | theoremSpec
-  | proofBloat
-  | typeLattice
-  | cstBlock
-  deriving Repr, BEq, DecidableEq
-
-namespace DedupeChannel
-
-def all : List DedupeChannel := [
-  .compDef,
-  .theoremSpec,
-  .proofBloat,
-  .typeLattice,
-  .cstBlock
-]
-
-def code : DedupeChannel → NonEmptyText
-  | .compDef     => NonEmptyText.ofLiteral "compDef"
-  | .theoremSpec => NonEmptyText.ofLiteral "theoremSpec"
-  | .proofBloat  => NonEmptyText.ofLiteral "proofBloat"
-  | .typeLattice => NonEmptyText.ofLiteral "typeLattice"
-  | .cstBlock    => NonEmptyText.ofLiteral "cstBlock"
-
-@[simp] theorem mem_all (c : DedupeChannel) : c ∈ all := by
-  cases c <;> simp [all]
-
-theorem all_nodup : all.Nodup := by decide
-
-theorem code_injective (a b : DedupeChannel) (h : a.code = b.code) : a = b := by
-  cases a <;> cases b <;> first | rfl | (exfalso; revert h; decide)
-
-end DedupeChannel
-
-/-- Lowering precision view: `exact` for Engine 1 blocking checks, `parametric` for MDL search. -/
-inductive LoweringMode where
-  | exact
-  | parametric
-  deriving Repr, BEq, DecidableEq
-
-/-- Closed associative-commutative logical connective for Di Cosmo theorem canonicalization. -/
-inductive AcPropOp where
-  | conj
-  | disj
-  deriving Repr, BEq, DecidableEq
-
-/-- Closed symmetric binary proposition head (`Eq`, `Ne`, `Iff`) for deterministic orientation. -/
-inductive SymPropOp where
-  | eq
-  | ne
-  | iff
-  deriving Repr, BEq, DecidableEq
-
-/-- Closed canonical sort tag preserving `Prop` vs `Type` distinction while erasing universes. -/
-inductive IrSortKind where
-  | prop
-  | typeSort
-  deriving Repr, BEq, DecidableEq
-
-/-- Closed canonical literal value (zero raw primitives). -/
-inductive IrLit where
-  | natLit (val : FiniteCount)
-  | strLit (val : NonEmptyText)
-  | emptyStrLit
-  deriving Repr, BEq, DecidableEq
-
-/-- Closed operation tag of a hash-consed `IRNode`. Child references are `FiniteCount` indices
-    into `DedupeIR.nodes`. -/
-inductive IRNodeKind where
-  | bvar (idx : FiniteCount)
-  | fvar (name : Name)
-  | mvar (name : Name)
-  | sort (kind : IrSortKind)
-  | constRef (name : Name)
-  | selfRec (cliqueIdx : FiniteCount)
-  | lit (value : IrLit)
-  | app (fn : FiniteCount) (args : List FiniteCount)
-  | lam (dom : FiniteCount) (body : FiniteCount)
-  | forallE (dom : FiniteCount) (body : FiniteCount)
-  | letE (ty : FiniteCount) (val : FiniteCount) (body : FiniteCount)
-  | proj (structName : Name) (fieldIdx : FiniteCount) (target : FiniteCount)
-  | matchCases (skeleton : FiniteCount) (discrs : List FiniteCount) (alts : List FiniteCount)
-  | interpStr (parts : List FiniteCount)
-  | symProp (op : SymPropOp) (lhs : FiniteCount) (rhs : FiniteCount)
-  | acProp (op : AcPropOp) (operands : List FiniteCount)
-  | erasedProp
-  deriving Repr, BEq, DecidableEq
-
-/-- One hash-consed DAG node in `DedupeIR`, carrying its 64-bit Merkle hash (`FiniteCount`)
-    and exact deduplicated DAG node count (`PosNat`). -/
-structure IRNode where
-  kind       : IRNodeKind
-  merkleHash : FiniteCount
-  dagNodes   : PosNat
-  deriving Repr, BEq, DecidableEq
-
-/-- Canonical hash-consed, DAG-memoized intermediate representation for one declaration. -/
-structure DedupeIR where
-  channel : DedupeChannel
-  mode    : LoweringMode
-  nodes   : Array IRNode
-  root    : FiniteCount
-  deriving Repr, BEq, DecidableEq
-
-/-- One declaration belonging to an exact-clone group. -/
-structure CloneMember where
-  declName   : NonEmptyText
-  moduleName : NonEmptyText
-  deriving Repr, BEq, DecidableEq
+export AspergillusV2.Dedupe.AntiUnify (
+  DedupeChannel
+  LoweringMode
+  AcPropOp
+  SymPropOp
+  IrSortKind
+  IrLit
+  IRNodeKind
+  IRNode
+  DedupeIR
+  CloneMember
+  SelfRecFlag
+  MatchedInductiveTag
+  TargetKind
+  AntiUnifyTarget
+  HoleId
+  HoleSpec
+  HoleBinding
+  SkeletonNodeKind
+  SkeletonNode
+  LggSkeleton
+  CallSiteInstance
+  MdlCluster
+  AntiUnifyReport
+  AntiUnifyPairResult
+  maxHoleArity
+  mix64
+  hashName64
+  hashList64
+  hashIrLit64
+  hashSymOp64
+  hashAcOp64
+  hashSortKind64
+  nodeHashAt
+  nodeDagAt
+  irRootDagNodes
+  antiUnifyPair
+  analyzeNearMissClones
+  renderSkeletonKey
+  skeletonSharedNodes
+  skeletonHoleAppCount
+  computeStitchMdlGain
+  bagJaccardGeOneThird
+  cloneMemberLe
+  IsDagOrdered
+  antiUnify_self_no_holes
+  antiUnify_deterministic
+  mdlCluster_instances_ge_two
+  mdlCluster_holeArity_le
+  mdlCluster_savings_and_shared_pos
+)
 
 /-- Channel A exact α/μ computational definition clone group (blocking `duplicateDefinition`). -/
 structure ExactDefCloneGroup where
@@ -187,12 +128,14 @@ structure ProofBloatHotspot where
   topConstants : List UnfoldedConstAttribution
   deriving Repr, BEq, DecidableEq
 
-/-- Single authoritative Slice-1 deduplication report partitioned cleanly by channel. -/
+/-- Single authoritative deduplication report partitioned cleanly by channel (Engines 1 & 2 +
+    Channel C1 proof-bloat hotspots). -/
 structure DedupeReport where
   scannedCompDefs    : FiniteCount
   scannedTheorems    : FiniteCount
   exactDefClones     : List ExactDefCloneGroup
   exactTheoremClones : List ExactTheoremCloneGroup
+  nearMissClusters   : List MdlCluster
   proofBloatHotspots : List ProofBloatHotspot
   deriving Repr, BEq, DecidableEq
 
@@ -203,45 +146,6 @@ private inductive ArgSlotPolicy where
   | keepExactOnly
   | alwaysErase
   deriving Repr, BEq, DecidableEq
-
-private def mix64 (h v : UInt64) : UInt64 :=
-  (h ^^^ v) * 0x9e3779b97f4a7c15 + 0xbf58476d1ce4e5b9
-
-private def hashName64 : Name → UInt64
-  | .anonymous => 0x517cc1b727220a95
-  | .str p s   => mix64 (mix64 (hashName64 p) 0x11) (hash s)
-  | .num p n   => mix64 (mix64 (hashName64 p) 0x22) n.toUInt64
-
-private def hashList64 (init : UInt64) (xs : List UInt64) : UInt64 :=
-  xs.foldl mix64 init
-
-private def hashIrLit64 : IrLit → UInt64
-  | .natLit v    => mix64 0x101 v.val.toUInt64
-  | .strLit s    => mix64 0x102 (hash s.raw)
-  | .emptyStrLit => 0x103
-
-private def hashSymOp64 : SymPropOp → UInt64
-  | .eq  => 0x201
-  | .ne  => 0x202
-  | .iff => 0x203
-
-private def hashAcOp64 : AcPropOp → UInt64
-  | .conj => 0x301
-  | .disj => 0x302
-
-private def hashSortKind64 : IrSortKind → UInt64
-  | .prop     => 0x401
-  | .typeSort => 0x402
-
-private def nodeHashAt (nodes : Array IRNode) (idx : FiniteCount) : UInt64 :=
-  match nodes[idx.val]? with
-  | some n => n.merkleHash.val.toUInt64
-  | none   => 0
-
-private def nodeDagAt (nodes : Array IRNode) (idx : FiniteCount) : Nat :=
-  match nodes[idx.val]? with
-  | some n => n.dagNodes.val
-  | none   => 1
 
 private def computeKindMerkleHash (nodes : Array IRNode) : IRNodeKind → UInt64
   | .bvar i               => mix64 0x01 i.val.toUInt64
@@ -505,6 +409,26 @@ private def isPropTypedDomain (constMap : Std.HashMap Name ConstantInfo)
       | none   => false
     | _          => false
 
+/-- Proof-irrelevant / `Subsingleton` `Type`-valued typeclasses whose instances carry no
+    distinguishing computational behavior and may safely be erased in `exact` mode.
+    Computational dictionaries (`Inhabited`, `BEq`, `Ord`, `Add`, `HAdd`, ...) are kept distinct
+    in `exact` mode so `@Inhabited.default Nat ⟨0⟩` and `⟨99⟩` never collide. -/
+private def subsingletonInstClassHeads : List Name := [
+  ``Decidable,
+  ``DecidableEq,
+  ``DecidablePred,
+  ``DecidableRel,
+  ``DecidableLE,
+  ``DecidableLT,
+  ``Subsingleton
+]
+
+private def isSubsingletonInstDomain (constMap : Std.HashMap Name ConstantInfo)
+    (dom : Expr) : Bool :=
+  match (unfoldTypeHead constMap (peelMData (returnTypeOf dom))).getAppFn with
+  | .const h _ => subsingletonInstClassHeads.contains h
+  | _          => false
+
 private def computeArgPoliciesGo (constMap : Std.HashMap Name ConstantInfo)
     (binderReturnsProp : List Bool) (acc : List ArgSlotPolicy) : Expr → List ArgSlotPolicy
   | .mdata _ b => computeArgPoliciesGo constMap binderReturnsProp acc b
@@ -512,7 +436,9 @@ private def computeArgPoliciesGo (constMap : Std.HashMap Name ConstantInfo)
     let domIsProp := isPropTypedDomain constMap binderReturnsProp dom
     let domRetProp := isPropReturnTypeMap constMap dom
     let policy : ArgSlotPolicy :=
-      if bi == .instImplicit || domIsProp then .alwaysErase
+      if domIsProp then .alwaysErase
+      else if bi == .instImplicit then
+        if isSubsingletonInstDomain constMap dom then .alwaysErase else .keepExactOnly
       else if bi == .implicit || bi == .strictImplicit then .keepExactOnly
       else .keepExactAndParam
     computeArgPoliciesGo constMap (domRetProp :: binderReturnsProp) (policy :: acc) body
@@ -1076,10 +1002,10 @@ private def lowerExprGo
     | .lit (.natVal n) =>
       recordMemo (internNode st (.lit (.natLit (FiniteCount.saturate n))))
     | .lit (.strVal s) =>
-      let litVal :=
+      let litVal : IrLit :=
         match NonEmptyText.parse s with
-        | .ok ne   => IrLit.strLit ne
-        | .error _ => IrLit.emptyStrLit
+        | .ok ne   => .strLit ne
+        | .error _ => .emptyStrLit
       recordMemo (internNode st (.lit litVal))
     | .const nm _ =>
       match selfRecMap[nm]? with
@@ -1544,11 +1470,6 @@ private def renderCanonicalIR (ir : DedupeIR) : String :=
 private def irRootHash (ir : DedupeIR) : UInt64 :=
   nodeHashAt ir.nodes ir.root
 
-private def irRootDagNodes (ir : DedupeIR) : PosNat :=
-  match ir.nodes[ir.root.val]? with
-  | some n => n.dagNodes
-  | none   => PosNat.one
-
 /-! ### Section 9: Public Entry Points (Engine 1 + Channel C1 Proof Bloat + `parametricIR`) -/
 
 /-- Default minimum `exactIR` DAG node floor for blocking `duplicateDefinition` (excludes
@@ -1571,10 +1492,6 @@ def lowerCompDefParametric (env : Environment) (targetModules : List NonEmptyTex
   let body := recoverDefBody constMap nm dv
   let selfRecMap := buildSelfRecMap constMap nm dv
   (lowerExpr constMap matcherMap .compDef .parametric false selfRecMap {} body).1
-
-private def cloneMemberLe (a b : CloneMember) : Bool :=
-  a.moduleName.raw < b.moduleName.raw ||
-  (a.moduleName.raw == b.moduleName.raw && a.declName.raw ≤ b.declName.raw)
 
 private def exactDefGroupLe (a b : ExactDefCloneGroup) : Bool :=
   let aFirst := match a.members with | m :: _ => (m.moduleName.raw, m.declName.raw) | [] => ("", "")
@@ -1608,8 +1525,122 @@ private def partitionExactBucket (items : List (CloneMember × DedupeIR × Strin
       some (h, sz, ms.mergeSort cloneMemberLe)
     else none
 
+private def irHasSelfRec (ir : DedupeIR) : SelfRecFlag :=
+  if ir.nodes.any fun n => match n.kind with | .selfRec _ => true | _ => false then
+    .selfRecursive
+  else
+    .nonRecursive
+
+private def matcherDiscrInductiveHead (constMap : Std.HashMap Name ConstantInfo)
+    (matcherName : Name) (minfo : Lean.Meta.MatcherInfo) : Option Name :=
+  match constMap[matcherName]? with
+  | none => none
+  | some ci =>
+    let (doms, _) := peelForallParams ci.type
+    match doms[minfo.numParams + 1]? with
+    | none => none
+    | some d =>
+      match (unfoldTypeHead constMap (peelMData d)).getAppFn with
+      | .const indNm _ => some indNm
+      | _              => none
+
+private def topMatchedInductiveOf (constMap : Std.HashMap Name ConstantInfo)
+    (matcherMap : Std.HashMap Name Lean.Meta.MatcherInfo) (e : Expr) : MatchedInductiveTag :=
+  match hP : peelMData e with
+  | .app f0 a0 =>
+    have hpeel : exprSize (.app f0 a0) ≤ exprSize e := hP ▸ peelMData_exprSize_le e
+    let sp := collectAppSpineGo (.app f0 a0) []
+    have hfnLt : exprSize sp.1 < exprSize e :=
+      Nat.lt_of_lt_of_le (collectAppSpine_app_fn_lt f0 a0) hpeel
+    have hargsLt : ∀ x ∈ sp.2, exprSize x < exprSize e := fun x hx =>
+      Nat.lt_of_lt_of_le (collectAppSpine_app_args_lt f0 a0 x hx) hpeel
+    match peelMData sp.1 with
+    | .const c _ =>
+      match matcherMap[c]? with
+      | some minfo =>
+        match matcherDiscrInductiveHead constMap c minfo with
+        | some indNm => .named indNm
+        | none       => .absent
+      | none =>
+        let foundInArgs := sp.2.attach.findSome? fun ⟨a, ha⟩ =>
+          have _ : exprSize a < exprSize e := hargsLt a ha
+          match topMatchedInductiveOf constMap matcherMap a with
+          | .named nm => some nm
+          | .absent   => none
+        match foundInArgs with
+        | some nm => .named nm
+        | none    => .absent
+    | _ =>
+      have _ : exprSize sp.1 < exprSize e := hfnLt
+      match topMatchedInductiveOf constMap matcherMap sp.1 with
+      | .named nm => .named nm
+      | .absent   =>
+        match sp.2.attach.findSome? fun ⟨a, ha⟩ =>
+          have _ : exprSize a < exprSize e := hargsLt a ha
+          match topMatchedInductiveOf constMap matcherMap a with
+          | .named nm => some nm
+          | .absent   => none
+        with
+        | some nm => .named nm
+        | none    => .absent
+  | .lam _ _ b _ =>
+    have _ : exprSize b < exprSize e := by
+      have hp := peelMData_exprSize_le e; rw [hP] at hp; simp only [exprSize] at hp; omega
+    topMatchedInductiveOf constMap matcherMap b
+  | .letE _ _ v b _ =>
+    have hv : exprSize v < exprSize e := by
+      have hp := peelMData_exprSize_le e; rw [hP] at hp; simp only [exprSize] at hp; omega
+    have hb : exprSize b < exprSize e := by
+      have hp := peelMData_exprSize_le e; rw [hP] at hp; simp only [exprSize] at hp; omega
+    match topMatchedInductiveOf constMap matcherMap v with
+    | .named nm => .named nm
+    | .absent   => topMatchedInductiveOf constMap matcherMap b
+  | .forallE _ _ b _ =>
+    have _ : exprSize b < exprSize e := by
+      have hp := peelMData_exprSize_le e; rw [hP] at hp; simp only [exprSize] at hp; omega
+    topMatchedInductiveOf constMap matcherMap b
+  | _ => .absent
+termination_by exprSize e
+
+private def hasTypeBinderForall : Expr → Bool
+  | .mdata _ inner   => hasTypeBinderForall inner
+  | .forallE _ d b _ => isSortExpr d || hasTypeBinderForall b
+  | _                => false
+
+/-- Extract inline `WellFounded.fix` / `WellFounded.Nat.fix` step lambdas directly embedded inside
+    a computational definition's body (beyond the top-level recovered recursive body). -/
+private def collectInlineWfLoops (e : Expr) (acc : List Expr) : List Expr :=
+  match e with
+  | .mdata _ inner   => collectInlineWfLoops inner acc
+  | .lam _ d b _     => collectInlineWfLoops b (collectInlineWfLoops d acc)
+  | .forallE _ d b _ => collectInlineWfLoops b (collectInlineWfLoops d acc)
+  | .letE _ t v b _  => collectInlineWfLoops b (collectInlineWfLoops v (collectInlineWfLoops t acc))
+  | .proj _ _ b      => collectInlineWfLoops b acc
+  | .app f0 a0       =>
+    let sp := collectAppSpineGo (.app f0 a0) []
+    have hfnLt : exprSize sp.1 < exprSize (.app f0 a0) := collectAppSpine_app_fn_lt f0 a0
+    have hargsLt : ∀ x ∈ sp.2, exprSize x < exprSize (.app f0 a0) := collectAppSpine_app_args_lt f0 a0
+    let acc' :=
+      match peelMData sp.1, sp.2 with
+      | .const nm _, [_, _, _, stepFn] =>
+        if nm == ``WellFounded.Nat.fix then stepFn :: acc else acc
+      | .const nm _, [_, _, _, _, stepFn, _] =>
+        if nm == ``WellFounded.fix then stepFn :: acc else acc
+      | _, _ => acc
+    let acc'' := sp.2.attach.foldl (init := acc') fun a ⟨arg, harg⟩ =>
+      have _ : exprSize arg < exprSize (.app f0 a0) := hargsLt arg harg
+      collectInlineWfLoops arg a
+    have _ : exprSize sp.1 < exprSize (.app f0 a0) := hfnLt
+    collectInlineWfLoops sp.1 acc''
+  | _ => acc
+termination_by exprSize e
+decreasing_by
+  all_goals simp_wf
+  all_goals first | assumption | (simp only [exprSize]; omega)
+
 /-- Analyze `targetModules` in `env` across Channel A (`exactDefClones`), Channel B
-    (`exactTheoremClones`), and Channel C1 (`proofBloatHotspots`) in O(N) time (`loadExts := false`-safe).
+    (`exactTheoremClones`), Engine 2 (`nearMissClusters`), and Channel C1 (`proofBloatHotspots`)
+    in O(N) / sub-linear time (`loadExts := false`-safe).
     The optional `subsumedReexportTheorems` set excludes theorems already reported as
     `reexportWrapperTheorem` so direct re-export wrappers never produce duplicate-tag overlap. -/
 def analyzeDedupe
@@ -1618,7 +1649,8 @@ def analyzeDedupe
     (subsumedReexportTheorems : Std.HashSet Name := {})
     (minExactDefNodes : Nat := defaultMinExactDefNodes)
     (minProofBloatNodes : Nat := defaultMinProofBloatNodes)
-    (maxProofBloatHotspots : Nat := defaultMaxProofBloatHotspots) : DedupeReport :=
+    (maxProofBloatHotspots : Nat := defaultMaxProofBloatHotspots)
+    (maxNearMissClusters : Nat := AntiUnify.defaultMaxClusters) : DedupeReport :=
   let constMap := envConstMap env
   let modSet : Std.HashSet String := targetModules.foldl (fun s m => s.insert m.raw) {}
   let matcherMap := collectMatcherInfoMap env modSet
@@ -1629,7 +1661,7 @@ def analyzeDedupe
     (env.header.moduleNames.zip env.header.moduleData).foldl (init := {}) fun m (mn, md) =>
       m.insert mn.toString md
   let sortedMods := (targetModules.mergeSort fun a b => a.raw ≤ b.raw).eraseDups
-  let (defCount, thmCount, defBuckets, thmBuckets, bloatList, _pcache) :=
+  let (defCount, thmCount, defBuckets, thmBuckets, bloatList, auTargets, _pcache) :=
     sortedMods.foldl
       (init := (
         (0 : Nat),
@@ -1637,14 +1669,15 @@ def analyzeDedupe
         ({} : Std.HashMap UInt64 (List (CloneMember × DedupeIR × List (DedupeIR × DedupeIR)))),
         ({} : Std.HashMap UInt64 (List (CloneMember × DedupeIR))),
         ([] : List ProofBloatHotspot),
+        ([] : List AntiUnifyTarget),
         ({} : Std.HashMap Name (List ArgSlotPolicy))))
       fun acc modNE =>
         match modDataMap[modNE.raw]? with
         | none => acc
         | some md =>
-          md.constNames.foldl (init := acc) fun (dc, tc, db, tb, bl, pc) nm =>
+          md.constNames.foldl (init := acc) fun (dc, tc, db, tb, bl, aut, pc) nm =>
             if isStructuralAuxDecl env nm || isCompilerParentInternalAux constMap nm then
-              (dc, tc, db, tb, bl, pc)
+              (dc, tc, db, tb, bl, aut, pc)
             else
               match constMap[nm]? with
               | some (.defnInfo dv) =>
@@ -1655,7 +1688,7 @@ def analyzeDedupe
                    hasNamePrefixIn instUserSet u ||
                    hasTypeclassReturnHead (returnTypeOf dv.type) ||
                    isPropOrTypeFormer constMap dv.type then
-                  (dc, tc, db, tb, bl, pc)
+                  (dc, tc, db, tb, bl, aut, pc)
                 else
                   let body := recoverDefBody constMap nm dv
                   let (selfRecMap, cliqueOrder) := buildSelfRecClique constMap nm dv
@@ -1663,8 +1696,12 @@ def analyzeDedupe
                     lowerExpr constMap matcherMap .compDef .exact false selfRecMap pc body
                   let (typeIR, pc2) :=
                     lowerExpr constMap matcherMap .compDef .exact false {} pc1 dv.type
+                  let mem : CloneMember := {
+                    declName   := NonEmptyText.ofOr "<decl>" u.toString
+                    moduleName := modNE
+                  }
                   let bodyNodes := (irRootDagNodes bodyIR).val
-                  let (db', pcEnd) :=
+                  let (db', pc3) :=
                     if minExactDefNodes ≤ bodyNodes then
                       -- For mutual-recursion cliques (`cliqueOrder.length > 1`), include all
                       -- clique siblings lowered under the same `selfRecMap` so two mutual defs
@@ -1686,14 +1723,40 @@ def analyzeDedupe
                       let combinedHash :=
                         cliquePairs.foldl (init := (0x517cc1b727220a95 : UInt64)) fun h (tIR, bIR) =>
                           mix64 (mix64 h (irRootHash tIR)) (irRootHash bIR)
-                      let mem : CloneMember := {
-                        declName   := NonEmptyText.ofOr "<decl>" u.toString
-                        moduleName := modNE
-                      }
                       let prev := match db[combinedHash]? with | some xs => xs | none => []
                       (db.insert combinedHash ((mem, bodyIR, cliquePairs) :: prev), pcClique)
                     else (db, pc2)
-                  (dc + 1, tc, db', tb, bl, pcEnd)
+                  -- Lower stripped `parametricIR` body for Engine 2 near-miss anti-unification.
+                  let strippedBody := stripLams body
+                  let (paramIR, pc4) :=
+                    lowerExpr constMap matcherMap .compDef .parametric false selfRecMap pc3 strippedBody
+                  let mainAu : AntiUnifyTarget := {
+                    member     := mem
+                    targetKind := .compDef
+                    ir         := paramIR
+                    selfRec    := irHasSelfRec paramIR
+                    topInduct  := topMatchedInductiveOf constMap matcherMap strippedBody
+                  }
+                  -- Also extract any inline `WellFounded.fix` step lambdas as `.localRecLoop`.
+                  let wfLoops := collectInlineWfLoops strippedBody []
+                  let (aut', pcEnd) :=
+                    wfLoops.zipIdx.foldl (init := (mainAu :: aut, pc4)) fun (ts, curPc) (lp, k) =>
+                      let lpBody := stripLams lp
+                      let (lpIR, curPc') :=
+                        lowerExpr constMap matcherMap .compDef .parametric false {} curPc lpBody
+                      let lpMem : CloneMember := {
+                        declName   := mem.declName.prepend s!"#loop{k}"
+                        moduleName := modNE
+                      }
+                      let lpTarget : AntiUnifyTarget := {
+                        member     := lpMem
+                        targetKind := .localRecLoop
+                        ir         := lpIR
+                        selfRec    := .selfRecursive
+                        topInduct  := topMatchedInductiveOf constMap matcherMap lpBody
+                      }
+                      (lpTarget :: ts, curPc')
+                  (dc + 1, tc, db', tb, bl, aut', pcEnd)
               | some (.thmInfo tv) =>
                 let u := userName nm
                 let valDag := exprDagNodeCount tv.value
@@ -1710,7 +1773,7 @@ def analyzeDedupe
                     hotspot :: bl
                   else bl
                 if subsumedReexportTheorems.contains nm then
-                  (dc, tc + 1, db, tb, bl', pc)
+                  (dc, tc + 1, db, tb, bl', aut, pc)
                 else
                   let (specIR, pc1) := lowerTheoremSpec constMap matcherMap pc tv.type
                   let h := irRootHash specIR
@@ -1720,8 +1783,22 @@ def analyzeDedupe
                   }
                   let prev := match tb[h]? with | some xs => xs | none => []
                   let tb' := tb.insert h ((mem, specIR) :: prev)
-                  (dc, tc + 1, db, tb', bl', pc1)
-              | _ => (dc, tc, db, tb, bl, pc)
+                  -- Channel B sibling monomorphic theorems fed to Engine 2 anti-unification.
+                  let (aut', pcEnd) :=
+                    if tv.levelParams.isEmpty && !hasTypeBinderForall tv.type then
+                      let (paramSpecIR, pc2) :=
+                        lowerExpr constMap matcherMap .theoremSpec .parametric true {} pc1 tv.type
+                      let thmTarget : AntiUnifyTarget := {
+                        member     := mem
+                        targetKind := .theoremSpec
+                        ir         := paramSpecIR
+                        selfRec    := .nonRecursive
+                        topInduct  := .absent
+                      }
+                      (thmTarget :: aut, pc2)
+                    else (aut, pc1)
+                  (dc, tc + 1, db, tb', bl', aut', pcEnd)
+              | _ => (dc, tc, db, tb, bl, aut, pc)
   -- Engine 1a: exact computational definition clone groups (verified structurally).
   let defGroups : List ExactDefCloneGroup :=
     (defBuckets.toList.flatMap fun (_, bucket) =>
@@ -1742,12 +1819,15 @@ def analyzeDedupe
           (mem, specIR, renderCanonicalIR specIR)
         (partitionExactBucket keyed).map fun (h, sz, members) =>
           { merkleHash := FiniteCount.ofUInt64 h, irNodes := sz, members := members }).mergeSort exactThmGroupLe
+  -- Engine 2: near-miss algorithm & sibling theorem clusters (Stitch MDL ranked).
+  let auReport := AntiUnify.analyzeNearMissClones auTargets maxNearMissClusters
   -- Channel C1: isolated proof-bloat hotspots.
   let hotspots := (bloatList.mergeSort proofBloatLe).take maxProofBloatHotspots
   { scannedCompDefs    := FiniteCount.saturate defCount
     scannedTheorems    := FiniteCount.saturate thmCount
     exactDefClones     := defGroups
     exactTheoremClones := thmGroups
+    nearMissClusters   := auReport.clusters
     proofBloatHotspots := hotspots }
 
 private def renderCloneMembers (ms : List CloneMember) : String :=

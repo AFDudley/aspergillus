@@ -2831,6 +2831,364 @@ private def runExternalToolBoundaryCheck : IO (Except String Unit) := do
       return .error s!"ExternalTool.pantograph failure did not mention pantograph: {e}"
   return .ok ()
 
+/-- Self-contained E2E test for Engine 2 (`AspergillusV2.Dedupe.AntiUnify`) and the `exact`-mode
+    `.instImplicit` erasure fix:
+    1. Compiles real `.olean` fixtures modeling:
+       - 4 Krivine spine evaluators (`evalSpineAlpha..Delta`),
+       - 4 type-alias unfolders (`unfoldAliasAlpha..Delta`),
+       - 3 constant-graph reachability walks (`walkGraphAlpha..Gamma`),
+       - 3 sibling monomorphic theorems (`monoThmAlpha..Gamma`),
+       - negative control: `@Inhabited.default Nat ⟨0⟩` vs `⟨99⟩` (and distinct `BEq` instances).
+    2. Asserts `exactDefClones` does NOT falsely flag `defaultZero` vs `defaultNinetyNine` or
+       distinct `BEq` dictionaries.
+    3. Asserts `nearMissClusters` detects all 4 near-miss families with `instances.length ≥ 2`,
+       `skeleton.holes.length ≤ 5`, `0 < sharedNodes`, `0 < netSavings`,
+       `2 * sharedNodes ≥ maxMemberNodes`, and exact determinism across repeated runs. -/
+private def runDedupeAntiUnifyAndInstControlE2E (ops : HarnessOps)
+    (searchPathMutex : Std.Mutex Unit) (scratch : System.FilePath) :
+    IO (Except String Unit) := do
+  let dir := scratch / "dedupe-antiunify-e2e"
+  try
+    IO.FS.createDirAll dir
+    let fixtureSrc := r##"
+namespace AntiUnifyFixture
+
+-- 1. Krivine spine evaluator family (4 near-miss evaluators differing in leaf transform).
+inductive KExpr where
+  | bvar (i : Nat)
+  | const (tag : Nat)
+  | app (f : KExpr) (a : KExpr)
+  | lam (body : KExpr)
+  | proj (idx : Nat) (inner : KExpr)
+  deriving DecidableEq
+
+inductive KValEnv where
+  | empty
+  | bind (val : KExpr) (env : KValEnv) (tail : KValEnv)
+
+inductive KFrame where
+  | appArg (arg : KExpr) (env : KValEnv)
+  | projIdx (idx : Nat)
+
+private def lookupEnv : KValEnv → Nat → Option (KExpr × KValEnv)
+  | .empty, _ => none
+  | .bind v ve _, 0 => some (v, ve)
+  | .bind _ _ t, k + 1 => lookupEnv t k
+
+private def tagLeafA (t : Nat) : Nat := t + 11
+private def tagLeafB (t : Nat) : Nat := t + 22
+private def tagLeafC (t : Nat) : Nat := t + 33
+private def tagLeafD (t : Nat) : Nat := t + 44
+
+def evalSpineAlpha (steps : Nat) (env : KValEnv) (e : KExpr) (stk : List KFrame) : Nat :=
+  match steps with
+  | 0 => 0
+  | s + 1 =>
+    match e with
+    | .app f a => evalSpineAlpha s env f (.appArg a env :: stk)
+    | .proj idx inner => evalSpineAlpha s env inner (.projIdx idx :: stk)
+    | .bvar k =>
+      match lookupEnv env k with
+      | some (v, ve) => evalSpineAlpha s ve v stk
+      | none => stk.length
+    | .lam body =>
+      match stk with
+      | .appArg arg aenv :: rest => evalSpineAlpha s (.bind arg aenv env) body rest
+      | _ => 1 + stk.length
+    | .const t => tagLeafA t + stk.length
+
+def evalSpineBeta (steps : Nat) (env : KValEnv) (e : KExpr) (stk : List KFrame) : Nat :=
+  match steps with
+  | 0 => 0
+  | s + 1 =>
+    match e with
+    | .app f a => evalSpineBeta s env f (.appArg a env :: stk)
+    | .proj idx inner => evalSpineBeta s env inner (.projIdx idx :: stk)
+    | .bvar k =>
+      match lookupEnv env k with
+      | some (v, ve) => evalSpineBeta s ve v stk
+      | none => stk.length
+    | .lam body =>
+      match stk with
+      | .appArg arg aenv :: rest => evalSpineBeta s (.bind arg aenv env) body rest
+      | _ => 1 + stk.length
+    | .const t => tagLeafB t + stk.length
+
+def evalSpineGamma (steps : Nat) (env : KValEnv) (e : KExpr) (stk : List KFrame) : Nat :=
+  match steps with
+  | 0 => 0
+  | s + 1 =>
+    match e with
+    | .app f a => evalSpineGamma s env f (.appArg a env :: stk)
+    | .proj idx inner => evalSpineGamma s env inner (.projIdx idx :: stk)
+    | .bvar k =>
+      match lookupEnv env k with
+      | some (v, ve) => evalSpineGamma s ve v stk
+      | none => stk.length
+    | .lam body =>
+      match stk with
+      | .appArg arg aenv :: rest => evalSpineGamma s (.bind arg aenv env) body rest
+      | _ => 1 + stk.length
+    | .const t => tagLeafC t + stk.length
+
+def evalSpineDelta (steps : Nat) (env : KValEnv) (e : KExpr) (stk : List KFrame) : Nat :=
+  match steps with
+  | 0 => 0
+  | s + 1 =>
+    match e with
+    | .app f a => evalSpineDelta s env f (.appArg a env :: stk)
+    | .proj idx inner => evalSpineDelta s env inner (.projIdx idx :: stk)
+    | .bvar k =>
+      match lookupEnv env k with
+      | some (v, ve) => evalSpineDelta s ve v stk
+      | none => stk.length
+    | .lam body =>
+      match stk with
+      | .appArg arg aenv :: rest => evalSpineDelta s (.bind arg aenv env) body rest
+      | _ => 1 + stk.length
+    | .const t => tagLeafD t + stk.length
+
+-- 2. Type-alias unfolder family (4 near-miss unfolders differing in stop predicate).
+inductive TyNode where
+  | atom (id : Nat)
+  | alias (id : Nat)
+  | arrow (dom cod : TyNode)
+
+private def lookupAlias (tbl : List (Nat × TyNode)) (id : Nat) : Option TyNode :=
+  match tbl with
+  | [] => none
+  | (k, v) :: rest => if k == id then some v else lookupAlias rest id
+
+private def stopPredA (n : Nat) : Bool := n == 10
+private def stopPredB (n : Nat) : Bool := n == 20
+private def stopPredC (n : Nat) : Bool := n == 30
+private def stopPredD (n : Nat) : Bool := n == 40
+
+def unfoldAliasAlpha (steps : Nat) (tbl : List (Nat × TyNode)) (visited : List Nat) (t : TyNode) : Bool :=
+  match steps with
+  | 0 => false
+  | s + 1 =>
+    match t with
+    | .atom id => stopPredA id
+    | .arrow _ cod => unfoldAliasAlpha s tbl visited cod
+    | .alias id =>
+      if visited.contains id then false
+      else
+        match lookupAlias tbl id with
+        | some rhs => unfoldAliasAlpha s tbl (id :: visited) rhs
+        | none => false
+
+def unfoldAliasBeta (steps : Nat) (tbl : List (Nat × TyNode)) (visited : List Nat) (t : TyNode) : Bool :=
+  match steps with
+  | 0 => false
+  | s + 1 =>
+    match t with
+    | .atom id => stopPredB id
+    | .arrow _ cod => unfoldAliasBeta s tbl visited cod
+    | .alias id =>
+      if visited.contains id then false
+      else
+        match lookupAlias tbl id with
+        | some rhs => unfoldAliasBeta s tbl (id :: visited) rhs
+        | none => false
+
+def unfoldAliasGamma (steps : Nat) (tbl : List (Nat × TyNode)) (visited : List Nat) (t : TyNode) : Bool :=
+  match steps with
+  | 0 => false
+  | s + 1 =>
+    match t with
+    | .atom id => stopPredC id
+    | .arrow _ cod => unfoldAliasGamma s tbl visited cod
+    | .alias id =>
+      if visited.contains id then false
+      else
+        match lookupAlias tbl id with
+        | some rhs => unfoldAliasGamma s tbl (id :: visited) rhs
+        | none => false
+
+def unfoldAliasDelta (steps : Nat) (tbl : List (Nat × TyNode)) (visited : List Nat) (t : TyNode) : Bool :=
+  match steps with
+  | 0 => false
+  | s + 1 =>
+    match t with
+    | .atom id => stopPredD id
+    | .arrow _ cod => unfoldAliasDelta s tbl visited cod
+    | .alias id =>
+      if visited.contains id then false
+      else
+        match lookupAlias tbl id with
+        | some rhs => unfoldAliasDelta s tbl (id :: visited) rhs
+        | none => false
+
+-- 3. Constant-graph reachability walk family (3 near-miss walks differing in visit action).
+private def lookupEdges (g : List (Nat × List Nat)) (n : Nat) : List Nat :=
+  match g with
+  | [] => []
+  | (k, es) :: rest => if k == n then es else lookupEdges rest n
+
+private def scoreNodeA (n : Nat) : Nat := n + 1
+private def scoreNodeB (n : Nat) : Nat := n * 2 + 3
+private def scoreNodeC (n : Nat) : Nat := n * 3 + 5
+
+def walkGraphAlpha (steps : Nat) (g : List (Nat × List Nat)) (seen : List Nat) (q : List Nat) (acc : Nat) : Nat :=
+  match steps with
+  | 0 => acc
+  | s + 1 =>
+    match q with
+    | [] => acc
+    | cur :: rest =>
+      if seen.contains cur then walkGraphAlpha s g seen rest acc
+      else
+        let next := lookupEdges g cur
+        walkGraphAlpha s g (cur :: seen) (next ++ rest) (acc + scoreNodeA cur)
+
+def walkGraphBeta (steps : Nat) (g : List (Nat × List Nat)) (seen : List Nat) (q : List Nat) (acc : Nat) : Nat :=
+  match steps with
+  | 0 => acc
+  | s + 1 =>
+    match q with
+    | [] => acc
+    | cur :: rest =>
+      if seen.contains cur then walkGraphBeta s g seen rest acc
+      else
+        let next := lookupEdges g cur
+        walkGraphBeta s g (cur :: seen) (next ++ rest) (acc + scoreNodeB cur)
+
+def walkGraphGamma (steps : Nat) (g : List (Nat × List Nat)) (seen : List Nat) (q : List Nat) (acc : Nat) : Nat :=
+  match steps with
+  | 0 => acc
+  | s + 1 =>
+    match q with
+    | [] => acc
+    | cur :: rest =>
+      if seen.contains cur then walkGraphGamma s g seen rest acc
+      else
+        let next := lookupEdges g cur
+        walkGraphGamma s g (cur :: seen) (next ++ rest) (acc + scoreNodeC cur)
+
+-- 4. Sibling monomorphic theorems sharing implication/equality/conjunction skeleton.
+def predMonoA (n : Nat) : Prop := n + 1 > 0
+def predMonoB (n : Nat) : Prop := n + 2 > 0
+def predMonoC (n : Nat) : Prop := n + 3 > 0
+
+theorem monoThmAlpha (a b c : Nat) (h1 : a = b) (h2 : b = c) :
+    predMonoA a ∧ predMonoA b ∧ predMonoA c ∧ a = c := by
+  refine ⟨by unfold predMonoA; omega, by unfold predMonoA; omega, by unfold predMonoA; omega, ?_⟩
+  exact h1.trans h2
+
+theorem monoThmBeta (a b c : Nat) (h1 : a = b) (h2 : b = c) :
+    predMonoB a ∧ predMonoB b ∧ predMonoB c ∧ a = c := by
+  refine ⟨by unfold predMonoB; omega, by unfold predMonoB; omega, by unfold predMonoB; omega, ?_⟩
+  exact h1.trans h2
+
+theorem monoThmGamma (a b c : Nat) (h1 : a = b) (h2 : b = c) :
+    predMonoC a ∧ predMonoC b ∧ predMonoC c ∧ a = c := by
+  refine ⟨by unfold predMonoC; omega, by unfold predMonoC; omega, by unfold predMonoC; omega, ?_⟩
+  exact h1.trans h2
+
+-- 5. Negative control: distinct explicit Inhabited & BEq dictionaries MUST NOT collide in exact mode.
+def defaultZero (x : Nat) : Nat :=
+  let d := @Inhabited.default Nat ⟨0⟩
+  (d + x) * 2 + (d + 3) * (x + 1) + 7
+
+def defaultNinetyNine (x : Nat) : Nat :=
+  let d := @Inhabited.default Nat ⟨99⟩
+  (d + x) * 2 + (d + 3) * (x + 1) + 7
+
+def beqEqCheck (a b : Nat) : Bool :=
+  let r := @BEq.beq Nat ⟨fun x y => x == y⟩ a b
+  if r then (a + b == a + b) else (a + 1 == b + 2)
+
+def beqNeCheck (a b : Nat) : Bool :=
+  let r := @BEq.beq Nat ⟨fun x y => x != y⟩ a b
+  if r then (a + b == a + b) else (a + 1 == b + 2)
+
+end AntiUnifyFixture
+"##
+    let sysroot ← match ← compileLeanFiles ops dir [("AntiUnifyFixture", fixtureSrc)] with
+      | .ok s => pure s
+      | .error e => return .error e
+    let env ← searchPathMutex.atomically do
+      let prevSp ← Lean.searchPathRef.get
+      try
+        Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
+        Lean.importModules #[{ module := `AntiUnifyFixture }] {} (loadExts := false)
+      finally
+        Lean.searchPathRef.set prevSp
+    let mods := [NonEmptyText.ofLiteral "AntiUnifyFixture"]
+    let rep1 := AspergillusV2.Dedupe.analyzeDedupe env mods {}
+    let rep2 := AspergillusV2.Dedupe.analyzeDedupe env mods {}
+    if rep1 != rep2 then
+      return .error "analyzeDedupe (with Engine 2 nearMissClusters) is not deterministic"
+    -- Negative control: distinct computational typeclass instances must NOT trigger duplicateDefinition.
+    let badExactPair (a b : String) : Bool :=
+      rep1.exactDefClones.any fun g =>
+        let ns := g.members.map (·.declName.raw)
+        ns.contains a && ns.contains b
+    if badExactPair "AntiUnifyFixture.defaultZero" "AntiUnifyFixture.defaultNinetyNine" then
+      return .error s!"false positive duplicateDefinition on @Inhabited.default Nat ⟨0⟩ vs ⟨99⟩: {repr rep1.exactDefClones}"
+    if badExactPair "AntiUnifyFixture.beqEqCheck" "AntiUnifyFixture.beqNeCheck" then
+      return .error s!"false positive duplicateDefinition on distinct @BEq.beq Nat instances: {repr rep1.exactDefClones}"
+    -- Verify structural invariants on every emitted MdlCluster.
+    for cl in rep1.nearMissClusters do
+      if cl.instances.length < 2 then
+        return .error s!"cluster with < 2 instances: {repr cl.instances}"
+      if cl.skeleton.holes.length > AspergillusV2.Dedupe.maxHoleArity then
+        return .error s!"cluster holeArity {cl.skeleton.holes.length} > {AspergillusV2.Dedupe.maxHoleArity}"
+      if cl.sharedNodes.val == 0 || cl.netSavings.val == 0 then
+        return .error s!"cluster with zero sharedNodes or netSavings: shared={cl.sharedNodes.val} gain={cl.netSavings.val}"
+      if 2 * cl.sharedNodes.val < cl.maxMemberNodes.val then
+        return .error s!"cluster violates 2*shared >= maxMember: shared={cl.sharedNodes.val} max={cl.maxMemberNodes.val}"
+    -- Verify all 4 near-miss families are detected as multi-member clusters.
+    let hasFamily (expected : List String) : Bool :=
+      rep1.nearMissClusters.any fun cl =>
+        let ns := cl.instances.map (·.member.declName.raw)
+        expected.all fun e => ns.contains e
+    let summary := rep1.nearMissClusters.map fun cl =>
+      s!"[{cl.netSavings.val} gain, {cl.sharedNodes.val}/{cl.maxMemberNodes.val} sh, {cl.skeleton.holes.length}h] {cl.instances.map (·.member.declName.raw)}"
+    let krivine := [
+      "AntiUnifyFixture.evalSpineAlpha",
+      "AntiUnifyFixture.evalSpineBeta",
+      "AntiUnifyFixture.evalSpineGamma",
+      "AntiUnifyFixture.evalSpineDelta"
+    ]
+    let unfolders := [
+      "AntiUnifyFixture.unfoldAliasAlpha",
+      "AntiUnifyFixture.unfoldAliasBeta",
+      "AntiUnifyFixture.unfoldAliasGamma",
+      "AntiUnifyFixture.unfoldAliasDelta"
+    ]
+    let walks := [
+      "AntiUnifyFixture.walkGraphAlpha",
+      "AntiUnifyFixture.walkGraphBeta",
+      "AntiUnifyFixture.walkGraphGamma"
+    ]
+    let thms := [
+      "AntiUnifyFixture.monoThmAlpha",
+      "AntiUnifyFixture.monoThmBeta",
+      "AntiUnifyFixture.monoThmGamma"
+    ]
+    if !hasFamily krivine then
+      return .error s!"missing Krivine spine evaluator cluster; got:\n{"\n".intercalate summary}"
+    if !hasFamily unfolders then
+      return .error s!"missing type-alias unfolder cluster; got:\n{"\n".intercalate summary}"
+    if !hasFamily walks then
+      return .error s!"missing graph reachability walk cluster; got:\n{"\n".intercalate summary}"
+    if !hasFamily thms then
+      return .error s!"missing sibling monomorphic theorem cluster; got:\n{"\n".intercalate summary}"
+    -- Verify antiUnifyPair on a real target with itself produces zero holes.
+    match env.find? `AntiUnifyFixture.evalSpineAlpha with
+    | some (.defnInfo dv) =>
+      let ir := AspergillusV2.Dedupe.lowerCompDefParametric env mods `AntiUnifyFixture.evalSpineAlpha dv
+      let selfRes := AspergillusV2.Dedupe.antiUnifyPair ir ir
+      if !selfRes.skeleton.holes.isEmpty then
+        return .error s!"antiUnifyPair(x, x) produced {selfRes.skeleton.holes.length} holes"
+    | _ => return .error "AntiUnifyFixture.evalSpineAlpha missing from env"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 /-! ### Driver -/
 
 private def report (failures : IO.Ref (Array String)) (label : String) (r : Except String Unit) : IO Unit :=
@@ -2948,6 +3306,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runDedupeIrAndProofBloatE2E ops searchPathMutex scratch),
     ("dedupe / audit regressions: _inherited_default, transitive 4-clique mutual recursion, and private constant isolation",
       runDedupeAuditRegressionsE2E ops searchPathMutex scratch),
+    ("dedupe / Engine 2 AntiUnify (Krivine, unfolders, graph walks, monomorphic theorems) & Inhabited/BEq negative control",
+      runDedupeAntiUnifyAndInstControlE2E ops searchPathMutex scratch),
     ("region-confinement / PureCore.Chart + AppShell.Trampoline positive pass",
       runRegionConfinementPositiveE2E ops bin scratch lakeEnv),
     ("meta-test-emitter-surface / metaLib + testLib + emitterLibs + hygienic elab + proved emitter + anchored surfaces positive pass",
