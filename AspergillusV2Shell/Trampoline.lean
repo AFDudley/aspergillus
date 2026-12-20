@@ -1,6 +1,9 @@
 import Lean.Data.Json
 import AspergillusV2.Cli
+import AspergillusV2.Certificate
+import AspergillusV2.Dedupe
 import AspergillusV2.Machine.Slice0
+import AspergillusV2.ReachabilityAndLedger
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
@@ -9,7 +12,7 @@ import AspergillusV2Shell.Store
 import AspergillusV2Shell.Doctrine
 
 /-!
-  Thin Topology-2 effect trampoline for Slice 0 (`AspergillusV2Shell.Trampoline`).
+  Thin Topology-2 effect trampoline (`AspergillusV2Shell.Trampoline`).
   - Zero domain control flow: argument parsing, routing, refusal and outcome classification live
     in the pure `AspergillusV2.Machine.Slice0.step`.
   - Executes one `Effect` at a time, feeds the resulting closed `Event` back to `step`; the loop
@@ -21,7 +24,10 @@ namespace AspergillusV2Shell.Trampoline
 
 open Lean (Json)
 open AspergillusV2.Cli
+open AspergillusV2.Certificate
+open AspergillusV2.Dedupe
 open AspergillusV2.Machine.Slice0
+open AspergillusV2.ReachabilityAndLedger
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
@@ -48,9 +54,87 @@ private def runDoctrine (repo : TargetRepo) : IO Event := do
   | .ok (.violations (v :: vs)) => pure (.doctrineViolations ⟨v, vs⟩)
   | .ok (.clean summary) => pure (.doctrineClean summary.toCleanReport)
 
+private def runTemperAudit (tMode : TemperMode) (repo : TargetRepo) : IO Event := do
+  match tMode with
+  | .apply =>
+    pure (.temperRefused (mkRefusal "temper: "
+      "mutating `temper` rewrite passes land in Slices 5-6"
+      (NonEmptyText.ofLiteral "run `aspergillus temper --check` for the read-only audit")))
+  | .checkOnly =>
+    let repoRoot := System.FilePath.mk repo.path.raw
+    match ← (checkBuildGraph repoRoot).run with
+    | .error r => pure (.temperRefused r)
+    | .ok (.noLeanProject pkgName) =>
+      pure (.temperClean (TemperSummary.empty pkgName))
+    | .ok (.violations vs) =>
+      let detail := "; ".intercalate (vs.map fun v => s!"{v.tag.code}: {v.target.raw}")
+      pure (.temperRefused (mkRefusal "temper: "
+        s!"build-graph check failed before temper audit: {detail}"
+        (NonEmptyText.ofLiteral "run `aspergillus check` and fix build-graph violations first")))
+    | .ok (.readyForEnv disc) =>
+      match ← (loadRepoLeanEnv repoRoot disc).run with
+      | .error r => pure (.temperRefused r)
+      | .ok loaded =>
+        let snap := loaded.disc.snapshot
+        let testLibName? : Option String :=
+          match snap.exophial.testLib with
+          | .named n => some n.raw
+          | .unnamed => none
+        let shellLibName? : Option String :=
+          match snap.exophial.shellLib with
+          | .named n => some n.raw
+          | .unnamed => none
+        let pureMods : List NonEmptyText :=
+          (snap.libs.filter fun l =>
+            testLibName? != some l.name.raw && shellLibName? != some l.name.raw).flatMap (·.modules)
+        let targetMods := if pureMods.isEmpty then loaded.disc.checkedModules else pureMods
+        let dedupeRep := analyzeDedupe loaded.env targetMods
+        let defFindings : List TemperFinding :=
+          dedupeRep.exactDefClones.map fun g =>
+            let v := defCloneGroupToViolation g
+            { kind := .duplicateDef, target := v.target, detail := v.detail }
+        let thmFindings : List TemperFinding :=
+          dedupeRep.exactTheoremClones.map fun g =>
+            let v := thmCloneGroupToViolation g
+            { kind := .duplicateTheorem, target := v.target, detail := v.detail }
+        let contractionFindings : List TemperFinding :=
+          findDeadPrivateDecls loaded.env targetMods loaded.disc.checkedModules
+        -- Self-Certificate sanity check over ledger-anchored protected roots.
+        let prodLedgerMods := loaded.disc.checkedModules
+        let invariantsMdPath := repoRoot / "docs" / "invariants.md"
+        let enforcesNames ←
+          match ← (IO.FS.readFile invariantsMdPath).toBaseIO with
+          | .ok _ => pure (extractEnforcesDeclNames loaded.env prodLedgerMods)
+          | .error _ => pure []
+        let roots := collectProtectedRoots loaded.env enforcesNames
+        let closure := computeProtectedClosure loaded.env roots
+        let certVerdict := verifyProtectedClosure loaded.env loaded.env closure
+        let certFindings : List TemperFinding :=
+          match certVerdict with
+          | .refused fs =>
+            fs.toList.map fun f =>
+              { kind   := .certFailure
+                target := NonEmptyText.ofOr "<cert>" f.rootName.toString
+                detail := f.detail }
+          | .unchangedExact | .entailedByBridge _ => []
+        let summary : TemperSummary := {
+          packageName           := snap.packageName
+          dedupeDefClones       := FiniteCount.saturate dedupeRep.exactDefClones.length
+          dedupeTheoremClones   := FiniteCount.saturate dedupeRep.exactTheoremClones.length
+          proofBloatHotspots    := FiniteCount.saturate dedupeRep.proofBloatHotspots.length
+          contractionCandidates := FiniteCount.saturate contractionFindings.length
+          protectedRoots        := FiniteCount.saturate roots.length
+          certVerdict           := certVerdict
+        }
+        let allFindings := defFindings ++ thmFindings ++ contractionFindings ++ certFindings
+        match allFindings with
+        | []      => pure (.temperClean summary)
+        | f :: fs => pure (.temperFindings summary ⟨f, fs⟩)
+
 private def executeEffect : Effect → IO Event
-  | .resolveRepoPath selection => resolveRepoPath selection
-  | .runDoctrineCheck repo     => runDoctrine repo
+  | .resolveRepoPath selection  => resolveRepoPath selection
+  | .runDoctrineCheck repo      => runDoctrine repo
+  | .runTemperCheck tMode repo  => runTemperAudit tMode repo
 
 /-- Drive the machine to a terminal outcome; terminates by `State.rank`. The executor is a
     parameter so the recursion's equation lemmas never reach the Lake-backed effect handlers. -/
@@ -70,8 +154,26 @@ private def violationJson (v : ViolationKind) : Json :=
     ("detail", Json.str v.detail.raw)
   ]
 
+private def temperFindingJson (f : TemperFinding) : Json :=
+  Json.mkObj [
+    ("kind", Json.str f.kind.code),
+    ("target", Json.str f.target.raw),
+    ("detail", Json.str f.detail.raw)
+  ]
+
 private def tagsJson (items : NonEmpty ViolationKind) : Json :=
   Json.arr ((dedupViolationTagCodes items).map Json.str).toArray
+
+private def temperSummaryFields (summary : TemperSummary) : List (String × Json) := [
+  ("command", Json.str "temper"),
+  ("packageName", Json.str summary.packageName.rawOrEmpty),
+  ("dedupeDefClones", Json.num summary.dedupeDefClones.val),
+  ("dedupeTheoremClones", Json.num summary.dedupeTheoremClones.val),
+  ("proofBloatHotspots", Json.num summary.proofBloatHotspots.val),
+  ("contractionCandidates", Json.num summary.contractionCandidates.val),
+  ("protectedRoots", Json.num summary.protectedRoots.val),
+  ("certVerdict", Json.str summary.certVerdict.code)
+]
 
 /-- JSON payload per `TerminalOutcome` (`INV-CONTRACT-03`). -/
 private def outcomeJson : TerminalOutcome → Json
@@ -93,6 +195,17 @@ private def outcomeJson : TerminalOutcome → Json
       ("violationTags", tagsJson items),
       ("violations", Json.arr (items.toList.map violationJson).toArray)
     ]
+  | .temperClean summary =>
+    Json.mkObj (
+      ("ok", Json.bool true) ::
+      temperSummaryFields summary ++
+      [("violationTags", Json.arr #[]), ("findings", Json.arr #[])])
+  | .temperFindings summary items =>
+    Json.mkObj (
+      ("ok", Json.bool false) ::
+      temperSummaryFields summary ++
+      [("violationTags", Json.arr #[]),
+       ("findings", Json.arr (items.toList.map temperFindingJson).toArray)])
   | .refused r =>
     Json.mkObj [
       ("ok", Json.bool false),
@@ -110,6 +223,12 @@ private def renderText : TerminalOutcome → IO Unit
     IO.eprintln s!"TypeDoctrine found {items.length} violation(s):"
     for v in items.toList do
       IO.eprintln s!"  - {v.render}"
+  | .temperClean summary =>
+    IO.println s!"temper clean: {summary.packageName.rawOrEmpty} (0 findings, {summary.proofBloatHotspots.val} proof-bloat hotspot(s), {summary.protectedRoots.val} protected root(s), cert={summary.certVerdict.code})"
+  | .temperFindings summary items => do
+    IO.eprintln s!"temper found {items.length} finding(s) in {summary.packageName.rawOrEmpty} (defs={summary.dedupeDefClones.val}, thms={summary.dedupeTheoremClones.val}, contraction={summary.contractionCandidates.val}, cert={summary.certVerdict.code}):"
+    for f in items.toList do
+      IO.eprintln s!"  - [{f.kind.code}] {f.target.raw}: {f.detail.raw}"
   | .refused r => IO.eprintln r.render
 
 private def render (mode : OutputMode) (out : TerminalOutcome) : IO Unit :=

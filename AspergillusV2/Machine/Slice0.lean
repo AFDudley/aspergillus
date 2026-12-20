@@ -1,4 +1,6 @@
 import AspergillusV2.Cli
+import AspergillusV2.Certificate
+import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
@@ -6,20 +8,21 @@ import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
 
 /-!
-  Topology-2 pure explicit Slice-0 `Machine` (`AspergillusV2.Machine.Slice0`,
+  Topology-2 pure explicit `Machine` (`AspergillusV2.Machine.Slice0`,
   `INV-CORE-01..02`, `INV-TEMP-01..04`, `docs/process.md` §7).
   - Zero `IO`, zero `Lean.Json`, zero `partial`, zero `sorry`; zero raw primitive in any
     `structure`/`inductive` field (`Event.argsReceived` carries `CliArg`, not `String`).
   - `step` is total with zero catch-all arms on `State` or `Event` (Stratum 5): an event
     inadmissible in the current state terminates in a closed protocol-fault refusal.
   - Stratum-3 kernel proofs: strict rank decrease (termination), `done` absorbing, refusals
-    terminate, violations never become clean, every `State` constructor reachable, and a
+    terminate, violations/findings never become clean, every `State` constructor reachable, and a
     computed tour traversing every `EffectTag` and every `OutcomeTag`.
 -/
 
 namespace AspergillusV2.Machine.Slice0
 
 open AspergillusV2.Cli
+open AspergillusV2.Certificate
 open AspergillusV2.TypeDoctrine
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
@@ -41,14 +44,21 @@ def toUInt32 : ExitCode → UInt32
 
 end ExitCode
 
+/-- Pending repository action selected after resolving the repository path. -/
+inductive PendingAction where
+  | check
+  | temper (temperMode : TemperMode)
+  deriving Repr, BEq, DecidableEq
+
 inductive EffectTag where
   | resolveRepoPath
   | runDoctrineCheck
+  | runTemperCheck
   deriving Repr, DecidableEq
 
 namespace EffectTag
 
-def all : List EffectTag := [.resolveRepoPath, .runDoctrineCheck]
+def all : List EffectTag := [.resolveRepoPath, .runDoctrineCheck, .runTemperCheck]
 
 @[simp] theorem mem_all (t : EffectTag) : t ∈ all := by
   cases t <;> simp [all]
@@ -59,8 +69,9 @@ end EffectTag
 
 /-- Closed shell effect requested by the machine. -/
 inductive Effect where
-  | resolveRepoPath (selection : RepoSelection)
+  | resolveRepoPath  (selection : RepoSelection)
   | runDoctrineCheck (repo : TargetRepo)
+  | runTemperCheck   (temperMode : TemperMode) (repo : TargetRepo)
   deriving Repr, BEq, DecidableEq
 
 namespace Effect
@@ -68,6 +79,7 @@ namespace Effect
 def tag : Effect → EffectTag
   | .resolveRepoPath _  => .resolveRepoPath
   | .runDoctrineCheck _ => .runDoctrineCheck
+  | .runTemperCheck _ _ => .runTemperCheck
 
 end Effect
 
@@ -78,26 +90,126 @@ structure CleanReport where
   checkedTheorems : FiniteCount
   deriving Repr, BEq
 
-/-- Closed terminal outcome; `checkViolations` is non-empty by construction. -/
+/-- Closed classification of read-only `temper --check` findings. -/
+inductive TemperFindingKind where
+  | duplicateDef
+  | duplicateTheorem
+  | contractionCandidate
+  | certFailure
+  deriving Repr, BEq, DecidableEq
+
+namespace TemperFindingKind
+
+def code : TemperFindingKind → String
+  | .duplicateDef         => "duplicateDef"
+  | .duplicateTheorem     => "duplicateTheorem"
+  | .contractionCandidate => "contractionCandidate"
+  | .certFailure          => "certFailure"
+
+end TemperFindingKind
+
+/-- One structured finding reported by `temper --check` (zero raw primitives). -/
+structure TemperFinding where
+  kind   : TemperFindingKind
+  target : NonEmptyText
+  detail : NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
+/-- Closed summary of a `temper --check` audit (zero raw primitives). -/
+structure TemperSummary where
+  packageName           : PackageName
+  dedupeDefClones       : FiniteCount
+  dedupeTheoremClones   : FiniteCount
+  proofBloatHotspots    : FiniteCount
+  contractionCandidates : FiniteCount
+  protectedRoots        : FiniteCount
+  certVerdict           : CertVerdict
+  deriving Repr
+
+namespace TemperSummary
+
+def empty (pkg : PackageName) : TemperSummary :=
+  { packageName           := pkg
+    dedupeDefClones       := FiniteCount.zero
+    dedupeTheoremClones   := FiniteCount.zero
+    proofBloatHotspots    := FiniteCount.zero
+    contractionCandidates := FiniteCount.zero
+    protectedRoots        := FiniteCount.zero
+    certVerdict           := .unchangedExact }
+
+end TemperSummary
+
+/-- Pure read-only discovery of unreferenced `private` definitions and theorems eligible for
+    contraction inside `targetMods`. -/
+def findDeadPrivateDecls (env : Lean.Environment) (targetMods : List NonEmptyText)
+    (allLocalMods : List NonEmptyText) : List TemperFinding :=
+  let constMap := KernelEnv.envConstMap env
+  let targetModSet : Std.HashSet String := targetMods.foldl (fun s m => s.insert m.raw) {}
+  let localModSet : Std.HashSet String := allLocalMods.foldl (fun s m => s.insert m.raw) {}
+  let instSet := KernelEnv.collectInstanceSet env targetModSet
+  let instUserSet := KernelEnv.userNameSet instSet
+  let referenced : Std.HashSet Lean.Name :=
+    KernelEnv.foldConstants env {} fun acc nm ci =>
+      if !KernelEnv.isInModuleSet env localModSet nm then acc
+      else
+        ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
+          if dep == nm then s else s.insert dep
+  let raw :=
+    KernelEnv.foldConstants env ([] : List TemperFinding) fun acc nm ci =>
+      if !KernelEnv.isInModuleSet env targetModSet nm || !Lean.isPrivateName nm then acc
+      else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux constMap nm then acc
+      else if KernelEnv.hasNamePrefixIn instSet nm ||
+              KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) then acc
+      else if referenced.contains nm then acc
+      else
+        match ci with
+        | .defnInfo dv =>
+          if Lean.isRecCore env nm || (KernelEnv.userName nm).hasMacroScopes ||
+             KernelEnv.isPropOrTypeFormer constMap dv.type ||
+             KernelEnv.hasTypeclassReturnHead (KernelEnv.returnTypeOf dv.type) then acc
+          else
+            let uStr := (KernelEnv.userName nm).toString
+            { kind   := .contractionCandidate
+              target := NonEmptyText.ofOr "<decl>" uStr
+              detail := NonEmptyText.ofOr "contraction: "
+                s!"private definition '{uStr}' is unreferenced and eligible for contraction" } :: acc
+        | .thmInfo _ =>
+          if (KernelEnv.userName nm).hasMacroScopes then acc
+          else
+            let uStr := (KernelEnv.userName nm).toString
+            { kind   := .contractionCandidate
+              target := NonEmptyText.ofOr "<thm>" uStr
+              detail := NonEmptyText.ofOr "contraction: "
+                s!"private theorem '{uStr}' is unreferenced and eligible for contraction" } :: acc
+        | _ => acc
+  raw.mergeSort fun a b =>
+    a.target.raw < b.target.raw || (a.target.raw == b.target.raw && a.detail.raw ≤ b.detail.raw)
+
+/-- Closed terminal outcome; `checkViolations` and `temperFindings` are non-empty by construction. -/
 inductive TerminalOutcome where
   | help
   | parseError      (err : CliParseError)
   | checkClean      (report : CleanReport)
   | checkViolations (items : NonEmpty ViolationKind)
+  | temperClean     (summary : TemperSummary)
+  | temperFindings  (summary : TemperSummary) (items : NonEmpty TemperFinding)
   | refused         (refusal : Refusal)
-  deriving Repr, BEq
+  deriving Repr
 
 inductive OutcomeTag where
   | help
   | parseError
   | checkClean
   | checkViolations
+  | temperClean
+  | temperFindings
   | refused
   deriving Repr, DecidableEq
 
 namespace OutcomeTag
 
-def all : List OutcomeTag := [.help, .parseError, .checkClean, .checkViolations, .refused]
+def all : List OutcomeTag :=
+  [.help, .parseError, .checkClean, .checkViolations, .temperClean, .temperFindings, .refused]
 
 @[simp] theorem mem_all (t : OutcomeTag) : t ∈ all := by
   cases t <;> simp [all]
@@ -109,27 +221,32 @@ end OutcomeTag
 namespace TerminalOutcome
 
 def tag : TerminalOutcome → OutcomeTag
-  | .help              => .help
-  | .parseError _      => .parseError
-  | .checkClean _      => .checkClean
-  | .checkViolations _ => .checkViolations
-  | .refused _         => .refused
+  | .help               => .help
+  | .parseError _       => .parseError
+  | .checkClean _       => .checkClean
+  | .checkViolations _  => .checkViolations
+  | .temperClean _      => .temperClean
+  | .temperFindings _ _ => .temperFindings
+  | .refused _          => .refused
 
 def exitCode : TerminalOutcome → ExitCode
-  | .help              => .ok
-  | .parseError _      => .parseError
-  | .checkClean _      => .ok
-  | .checkViolations _ => .refusal
-  | .refused _         => .refusal
+  | .help               => .ok
+  | .parseError _       => .parseError
+  | .checkClean _       => .ok
+  | .checkViolations _  => .refusal
+  | .temperClean _      => .ok
+  | .temperFindings _ _ => .refusal
+  | .refused _          => .refusal
 
 end TerminalOutcome
 
 inductive State where
   | awaitingArgs
-  | awaitingRepoPath (mode : OutputMode)
+  | awaitingRepoPath (mode : OutputMode) (action : PendingAction)
   | awaitingDoctrine (mode : OutputMode) (repo : TargetRepo)
+  | awaitingTemper   (mode : OutputMode) (repo : TargetRepo)
   | done             (mode : OutputMode) (outcome : TerminalOutcome)
-  deriving Repr, BEq
+  deriving Repr
 
 /-- Closed shell observation delivered to the pure `Machine`.
     Enforces: INV-CORE-02 -/
@@ -140,14 +257,17 @@ inductive Event where
   | doctrineClean      (report : CleanReport)
   | doctrineViolations (items : NonEmpty ViolationKind)
   | doctrineRefused    (refusal : Refusal)
-  deriving Repr, BEq
+  | temperClean        (summary : TemperSummary)
+  | temperFindings     (summary : TemperSummary) (items : NonEmpty TemperFinding)
+  | temperRefused      (refusal : Refusal)
+  deriving Repr
 
 /-- Result of one transition: request one effect, or halt with a terminal outcome.
     Enforces: INV-CONTRACT-02 -/
 inductive StepResult where
   | emit (next : State) (effect : Effect)
   | halt (mode : OutputMode) (outcome : TerminalOutcome)
-  deriving Repr, BEq
+  deriving Repr
 
 namespace StepResult
 
@@ -170,8 +290,9 @@ namespace State
 /-- Well-founded rank: strictly decreases on every transition out of a non-terminal state. -/
 def rank : State → Nat
   | .awaitingArgs         => 3
-  | .awaitingRepoPath _   => 2
+  | .awaitingRepoPath _ _ => 2
   | .awaitingDoctrine _ _ => 1
+  | .awaitingTemper _ _   => 1
   | .done _ _             => 0
 
 end State
@@ -183,9 +304,10 @@ def protocolFault : Refusal where
 
 /-- Route the parse result: refuse, show help, or request repository resolution. -/
 def startFrom : Except CliParseError CliInvocation → StepResult
-  | .error e                 => .halt .text (.parseError e)
-  | .ok ⟨mode, .help⟩        => .halt mode .help
-  | .ok ⟨mode, .check sel⟩   => .emit (.awaitingRepoPath mode) (.resolveRepoPath sel)
+  | .error e                    => .halt .text (.parseError e)
+  | .ok ⟨mode, .help⟩           => .halt mode .help
+  | .ok ⟨mode, .check sel⟩      => .emit (.awaitingRepoPath mode .check) (.resolveRepoPath sel)
+  | .ok ⟨mode, .temper tm sel⟩  => .emit (.awaitingRepoPath mode (.temper tm)) (.resolveRepoPath sel)
 
 /-- Total transition function (zero catch-all arms).
     Enforces: INV-CORE-01 -/
@@ -196,16 +318,24 @@ def step : State → Event → StepResult
   | .awaitingArgs, .repoPathRefused _
   | .awaitingArgs, .doctrineClean _
   | .awaitingArgs, .doctrineViolations _
-  | .awaitingArgs, .doctrineRefused _ =>
+  | .awaitingArgs, .doctrineRefused _
+  | .awaitingArgs, .temperClean _
+  | .awaitingArgs, .temperFindings _ _
+  | .awaitingArgs, .temperRefused _ =>
     .halt .text (.refused protocolFault)
-  | .awaitingRepoPath mode, .repoPathResolved repo =>
+  | .awaitingRepoPath mode .check, .repoPathResolved repo =>
     .emit (.awaitingDoctrine mode repo) (.runDoctrineCheck repo)
-  | .awaitingRepoPath mode, .repoPathRefused r =>
+  | .awaitingRepoPath mode (.temper tm), .repoPathResolved repo =>
+    .emit (.awaitingTemper mode repo) (.runTemperCheck tm repo)
+  | .awaitingRepoPath mode _, .repoPathRefused r =>
     .halt mode (.refused r)
-  | .awaitingRepoPath mode, .argsReceived _
-  | .awaitingRepoPath mode, .doctrineClean _
-  | .awaitingRepoPath mode, .doctrineViolations _
-  | .awaitingRepoPath mode, .doctrineRefused _ =>
+  | .awaitingRepoPath mode _, .argsReceived _
+  | .awaitingRepoPath mode _, .doctrineClean _
+  | .awaitingRepoPath mode _, .doctrineViolations _
+  | .awaitingRepoPath mode _, .doctrineRefused _
+  | .awaitingRepoPath mode _, .temperClean _
+  | .awaitingRepoPath mode _, .temperFindings _ _
+  | .awaitingRepoPath mode _, .temperRefused _ =>
     .halt mode (.refused protocolFault)
   | .awaitingDoctrine mode _, .doctrineClean report =>
     .halt mode (.checkClean report)
@@ -215,14 +345,33 @@ def step : State → Event → StepResult
     .halt mode (.refused r)
   | .awaitingDoctrine mode _, .argsReceived _
   | .awaitingDoctrine mode _, .repoPathResolved _
-  | .awaitingDoctrine mode _, .repoPathRefused _ =>
+  | .awaitingDoctrine mode _, .repoPathRefused _
+  | .awaitingDoctrine mode _, .temperClean _
+  | .awaitingDoctrine mode _, .temperFindings _ _
+  | .awaitingDoctrine mode _, .temperRefused _ =>
+    .halt mode (.refused protocolFault)
+  | .awaitingTemper mode _, .temperClean summary =>
+    .halt mode (.temperClean summary)
+  | .awaitingTemper mode _, .temperFindings summary items =>
+    .halt mode (.temperFindings summary items)
+  | .awaitingTemper mode _, .temperRefused r =>
+    .halt mode (.refused r)
+  | .awaitingTemper mode _, .argsReceived _
+  | .awaitingTemper mode _, .repoPathResolved _
+  | .awaitingTemper mode _, .repoPathRefused _
+  | .awaitingTemper mode _, .doctrineClean _
+  | .awaitingTemper mode _, .doctrineViolations _
+  | .awaitingTemper mode _, .doctrineRefused _ =>
     .halt mode (.refused protocolFault)
   | .done mode out, .argsReceived _
   | .done mode out, .repoPathResolved _
   | .done mode out, .repoPathRefused _
   | .done mode out, .doctrineClean _
   | .done mode out, .doctrineViolations _
-  | .done mode out, .doctrineRefused _ =>
+  | .done mode out, .doctrineRefused _
+  | .done mode out, .temperClean _
+  | .done mode out, .temperFindings _ _
+  | .done mode out, .temperRefused _ =>
     .halt mode out
 
 def runEvents (s : State) : List Event → State
@@ -237,19 +386,30 @@ def runEvents (s : State) : List Event → State
 theorem startFrom_rank_lt (r : Except CliParseError CliInvocation) :
     (startFrom r).nextState.rank < State.awaitingArgs.rank := by
   match r with
-  | .error _              => simp [startFrom, StepResult.nextState, State.rank]
-  | .ok ⟨_, .help⟩        => simp [startFrom, StepResult.nextState, State.rank]
-  | .ok ⟨_, .check _⟩     => simp [startFrom, StepResult.nextState, State.rank]
+  | .error _                => simp [startFrom, StepResult.nextState, State.rank]
+  | .ok ⟨_, .help⟩          => simp [startFrom, StepResult.nextState, State.rank]
+  | .ok ⟨_, .check _⟩       => simp [startFrom, StepResult.nextState, State.rank]
+  | .ok ⟨_, .temper _ _⟩    => simp [startFrom, StepResult.nextState, State.rank]
 
 /-- Strict termination (`INV-TEMP-02`): every transition out of a
     non-terminal state strictly decreases `rank`.
     Enforces: INV-TEMP-02 -/
 theorem step_rank_lt (s : State) (ev : Event) (h : 0 < s.rank) :
     (step s ev).nextState.rank < s.rank := by
-  cases s <;> cases ev <;>
-    first
-    | exact startFrom_rank_lt _
-    | simp_all [step, State.rank, StepResult.nextState]
+  cases s with
+  | awaitingArgs =>
+    cases ev <;>
+      first
+      | exact startFrom_rank_lt _
+      | simp [step, State.rank, StepResult.nextState]
+  | awaitingRepoPath mode action =>
+    cases action <;> cases ev <;> simp [step, State.rank, StepResult.nextState]
+  | awaitingDoctrine mode repo =>
+    cases ev <;> simp [step, State.rank, StepResult.nextState]
+  | awaitingTemper mode repo =>
+    cases ev <;> simp [step, State.rank, StepResult.nextState]
+  | done mode out =>
+    simp [State.rank] at h
 
 /-- An `emit` transition always strictly decreases `rank` (drives the shell loop's termination). -/
 theorem step_emit_rank_lt {s : State} {ev : Event} {next : State} {eff : Effect}
@@ -258,10 +418,15 @@ theorem step_emit_rank_lt {s : State} {ev : Event} {next : State} {eff : Effect}
   | done mode out => cases ev <;> simp [step] at h
   | awaitingArgs =>
     simpa [h, StepResult.nextState] using step_rank_lt .awaitingArgs ev (by simp [State.rank])
-  | awaitingRepoPath mode =>
-    simpa [h, StepResult.nextState] using step_rank_lt (.awaitingRepoPath mode) ev (by simp [State.rank])
+  | awaitingRepoPath mode action =>
+    simpa [h, StepResult.nextState] using
+      step_rank_lt (.awaitingRepoPath mode action) ev (by simp [State.rank])
   | awaitingDoctrine mode repo =>
-    simpa [h, StepResult.nextState] using step_rank_lt (.awaitingDoctrine mode repo) ev (by simp [State.rank])
+    simpa [h, StepResult.nextState] using
+      step_rank_lt (.awaitingDoctrine mode repo) ev (by simp [State.rank])
+  | awaitingTemper mode repo =>
+    simpa [h, StepResult.nextState] using
+      step_rank_lt (.awaitingTemper mode repo) ev (by simp [State.rank])
 
 /-- Once `done`, no event sequence changes the outcome, so admissibility is preserved (`INV-TEMP-01`). -/
 theorem step_done_absorbing (mode : OutputMode) (out : TerminalOutcome) (evs : List Event) :
@@ -275,10 +440,14 @@ theorem step_done_absorbing (mode : OutputMode) (out : TerminalOutcome) (evs : L
     `.refused`, whatever events follow.
     Enforces: INV-TEMP-04 -/
 theorem step_refusal_terminates (mode : OutputMode) (r : Refusal) (evs : List Event) :
-    runEvents (.awaitingRepoPath mode) (.repoPathRefused r :: evs) = .done mode (.refused r) ∧
-    ∀ repo, runEvents (.awaitingDoctrine mode repo) (.doctrineRefused r :: evs) =
-      .done mode (.refused r) :=
-  ⟨by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs,
+    (∀ action, runEvents (.awaitingRepoPath mode action) (.repoPathRefused r :: evs) =
+      .done mode (.refused r)) ∧
+    (∀ repo, runEvents (.awaitingDoctrine mode repo) (.doctrineRefused r :: evs) =
+      .done mode (.refused r)) ∧
+    (∀ repo, runEvents (.awaitingTemper mode repo) (.temperRefused r :: evs) =
+      .done mode (.refused r)) :=
+  ⟨fun action => by cases action <;> simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs,
+   fun _ => by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs,
    fun _ => by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs⟩
 
 /-- Safety (`INV-TEMP-01`): reported violations end as `.checkViolations`, never `.checkClean`.
@@ -294,6 +463,19 @@ theorem step_violations_never_clean (mode : OutputMode) (repo : TargetRepo)
     simpa [step, StepResult.nextState] using step_done_absorbing mode (.checkViolations items) evs
   exact ⟨h, fun report => by simp [h]⟩
 
+/-- Safety: reported `temper --check` findings end as `.temperFindings`, never `.temperClean`. -/
+theorem step_temper_findings_never_clean (mode : OutputMode) (repo : TargetRepo)
+    (summary : TemperSummary) (items : NonEmpty TemperFinding) (evs : List Event) :
+    runEvents (.awaitingTemper mode repo) (.temperFindings summary items :: evs) =
+      .done mode (.temperFindings summary items) ∧
+    ∀ s2, runEvents (.awaitingTemper mode repo) (.temperFindings summary items :: evs) ≠
+      .done mode (.temperClean s2) := by
+  have h : runEvents (.awaitingTemper mode repo) (.temperFindings summary items :: evs) =
+      .done mode (.temperFindings summary items) := by
+    simpa [step, StepResult.nextState] using
+      step_done_absorbing mode (.temperFindings summary items) evs
+  exact ⟨h, fun s2 => by simp [h]⟩
+
 private def sampleRepo : TargetRepo := ⟨NonEmptyText.ofLiteral "/repo"⟩
 
 private def sampleRefusal : Refusal :=
@@ -305,18 +487,32 @@ private def sampleReport : CleanReport :=
 private def sampleViolations : NonEmpty ViolationKind :=
   .singleton ⟨.sorryInDeclaration, NonEmptyText.ofLiteral "t", NonEmptyText.ofLiteral "d"⟩
 
+private def sampleTemperSummary : TemperSummary :=
+  { packageName           := .unnamed
+    dedupeDefClones       := FiniteCount.zero
+    dedupeTheoremClones   := FiniteCount.zero
+    proofBloatHotspots    := FiniteCount.zero
+    contractionCandidates := FiniteCount.zero
+    protectedRoots        := FiniteCount.zero
+    certVerdict           := .unchangedExact }
+
+private def sampleTemperFindings : NonEmpty TemperFinding :=
+  .singleton ⟨.duplicateDef, NonEmptyText.ofLiteral "d", NonEmptyText.ofLiteral "dup"⟩
+
 private def argsOf (xs : List String) : Event := .argsReceived (xs.map CliArg.ofString)
 
 /-- Liveness (`INV-TEMP-03`): every `State` constructor is reachable from `.awaitingArgs`.
     Enforces: INV-TEMP-03 -/
 theorem all_states_reachable :
     (∃ evs, runEvents .awaitingArgs evs = .awaitingArgs) ∧
-    (∃ mode evs, runEvents .awaitingArgs evs = .awaitingRepoPath mode) ∧
+    (∃ mode action evs, runEvents .awaitingArgs evs = .awaitingRepoPath mode action) ∧
     (∃ mode repo evs, runEvents .awaitingArgs evs = .awaitingDoctrine mode repo) ∧
+    (∃ mode repo evs, runEvents .awaitingArgs evs = .awaitingTemper mode repo) ∧
     (∃ mode out evs, runEvents .awaitingArgs evs = .done mode out) :=
   ⟨⟨[], rfl⟩,
-   ⟨.text, [argsOf ["check"]], rfl⟩,
+   ⟨.text, .check, [argsOf ["check"]], rfl⟩,
    ⟨.text, sampleRepo, [argsOf ["check"], .repoPathResolved sampleRepo], rfl⟩,
+   ⟨.text, sampleRepo, [argsOf ["temper", "--check"], .repoPathResolved sampleRepo], rfl⟩,
    ⟨.text, .help, [argsOf ["--help"]], rfl⟩⟩
 
 /-- Event sequences of the computed transition tour. -/
@@ -326,7 +522,11 @@ def tourPaths : List (List Event) :=
   , [argsOf ["check"], .repoPathRefused sampleRefusal]
   , [argsOf ["check"], .repoPathResolved sampleRepo, .doctrineClean sampleReport]
   , [argsOf ["--json", "check"], .repoPathResolved sampleRepo, .doctrineViolations sampleViolations]
-  , [argsOf ["check"], .repoPathResolved sampleRepo, .doctrineRefused sampleRefusal] ]
+  , [argsOf ["check"], .repoPathResolved sampleRepo, .doctrineRefused sampleRefusal]
+  , [argsOf ["temper", "--check"], .repoPathResolved sampleRepo, .temperClean sampleTemperSummary]
+  , [argsOf ["--json", "temper", "--check"], .repoPathResolved sampleRepo,
+     .temperFindings sampleTemperSummary sampleTemperFindings]
+  , [argsOf ["temper", "--check"], .repoPathResolved sampleRepo, .temperRefused sampleRefusal] ]
 
 /-- Step results observed along an event sequence. -/
 def trace : State → List Event → List StepResult

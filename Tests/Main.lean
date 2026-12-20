@@ -7,7 +7,9 @@ import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe
 import AspergillusV2.Fca
+import AspergillusV2.Certificate
 import AspergillusV2Shell.ContractionOps
+import AspergillusV2Shell.CertificateOps
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.TestHarness
 
@@ -3355,8 +3357,9 @@ private def cliTour (ops : HarnessOps) (failures : IO.Ref (Array String)) (bin :
   let run (args : Array String) : IO CmdResult :=
     ops.runCmd bin args "." #[]
   let help ← run #["--help"]
-  report failures "aspergillus --help: exit 0, mentions check and --json"
-    (if help.exitCode == 0 && hasSub help.stdout "check" && hasSub help.stdout "--json" then .ok ()
+  report failures "aspergillus --help: exit 0, mentions check, temper, --check, and --json"
+    (if help.exitCode == 0 && hasSub help.stdout "check" && hasSub help.stdout "temper" &&
+        hasSub help.stdout "--check" && hasSub help.stdout "--json" then .ok ()
      else .error (failureText "help" help))
   let bogus ← run #["--bogus-flag"]
   report failures "aspergillus --bogus-flag: exit 2"
@@ -3393,6 +3396,286 @@ private def resolveMaxWorkers : IO Nat := do
     | some n => return Nat.max 1 n
     | none => return 6
   | none => return 6
+
+/-! ### Slice 4: `aspergillus temper --check` CLI E2E + `Certificate` Attack & Bridge Suite -/
+
+private def runTemperCheckCliE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "temper-cli-e2e"
+  try
+    -- 1. Clean template repo exits 0 with ok=true, command=temper, certVerdict=unchangedExact.
+    let cleanOut ← ops.runCmd bin #["--json", "temper", "--check", template.toString] "." lakeEnv
+    if cleanOut.exitCode != 0 then
+      return .error (failureText "temper --check on clean template exited non-zero" cleanOut)
+    match Json.parse cleanOut.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from temper --check ({e})\n{cleanOut.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? String "command",
+            j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok "temper", .ok "unchangedExact" => pure ()
+      | _, _, _ => return .error s!"unexpected clean temper JSON: {cleanOut.stdout}"
+
+    -- 2. Without --check, Slice 4 fails closed with exit 1.
+    let applyOut ← ops.runCmd bin #["--json", "temper", template.toString] "." lakeEnv
+    if applyOut.exitCode != 1 then
+      return .error (failureText "temper without --check should exit 1" applyOut)
+    if !hasSub applyOut.stdout "Slices 5-6" then
+      return .error s!"expected Slice 5-6 refusal message: {applyOut.stdout}"
+
+    -- 3. Repo with duplicate def and unreferenced private theorem exits 1 and reports both kinds.
+    freshCopy template dir
+    applyEdit dir (.append domainFile (
+      "\nprivate def unusedTemperHelper (x : Nat) : Nat := x + 7\n" ++
+      "def dupTemperAlpha (x : Nat) : Nat := ((x + 1) * (x + 2)) + ((x + 3) * (x + 4))\n" ++
+      "def dupTemperBeta (y : Nat) : Nat := ((y + 1) * (y + 2)) + ((y + 3) * (y + 4))\n"))
+    let built ← runIn ops dir "lake" #["build"] lakeEnv
+    if built.exitCode != 0 then
+      return .error (failureText "temper-cli-e2e fixture build failed" built)
+    let dirtyOut ← ops.runCmd bin #["--json", "temper", "--check", dir.toString] "." lakeEnv
+    if dirtyOut.exitCode != 1 then
+      return .error (failureText "temper --check on dirty repo should exit 1" dirtyOut)
+    match Json.parse dirtyOut.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON on dirty temper --check ({e})\n{dirtyOut.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok" with
+      | .ok false => pure ()
+      | _ => return .error s!"expected ok=false on dirty repo: {dirtyOut.stdout}"
+      if !hasSub dirtyOut.stdout "duplicateDef" then
+        return .error s!"expected duplicateDef finding: {dirtyOut.stdout}"
+      if !hasSub dirtyOut.stdout "contractionCandidate" then
+        return .error s!"expected contractionCandidate finding: {dirtyOut.stdout}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+private def runCertificateE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "certificate-e2e"
+  try
+    IO.FS.createDirAll dir
+    let baseSrc :=
+      "namespace CertBase\n\n" ++
+      "def helperPred (x : Nat) : Prop := x > 0\n\n" ++
+      "def validSpec (x : Nat) : Prop := helperPred x\n\n" ++
+      "theorem safeSpec (x : Nat) (h : x > 0) : validSpec x := h\n\n" ++
+      "theorem aliasSpec (x y : Nat) (hy : y = x + 1) : y > x := by\n" ++
+      "  subst hy; omega\n\n" ++
+      "theorem decSpec : (List.range 4).length = 4 := by\n" ++
+      "  decide\n\n" ++
+      "end CertBase\n"
+    -- Attack 1: surface theorem `safeSpec` text unchanged, called helper `helperPred` weakened to `True`.
+    let attackDefSrc :=
+      "namespace CertBase\n\n" ++
+      "def helperPred (_ : Nat) : Prop := True\n\n" ++
+      "def validSpec (x : Nat) : Prop := helperPred x\n\n" ++
+      "theorem safeSpec (x : Nat) (h : x > 0) : validSpec x := by\n" ++
+      "  have _ := h; trivial\n\n" ++
+      "theorem aliasSpec (x y : Nat) (hy : y = x + 1) : y > x := by\n" ++
+      "  subst hy; omega\n\n" ++
+      "theorem decSpec : (List.range 4).length = 4 := by\n" ++
+      "  decide\n\n" ++
+      "end CertBase\n"
+    -- Attack 2: direct theorem weakening (extra hypothesis added).
+    let attackStmtSrc :=
+      "namespace CertBase\n\n" ++
+      "def helperPred (x : Nat) : Prop := x > 0\n\n" ++
+      "def validSpec (x : Nat) : Prop := helperPred x\n\n" ++
+      "theorem safeSpec (x : Nat) (h : x > 0) (_extra : x = 1) : validSpec x := h\n\n" ++
+      "theorem aliasSpec (x y : Nat) (hy : y = x + 1) : y > x := by\n" ++
+      "  subst hy; omega\n\n" ++
+      "theorem decSpec : (List.range 4).length = 4 := by\n" ++
+      "  decide\n\n" ++
+      "end CertBase\n"
+    -- Attack 3: axiom escalation via custom axiom.
+    let attackAxiomSrc :=
+      "namespace CertBase\n\n" ++
+      "axiom sneakyAxiom : ∀ (x : Nat), x > 0\n\n" ++
+      "def helperPred (x : Nat) : Prop := x > 0\n\n" ++
+      "def validSpec (x : Nat) : Prop := helperPred x\n\n" ++
+      "theorem safeSpec (x : Nat) (_h : x > 0) : validSpec x := sneakyAxiom x\n\n" ++
+      "theorem aliasSpec (x y : Nat) (hy : y = x + 1) : y > x := by\n" ++
+      "  subst hy; omega\n\n" ++
+      "theorem decSpec : (List.range 4).length = 4 := by\n" ++
+      "  decide\n\n" ++
+      "end CertBase\n"
+    -- Attack 3b: axiom escalation via `native_decide` (`Lean.ofReduceBool`).
+    let attackReduceBoolSrc :=
+      "namespace CertBase\n\n" ++
+      "def helperPred (x : Nat) : Prop := x > 0\n\n" ++
+      "def validSpec (x : Nat) : Prop := helperPred x\n\n" ++
+      "theorem safeSpec (x : Nat) (h : x > 0) : validSpec x := h\n\n" ++
+      "theorem aliasSpec (x y : Nat) (hy : y = x + 1) : y > x := by\n" ++
+      "  subst hy; omega\n\n" ++
+      "theorem decSpec : (List.range 4).length = 4 := by\n" ++
+      "  native_decide\n\n" ++
+      "end CertBase\n"
+    -- Valid Tier-2 strong-form refactor: `aliasSpec` drops redundant alias hypothesis `y` / `hy`.
+    let bridgeCandSrc :=
+      "namespace CertBase\n\n" ++
+      "def helperPred (x : Nat) : Prop := x > 0\n\n" ++
+      "def validSpec (x : Nat) : Prop := helperPred x\n\n" ++
+      "theorem safeSpec (x : Nat) (h : x > 0) : validSpec x := h\n\n" ++
+      "theorem aliasSpec (x : Nat) : x + 1 > x := by\n" ++
+      "  omega\n\n" ++
+      "end CertBase\n"
+
+    let compileMod (modName src : String) : IO (Except String (System.FilePath × System.FilePath)) := do
+      let sub := dir / modName
+      IO.FS.createDirAll sub
+      match ← compileLeanFiles ops sub [("CertBase", src)] with
+      | .ok sysroot => return .ok (sub, sysroot)
+      | .error e => return .error e
+
+    let loadMod (sub sysroot : System.FilePath) : IO Lean.Environment :=
+      searchPathMutex.atomically do
+        let prevSp ← Lean.searchPathRef.get
+        try
+          Lean.searchPathRef.set [sub, sysroot / "lib" / "lean"]
+          Lean.importModules #[{ module := `CertBase }] {} (loadExts := false)
+        finally
+          Lean.searchPathRef.set prevSp
+
+    let (baseDir, sysroot) ← match ← compileMod "base" baseSrc with
+      | .ok r => pure r | .error e => return .error e
+    let (atkDefDir, _) ← match ← compileMod "atk_def" attackDefSrc with
+      | .ok r => pure r | .error e => return .error e
+    let (atkStmtDir, _) ← match ← compileMod "atk_stmt" attackStmtSrc with
+      | .ok r => pure r | .error e => return .error e
+    let (atkAxiomDir, _) ← match ← compileMod "atk_axiom" attackAxiomSrc with
+      | .ok r => pure r | .error e => return .error e
+    let (atkReduceBoolDir, _) ← match ← compileMod "atk_reduce_bool" attackReduceBoolSrc with
+      | .ok r => pure r | .error e => return .error e
+    let (bridgeDir, _) ← match ← compileMod "bridge_cand" bridgeCandSrc with
+      | .ok r => pure r | .error e => return .error e
+    let bridgeProofModSrc :=
+      "theorem aliasBridge :\n" ++
+      "    (∀ (x : Nat), x + 1 > x) →\n" ++
+      "    (∀ (x y : Nat), y = x + 1 → y > x) := by\n" ++
+      "  intro hCand x y hy\n" ++
+      "  subst hy\n" ++
+      "  exact hCand x\n"
+    let bridgeProofDir := dir / "bridge_proof"
+    IO.FS.createDirAll bridgeProofDir
+    let _ ← match ← compileLeanFiles ops bridgeProofDir [("AliasBridge", bridgeProofModSrc)] with
+      | .ok s => pure s | .error e => return .error e
+
+    let baseEnv ← loadMod baseDir sysroot
+    let atkDefEnv ← loadMod atkDefDir sysroot
+    let atkStmtEnv ← loadMod atkStmtDir sysroot
+    let atkAxiomEnv ← loadMod atkAxiomDir sysroot
+    let atkReduceBoolEnv ← loadMod atkReduceBoolDir sysroot
+    let bridgeCandEnv ← loadMod bridgeDir sysroot
+    let bridgeProofEnv ← searchPathMutex.atomically do
+      let prevSp ← Lean.searchPathRef.get
+      try
+        Lean.searchPathRef.set [bridgeProofDir, sysroot / "lib" / "lean"]
+        Lean.importModules #[{ module := `AliasBridge }] {} (loadExts := false)
+      finally
+        Lean.searchPathRef.set prevSp
+    let bridgeProofExpr ←
+      match bridgeProofEnv.find? `aliasBridge with
+      | some (.thmInfo tv) => pure tv.value
+      | _ => return .error "AliasBridge.aliasBridge missing from compiled proof module"
+
+    let safeRoot : AspergillusV2.Certificate.ProtectedRoot :=
+      { name := `CertBase.safeSpec, reason := .enforcesLedger }
+    let safeClosure := AspergillusV2.Certificate.computeProtectedClosure baseEnv [safeRoot]
+
+    -- Reflexivity sanity: baseEnv vs baseEnv passes as unchangedExact.
+    match AspergillusV2.Certificate.verifyProtectedClosure baseEnv baseEnv safeClosure with
+    | .unchangedExact => pure ()
+    | other => return .error s!"expected unchangedExact on identical env, got {repr other}"
+
+    -- Attack 1: alteredReachableDef must be refused.
+    match AspergillusV2.Certificate.verifyProtectedClosure baseEnv atkDefEnv safeClosure with
+    | .refused fs =>
+      let hit := fs.toList.any fun
+        | .alteredReachableDef `CertBase.safeSpec `CertBase.helperPred _ => true
+        | _ => false
+      if !hit then
+        return .error s!"expected alteredReachableDef for CertBase.helperPred, got {repr fs}"
+    | other => return .error s!"attack 1 (helper def weakening) was NOT refused: {repr other}"
+
+    -- Attack 2: unentailedStatement must be refused.
+    match AspergillusV2.Certificate.verifyProtectedClosure baseEnv atkStmtEnv safeClosure with
+    | .refused fs =>
+      let hit := fs.toList.any fun
+        | .unentailedStatement `CertBase.safeSpec _ => true
+        | _ => false
+      if !hit then
+        return .error s!"expected unentailedStatement for CertBase.safeSpec, got {repr fs}"
+    | other => return .error s!"attack 2 (direct theorem weakening) was NOT refused: {repr other}"
+
+    -- Attack 3a: axiomWeakened (custom axiom) must be refused.
+    match AspergillusV2.Certificate.verifyProtectedClosure baseEnv atkAxiomEnv safeClosure with
+    | .refused fs =>
+      let hit := fs.toList.any fun
+        | .axiomWeakened `CertBase.safeSpec `CertBase.sneakyAxiom _ => true
+        | _ => false
+      if !hit then
+        return .error s!"expected axiomWeakened for CertBase.sneakyAxiom, got {repr fs}"
+    | other => return .error s!"attack 3a (custom axiom escalation) was NOT refused: {repr other}"
+
+    -- Attack 3b: axiomWeakened (`native_decide` / `Lean.ofReduceBool`) must be refused.
+    let decRoot : AspergillusV2.Certificate.ProtectedRoot :=
+      { name := `CertBase.decSpec, reason := .enforcesLedger }
+    let decClosure := AspergillusV2.Certificate.computeProtectedClosure baseEnv [decRoot]
+    match AspergillusV2.Certificate.verifyProtectedClosure baseEnv atkReduceBoolEnv decClosure with
+    | .refused fs =>
+      let hit := fs.toList.any fun
+        | .axiomWeakened `CertBase.decSpec ax _ =>
+          ax == `Lean.ofReduceBool || hasSub ax.toString "native_decide"
+        | _ => false
+      if !hit then
+        return .error s!"expected axiomWeakened for Lean.ofReduceBool / native_decide, got {repr fs}"
+    | other => return .error s!"attack 3b (Lean.ofReduceBool escalation) was NOT refused: {repr other}"
+
+    -- Valid Tier-2 bridge: reshaped aliasSpec with kernel-replayed Cand.T → Base.T bridge.
+    let aliasRoot : AspergillusV2.Certificate.ProtectedRoot :=
+      { name := `CertBase.aliasSpec, reason := .enforcesLedger }
+    let aliasClosure := AspergillusV2.Certificate.computeProtectedClosure baseEnv [aliasRoot]
+    let witness ←
+      match ← AspergillusV2Shell.CertificateOps.verifyEntailmentBridge
+          baseEnv bridgeCandEnv `CertBase.aliasSpec
+          (.proofExpr `aliasBridge bridgeProofExpr) with
+      | .ok w => pure w
+      | .error f => return .error s!"valid Tier-2 bridge was rejected: {repr f}"
+    match AspergillusV2.Certificate.verifyProtectedClosure baseEnv bridgeCandEnv aliasClosure [witness] with
+    | .entailedByBridge ws =>
+      if !ws.toList.any (fun w => w.rootName == `CertBase.aliasSpec && w.bridgeName == `aliasBridge) then
+        return .error s!"expected witness for aliasSpec/aliasBridge, got {repr ws}"
+    | other => return .error s!"expected entailedByBridge verdict, got {repr other}"
+
+    -- Negative Tier-2 bridge check: forged `True.intro` proof must be rejected by kernel replay.
+    match ← AspergillusV2Shell.CertificateOps.verifyEntailmentBridge
+        baseEnv bridgeCandEnv `CertBase.aliasSpec
+        (.proofExpr `forgedBridge (Lean.mkConst ``True.intro)) with
+    | .error (.replayFailed `CertBase.aliasSpec _) => pure ()
+    | other => return .error s!"forged True.intro bridge was NOT rejected with replayFailed: {repr other}"
+
+    -- Negative Tier-2 bridge check: `sorryAx` bridge proof must be rejected with axiomWeakened.
+    let (baseAliasTy, candAliasTy) ←
+      match baseEnv.find? `CertBase.aliasSpec, bridgeCandEnv.find? `CertBase.aliasSpec with
+      | some bi, some ci => pure (bi.type, ci.type)
+      | _, _ => return .error "CertBase.aliasSpec missing from base or cand env"
+    let expectedBridgeTy := Lean.Expr.forallE `hCand candAliasTy (baseAliasTy.liftLooseBVars 0 1) .default
+    let sorryBridge := Lean.mkApp2 (Lean.mkConst ``sorryAx [Lean.Level.zero]) expectedBridgeTy (Lean.mkConst ``Bool.false)
+    match ← AspergillusV2Shell.CertificateOps.verifyEntailmentBridge
+        baseEnv bridgeCandEnv `CertBase.aliasSpec
+        (.proofExpr `sorryBridge sorryBridge) with
+    | .error (.axiomWeakened `CertBase.aliasSpec ``sorryAx _) => pure ()
+    | other => return .error s!"sorryAx bridge was NOT rejected with axiomWeakened: {repr other}"
+
+    -- Verify the same bridge witness CANNOT authorize a weakened statement.
+    match AspergillusV2.Certificate.verifyProtectedClosure baseEnv atkStmtEnv safeClosure [witness] with
+    | .refused _ => pure ()
+    | other => return .error s!"mismatched BridgeWitness wrongly accepted safeSpec: {repr other}"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
@@ -3452,7 +3735,11 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("core-obligation-relax / kernel-proved CoreObligation targets across all 4 archetypes pass with benign getD/headD/getLastD/getDM",
       runCoreObligationRelaxationPositiveE2E ops bin scratch lakeEnv),
     ("external-tool / ExternalTool & ExitPolicy boundary exhaustiveness",
-      runExternalToolBoundaryCheck)]
+      runExternalToolBoundaryCheck),
+    ("temper-cli / aspergillus --json temper --check tour (clean exit 0, dirty exit 1, apply fails closed)",
+      runTemperCheckCliE2E ops bin template scratch lakeEnv),
+    ("certificate / transitive closure attacks (alteredReachableDef, unentailedStatement, axiomWeakened) and valid Tier-2 bridge",
+      runCertificateE2E ops searchPathMutex scratch)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

@@ -20,10 +20,14 @@ inductive OutputMode where
   | json
   deriving Repr, BEq, DecidableEq
 
-/-- Closed Slice-0 subcommands. -/
-inductive Slice0Subcommand where
+/-- Closed CLI subcommands. -/
+inductive CliSubcommand where
   | check
+  | temper
   deriving Repr, BEq, DecidableEq
+
+/-- Backward-compatible alias for `CliSubcommand`. -/
+abbrev Slice0Subcommand := CliSubcommand
 
 /-- Closed global flags recognised as the leading token of an invocation. -/
 inductive GlobalFlag where
@@ -33,15 +37,28 @@ inductive GlobalFlag where
   | json
   deriving Repr, BEq, DecidableEq
 
-namespace Slice0Subcommand
+/-- Closed subcommand flags accepted by `temper`. -/
+inductive TemperFlag where
+  | check
+  deriving Repr, BEq, DecidableEq
 
-def token : Slice0Subcommand → String
-  | .check => "check"
+/-- Closed execution mode for `temper`. -/
+inductive TemperMode where
+  | checkOnly
+  | apply
+  deriving Repr, BEq, DecidableEq
 
-def summary : Slice0Subcommand → String
-  | .check => "Run TypeDoctrine over a repository (default: current directory)"
+namespace CliSubcommand
 
-end Slice0Subcommand
+def token : CliSubcommand → String
+  | .check  => "check"
+  | .temper => "temper"
+
+def summary : CliSubcommand → String
+  | .check  => "Run TypeDoctrine over a repository (default: current directory)"
+  | .temper => "Audit or deterministically temper a repository (use --check for read-only audit)"
+
+end CliSubcommand
 
 namespace GlobalFlag
 
@@ -59,9 +76,19 @@ def description : GlobalFlag → String
 
 end GlobalFlag
 
-def allSubcommands : List Slice0Subcommand := [.check]
+namespace TemperFlag
 
-@[simp] theorem mem_allSubcommands (c : Slice0Subcommand) : c ∈ allSubcommands := by
+def token : TemperFlag → String
+  | .check => "--check"
+
+def description : TemperFlag → String
+  | .check => "Read-only audit over Dedupe, contraction candidates, and Certificate (exit 1 if findings exist)"
+
+end TemperFlag
+
+def allSubcommands : List CliSubcommand := [.check, .temper]
+
+@[simp] theorem mem_allSubcommands (c : CliSubcommand) : c ∈ allSubcommands := by
   cases c <;> simp [allSubcommands]
 
 theorem allSubcommands_nodup : allSubcommands.Nodup := by decide
@@ -73,9 +100,16 @@ def allGlobalFlags : List GlobalFlag := [.helpShort, .helpLong, .helpWord, .json
 
 theorem allGlobalFlags_nodup : allGlobalFlags.Nodup := by decide
 
+def allTemperFlags : List TemperFlag := [.check]
+
+@[simp] theorem mem_allTemperFlags (f : TemperFlag) : f ∈ allTemperFlags := by
+  cases f <;> simp [allTemperFlags]
+
+theorem allTemperFlags_nodup : allTemperFlags.Nodup := by decide
+
 /-- Every token that may begin an invocation, derived from the two closed tables. -/
 def allKnownLeadingTokens : List String :=
-  (allGlobalFlags.map GlobalFlag.token) ++ (allSubcommands.map Slice0Subcommand.token)
+  (allGlobalFlags.map GlobalFlag.token) ++ (allSubcommands.map CliSubcommand.token)
 
 /-- Look a token up in a closed table. -/
 def lookupToken {α : Type} (tokenOf : α → String) (table : List α) (tok : String) : Option α :=
@@ -91,23 +125,30 @@ theorem lookupToken_eq_none {α : Type} {tokenOf : α → String} {table : List 
     lookupToken GlobalFlag.token allGlobalFlags f.token = some f := by
   cases f <;> decide
 
-@[simp] theorem lookupToken_subcommand (c : Slice0Subcommand) :
-    lookupToken Slice0Subcommand.token allSubcommands c.token = some c := by
+@[simp] theorem lookupToken_subcommand (c : CliSubcommand) :
+    lookupToken CliSubcommand.token allSubcommands c.token = some c := by
   cases c <;> decide
 
-/-- `--help` text, derived directly from `allSubcommands` and `allGlobalFlags`. -/
+@[simp] theorem lookupToken_temperFlag (f : TemperFlag) :
+    lookupToken TemperFlag.token allTemperFlags f.token = some f := by
+  cases f <;> decide
+
+/-- `--help` text, derived directly from `allSubcommands`, `allGlobalFlags`, and `allTemperFlags`. -/
 def helpText : String :=
   String.intercalate "\n" (
-    [ "aspergillus v2 — pure Lean 4.35.0 doctrine checker"
+    [ "aspergillus v2 — pure Lean 4.35.0 doctrine checker & deterministic temperer"
     , ""
     , "Usage:"
-    , s!"  aspergillus [{GlobalFlag.json.token}] {Slice0Subcommand.check.token} [REPO_PATH]"
+    , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.check.token} [REPO_PATH]"
+    , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.temper.token} [{TemperFlag.check.token}] [REPO_PATH]"
     , s!"  aspergillus {GlobalFlag.helpLong.token}"
     , ""
     , "Commands:" ]
     ++ allSubcommands.map (fun c => s!"  {c.token}  {c.summary}")
     ++ ["", "Flags:"]
-    ++ allGlobalFlags.map (fun f => s!"  {f.token}  {f.description}"))
+    ++ allGlobalFlags.map (fun f => s!"  {f.token}  {f.description}")
+    ++ ["", "Temper flags:"]
+    ++ allTemperFlags.map (fun f => s!"  {f.token}  {f.description}"))
 
 /-- One raw command-line argument; the empty argument is a closed case, not a raw `String`. -/
 inductive CliArg where
@@ -149,7 +190,8 @@ end RepoSelection
 
 inductive CliCommand where
   | help
-  | check (repo : RepoSelection)
+  | check  (repo : RepoSelection)
+  | temper (temperMode : TemperMode) (repo : RepoSelection)
   deriving Repr, BEq, DecidableEq
 
 structure CliInvocation where
@@ -199,6 +241,23 @@ def parseCheckTail (mode : OutputMode) (repo : RepoSelection) :
         | .ok p    => parseCheckTail mode (.explicit p) rest
         | .error _ => .error .emptyRepoPath
 
+/-- Arguments after `temper`: optional `--check`, `--json` anywhere, at most one repository path. -/
+def parseTemperTail (mode : OutputMode) (tMode : TemperMode) (repo : RepoSelection) :
+    List String → Except CliParseError CliInvocation
+  | []        => .ok ⟨mode, .temper tMode repo⟩
+  | a :: rest =>
+    if a = GlobalFlag.json.token then parseTemperTail .json tMode repo rest
+    else
+      match lookupToken TemperFlag.token allTemperFlags a with
+      | some .check => parseTemperTail mode .checkOnly repo rest
+      | none =>
+        match repo with
+        | .explicit _ => .error (refuseWith .unexpectedExtraArgs a)
+        | .currentDir =>
+          match NonEmptyText.parse a with
+          | .ok p    => parseTemperTail mode tMode (.explicit p) rest
+          | .error _ => .error .emptyRepoPath
+
 /-- Dispatch on the leading token via the closed tables. -/
 def parseFrom (mode : OutputMode) : List String → Except CliParseError CliInvocation
   | []         => .ok ⟨mode, .help⟩
@@ -209,12 +268,13 @@ def parseFrom (mode : OutputMode) : List String → Except CliParseError CliInvo
     | some .helpLong  => parseHelpTail mode rest
     | some .helpWord  => parseHelpTail mode rest
     | none =>
-      match lookupToken Slice0Subcommand.token allSubcommands tok with
-      | some .check => parseCheckTail mode .currentDir rest
-      | none        => .error (refuseWith .unknownToken tok)
+      match lookupToken CliSubcommand.token allSubcommands tok with
+      | some .check  => parseCheckTail mode .currentDir rest
+      | some .temper => parseTemperTail mode .apply .currentDir rest
+      | none         => .error (refuseWith .unknownToken tok)
 
 /-- Total pure parser: `[]`, `-h`, `--help`, `help`, `[--json] check [REPO_PATH]`,
-    `check --json [REPO_PATH]`, `check [REPO_PATH] --json`.
+    `[--json] temper [--check] [REPO_PATH]` (with `--json` / `--check` accepted in any order).
     Enforces: INV-CONTRACT-01 -/
 def parseArgs (args : List String) : Except CliParseError CliInvocation :=
   parseFrom .text args
@@ -228,7 +288,7 @@ theorem cli_unknown_leading_token_refused (tok : String) (rest : List String)
     ∃ e, parseArgs (tok :: rest) = .error e := by
   have hf : tok ∉ allGlobalFlags.map GlobalFlag.token := fun hm =>
     h (List.mem_append_left _ hm)
-  have hs : tok ∉ allSubcommands.map Slice0Subcommand.token := fun hm =>
+  have hs : tok ∉ allSubcommands.map CliSubcommand.token := fun hm =>
     h (List.mem_append_right _ hm)
   exact ⟨refuseWith .unknownToken tok, by
     simp only [parseArgs, parseFrom, lookupToken_eq_none hf, lookupToken_eq_none hs]⟩

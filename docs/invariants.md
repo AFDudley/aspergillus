@@ -71,6 +71,8 @@ Contraction, and `ExprCompression` invariants end-to-end through the compiled
   `AspergillusV2.Dedupe.AntiUnify` buckets `parametric` `DedupeIR` targets in O(N) time by `(targetKind, hasSelfRec, topMatchedInductive?, depth-3 Merkle hash bag)` with exact multiset Jaccard ≥ 1/3 retrieval, runs linear-time higher-order pattern anti-unification terminating well-foundedly on `lIdx + rIdx` (zero fuel), and retains only proof-carrying `MdlCluster`s with at least two instances, hole arity at most `5`, positive `sharedNodes`, `2 * sharedNodes ≥ maxMemberNodes`, and strictly positive Stitch MDL `netSavings`.
 - **INV-DEDUPE-03** (`machine-clause`, rung: `Construction + Proof`, Formal Concept Analysis):
   `AspergillusV2.Fca` computes formal concepts over proof-carrying 64-bit `PackedBitSet` contexts (`AspergillusV2.Types.Values.BitSet`) via fuel-free Ganter `NextClosure` and sparse meet-closure, proving the Galois connection adjunction (`A ⊆ B′ ↔ B ⊆ A′`), closure idempotence, permutation-invariant `cover` determinism, and antichain intent coverage.
+- **INV-CERT-01** (`machine-clause`, rung: `Construction + Proof + Check`, Transitive Certificate Preservation):
+  `AspergillusV2.Certificate` computes the transitive constant-dependency closure of every protected theorem's elaborated `type`, verifies α-identical closure constants and non-weakened standard axioms (blocking indirect helper-definition weakening, direct statement weakening, and axiom escalation), and accepts reshaped protected theorems strictly with a `Lean.Kernel.Environment.replay`-verified `BridgeWitness`.
 
 ## 5. Four Temporal & Operational Properties (`process.md` §3.2)
 

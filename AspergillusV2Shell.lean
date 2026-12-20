@@ -2,6 +2,7 @@ import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.Store
 import AspergillusV2Shell.DoctrineOps
 import AspergillusV2Shell.ContractionOps
+import AspergillusV2Shell.CertificateOps
 import AspergillusV2Shell.Doctrine
 import AspergillusV2Shell.Trampoline
 import AspergillusV2Shell.TestHarness
