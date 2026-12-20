@@ -69,6 +69,8 @@ Contraction, and `ExprCompression` invariants end-to-end through the compiled
   `AspergillusV2.Dedupe` partitions declarations into closed disjoint `DedupeChannel`s, lowers declarations into DAG-memoized `DedupeIR` with μ-self-recursion, local matcher inlining, and `BinderInfo`/`Prop`-argument erasure, isolates elaborated proof bloat under `proofBloatHotspots`, and enforces blocking `duplicateDefinition` and all-scope Di Cosmo `duplicateTheoremStatement` checks deterministically with exact finding-count conservation.
 - **INV-DEDUPE-02** (`machine-clause`, rung: `Construction + Proof + Check`, Near-Miss Higher-Order Pattern Anti-Unification):
   `AspergillusV2.Dedupe.AntiUnify` buckets `parametric` `DedupeIR` targets in O(N) time by `(targetKind, hasSelfRec, topMatchedInductive?, depth-3 Merkle hash bag)` with exact multiset Jaccard ≥ 1/3 retrieval, runs linear-time higher-order pattern anti-unification terminating well-foundedly on `lIdx + rIdx` (zero fuel), and retains only proof-carrying `MdlCluster`s with at least two instances, hole arity at most `5`, positive `sharedNodes`, `2 * sharedNodes ≥ maxMemberNodes`, and strictly positive Stitch MDL `netSavings`.
+- **INV-DEDUPE-03** (`machine-clause`, rung: `Construction + Proof`, Formal Concept Analysis):
+  `AspergillusV2.Fca` computes formal concepts over proof-carrying 64-bit `PackedBitSet` contexts (`AspergillusV2.Types.Values.BitSet`) via fuel-free Ganter `NextClosure` and sparse meet-closure, proving the Galois connection adjunction (`A ⊆ B′ ↔ B ⊆ A′`), closure idempotence, permutation-invariant `cover` determinism, and antichain intent coverage.
 
 ## 5. Four Temporal & Operational Properties (`process.md` §3.2)
 

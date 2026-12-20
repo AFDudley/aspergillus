@@ -1,6 +1,7 @@
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
+import AspergillusV2.Types.Values.BitSet
 import AspergillusV2.Types.Domain
 import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
@@ -15,6 +16,7 @@ import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe.AntiUnify
 import AspergillusV2.Dedupe
+import AspergillusV2.Fca
 import AspergillusV2.Cli
 import AspergillusV2.Machine.Slice0
 import AspergillusV2.TestHarnessSpec

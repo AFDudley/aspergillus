@@ -6,6 +6,7 @@ import AspergillusV2.TypeDoctrine
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe
+import AspergillusV2.Fca
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.TestHarness
@@ -3189,6 +3190,140 @@ end AntiUnifyFixture
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runFcaE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "fca-e2e"
+  try
+    IO.FS.createDirAll dir
+    let structSrc :=
+      "namespace FcaStructs\n\n" ++
+      "structure NetConfigAlpha where\n" ++
+      "  hostName : String\n" ++
+      "  maxRetryCount : Nat\n" ++
+      "  timeoutMs : Nat\n" ++
+      "  alphaOnly : Bool\n\n" ++
+      "structure NetConfigBeta where\n" ++
+      "  host_name : String\n" ++
+      "  max_retry_count : Nat\n" ++
+      "  timeout_ms : Nat\n" ++
+      "  betaOnly : Nat\n\n" ++
+      "structure UnrelatedRecord where\n" ++
+      "  label : String\n" ++
+      "  version : Nat\n\n" ++
+      "end FcaStructs\n"
+    let premSrc :=
+      "namespace FcaPremises\n\n" ++
+      "structure Carrier where\n" ++
+      "  val : Nat\n\n" ++
+      "def Carrier.unwrap (c : Carrier) : Nat := c.val\n\n" ++
+      "theorem thmA (x y : Nat) (h1 : x < y) (h2 : y < 100) [Decidable (x = y)] : x < 100 := by\n" ++
+      "  omega\n\n" ++
+      "theorem thmB (a b : Nat) (h : a < b ∧ b < 100) : a < 100 := by\n" ++
+      "  omega\n\n" ++
+      "theorem thmC (c : Carrier) (b : Nat) (h1 : c.unwrap < b) (h2 : b < 100) : c.unwrap < 100 := by\n" ++
+      "  omega\n\n" ++
+      "theorem thmUnrelated (s : String) (_h : s.length = 0) : True := trivial\n\n" ++
+      "def decEqPred {α : Type} [DecidableEq α] (u v : α) : Prop := u = v\n" ++
+      "theorem thmDecEqInstA (x y : Nat) (_h : @decEqPred Nat instDecidableEqNat x y) : True := trivial\n" ++
+      "theorem thmDecEqInstB (m n : Nat) (_h : @decEqPred Nat (fun a b => Classical.propDecidable (a = b)) m n) : True := trivial\n\n" ++
+      "end FcaPremises\n"
+    let sysroot ← match ← compileLeanFiles ops dir
+        [("FcaStructs", structSrc), ("FcaPremises", premSrc)] with
+      | .ok s => pure s
+      | .error e => return .error e
+    let (envS, envP) ← searchPathMutex.atomically do
+      let prevSp ← Lean.searchPathRef.get
+      try
+        Lean.searchPathRef.set [dir, sysroot / "lib" / "lean"]
+        let eS ← Lean.importModules #[{ module := `FcaStructs }] {} (loadExts := false)
+        let eP ← Lean.importModules #[{ module := `FcaPremises }] {} (loadExts := false)
+        pure (eS, eP)
+      finally
+        Lean.searchPathRef.set prevSp
+    -- 1. Struct-field context: sibling bundle + camelCase/snake_case + prefix view + zero false bundles
+    let sctx := AspergillusV2.Fca.buildStructFieldContext envS [NonEmptyText.ofLiteral "FcaStructs"]
+    if sctx.objects.size != 3 then
+      return .error s!"expected 3 struct objects, got {sctx.objects.size}: {repr sctx.objects}"
+    let sAll := AspergillusV2.Fca.allConcepts sctx.ctx
+    let s2p := AspergillusV2.Fca.concepts2Plus sctx.ctx
+    let sAll2 := (sAll.filter fun c => c.extent.popCount ≥ 2).mergeSort fun a b =>
+      if a.extent == b.extent then true else a.extent.lexLt b.extent
+    if sAll2 != s2p then
+      return .error s!"allConcepts/concepts2Plus mismatch on structs: {sAll2.length} vs {s2p.length}"
+    -- Verify Galois closure on every enumerated concept
+    for c in sAll do
+      if sctx.ctx.intent c.extent != c.intent || sctx.ctx.extent c.intent != c.extent then
+        return .error "struct concept violates Galois closure"
+    let sCov1 := AspergillusV2.Fca.cover s2p
+    let sCov2 := AspergillusV2.Fca.cover s2p.reverse
+    if sCov1 != sCov2 then
+      return .error "struct cover is not permutation-deterministic"
+    let hasSiblingBundle := sCov1.any fun c =>
+      c.extent.popCount == 2 && c.intent.popCount ≥ 3
+    if !hasSiblingBundle then
+      return .error s!"expected sibling struct bundle with ≥3 shared attrs, got {repr sCov1}"
+    -- Confirm UnrelatedRecord is never bundled with NetConfigAlpha/Beta
+    let unrelatedIdx := sctx.objects.toList.idxOf? (NonEmptyText.ofLiteral "FcaStructs.UnrelatedRecord")
+    match unrelatedIdx with
+    | none => return .error "UnrelatedRecord missing from sctx.objects"
+    | some uIdx =>
+      let falseBundle := sCov1.any fun c => c.extent.get uIdx && c.intent.popCount ≥ 1
+      if falseBundle then
+        return .error s!"UnrelatedRecord falsely bundled in {repr sCov1}"
+    -- Verify antichain property on struct cover
+    for i in [0:sCov1.length] do
+      for j in [i + 1:sCov1.length] do
+        if let (some ci, some cj) := (sCov1[i]?, sCov1[j]?) then
+          if cj.intent.isSubset ci.intent then
+            return .error s!"struct cover violates antichain at ({i}, {j})"
+    -- 2. Theorem-premise context: And-split, bound-var canonicalization, carrier stripping, Subsingleton erasure
+    let pctx := AspergillusV2.Fca.buildTheoremPremiseContext envP
+      [NonEmptyText.ofLiteral "FcaPremises"] [`FcaPremises.Carrier.unwrap]
+    let pAll := AspergillusV2.Fca.allConcepts pctx.ctx
+    let p2p := AspergillusV2.Fca.concepts2Plus pctx.ctx
+    let pAll2 := (pAll.filter fun c => c.extent.popCount ≥ 2).mergeSort fun a b =>
+      if a.extent == b.extent then true else a.extent.lexLt b.extent
+    if pAll2 != p2p then
+      return .error s!"allConcepts/concepts2Plus mismatch on premises: {pAll2.length} vs {p2p.length}"
+    for c in pAll do
+      if pctx.ctx.intent c.extent != c.intent || pctx.ctx.extent c.intent != c.extent then
+        return .error "premise concept violates Galois closure"
+    let pCov1 := AspergillusV2.Fca.cover p2p
+    let pCov2 := AspergillusV2.Fca.cover p2p.reverse
+    if pCov1 != pCov2 then
+      return .error "premise cover is not permutation-deterministic"
+    let hasPremBundle := pCov1.any fun c =>
+      c.extent.popCount == 3 && c.intent.popCount == 2
+    if !hasPremBundle then
+      return .error s!"expected 3-theorem × 2-premise bundle (thmA, thmB, thmC), got {repr pCov1} (objs={repr pctx.objects}, attrs={repr pctx.attrs})"
+    let decAIdx := pctx.objects.toList.idxOf? (NonEmptyText.ofLiteral "FcaPremises.thmDecEqInstA")
+    let decBIdx := pctx.objects.toList.idxOf? (NonEmptyText.ofLiteral "FcaPremises.thmDecEqInstB")
+    match decAIdx, decBIdx with
+    | some ia, some ib =>
+      let hasDecEqBundle := pCov1.any fun c =>
+        c.extent.get ia && c.extent.get ib && c.intent.popCount ≥ 1
+      if !hasDecEqBundle then
+        return .error s!"expected Subsingleton DecidableEq erasure bundle for thmDecEqInstA/B, got {repr pCov1} (attrs={repr pctx.attrs})"
+    | _, _ =>
+      return .error s!"thmDecEqInstA/B missing from pctx.objects: {repr pctx.objects}"
+    -- Confirm thmUnrelated is never falsely bundled
+    let uThmIdx := pctx.objects.toList.idxOf? (NonEmptyText.ofLiteral "FcaPremises.thmUnrelated")
+    match uThmIdx with
+    | some idx =>
+      if pCov1.any fun c => c.extent.get idx && c.intent.popCount ≥ 1 then
+        return .error s!"thmUnrelated falsely bundled in {repr pCov1}"
+    | none => pure ()
+    -- Verify antichain property on premise cover
+    for i in [0:pCov1.length] do
+      for j in [i + 1:pCov1.length] do
+        if let (some ci, some cj) := (pCov1[i]?, pCov1[j]?) then
+          if cj.intent.isSubset ci.intent then
+            return .error s!"premise cover violates antichain at ({i}, {j})"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 /-! ### Driver -/
 
 private def report (failures : IO.Ref (Array String)) (label : String) (r : Except String Unit) : IO Unit :=
@@ -3308,6 +3443,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runDedupeAuditRegressionsE2E ops searchPathMutex scratch),
     ("dedupe / Engine 2 AntiUnify (Krivine, unfolders, graph walks, monomorphic theorems) & Inhabited/BEq negative control",
       runDedupeAntiUnifyAndInstControlE2E ops searchPathMutex scratch),
+    ("fca / PackedBitSet Ganter NextClosure, Galois closure, antichain cover, struct & premise bundles, zero false bundles",
+      runFcaE2E ops searchPathMutex scratch),
     ("region-confinement / PureCore.Chart + AppShell.Trampoline positive pass",
       runRegionConfinementPositiveE2E ops bin scratch lakeEnv),
     ("meta-test-emitter-surface / metaLib + testLib + emitterLibs + hygienic elab + proved emitter + anchored surfaces positive pass",
