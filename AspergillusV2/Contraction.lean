@@ -1,7 +1,10 @@
 import AspergillusV2.Types.Values
+import AspergillusV2.SyntaxPatch
 
 /-!
   Pure deterministic HDD/Perses byte-span contraction engine (`AspergillusV2.Contraction`).
+  - Delegates shared `ByteSpan`, `SubtreeAnchor`, and raw byte splicing to
+    `AspergillusV2.SyntaxPatch`, specializing `SpanEdit` with strict per-span byte shrinkage.
   - Enforces `INV-LIFT-04` (`SubtreeAnchor`), `INV-TEMP-04` (`SpanEdit.strictlyShrinks` +
     `applySpanEdit_strictly_shrinks`), and `INV-TEMP-03` (`stepContraction_rank_decreases` +
     `contraction_terminates`) structurally and in the Lean kernel.
@@ -12,38 +15,12 @@ import AspergillusV2.Types.Values
 namespace AspergillusV2.Contraction
 
 open AspergillusV2.Types.Values
+open AspergillusV2.SyntaxPatch
 
-/-- Half-open UTF-8 byte span `[startByte, endByte)` with `startByte ≤ endByte` by construction. -/
-structure ByteSpan where
-  startByte : ByteOffset
-  endByte   : ByteOffset
-  valid     : startByte.val ≤ endByte.val
-  deriving Repr, DecidableEq
+export AspergillusV2.SyntaxPatch (ByteSpan SubtreeAnchor ByteSpan.len ByteSpan.parse ByteSpan.ofProof ByteSpan.len_eq)
 
-namespace ByteSpan
-
-def len (s : ByteSpan) : Nat := s.endByte.val - s.startByte.val
-
-def parse (startOff endOff : ByteOffset) : Except String ByteSpan :=
-  if h : startOff.val ≤ endOff.val then .ok ⟨startOff, endOff, h⟩
-  else .error s!"invalid byte span: start {startOff.val} > end {endOff.val}"
-
-def ofProof (startOff endOff : ByteOffset) (h : startOff.val ≤ endOff.val) : ByteSpan :=
-  ⟨startOff, endOff, h⟩
-
-@[simp] theorem len_eq (s : ByteSpan) : s.len = s.endByte.val - s.startByte.val := rfl
-
-instance : BEq ByteSpan := ⟨fun a b => a.startByte == b.startByte && a.endByte == b.endByte⟩
-
-end ByteSpan
-
-/-- Byte span anchored to a named concrete syntax subtree (`INV-LIFT-04`). -/
-structure SubtreeAnchor where
-  nodeKind : NonEmptyText
-  span     : ByteSpan
-  deriving Repr, BEq, DecidableEq
-
-/-- Strictly shrinking byte-span edit anchored to a CST subtree (`INV-TEMP-04`). -/
+/-- Strictly shrinking byte-span edit anchored to a CST subtree (`INV-TEMP-04`),
+    refining `SyntaxPatch.RawSpanPatch`. -/
 structure SpanEdit where
   anchor          : SubtreeAnchor
   replacement     : SourceBytes
@@ -51,6 +28,10 @@ structure SpanEdit where
   deriving Repr, DecidableEq
 
 namespace SpanEdit
+
+/-- Forget the shrink witness to view a `SpanEdit` as a general `SyntaxPatch.RawSpanPatch`. -/
+def toRawPatch (edit : SpanEdit) : RawSpanPatch :=
+  ⟨edit.anchor, edit.replacement⟩
 
 def delete (anchor : SubtreeAnchor) (hPos : 0 < anchor.span.len) : SpanEdit :=
   ⟨anchor, SourceBytes.empty, hPos⟩
@@ -129,23 +110,18 @@ def candidateOrder (a b : SpanEdit) : Bool :=
 def sortCandidatesDescending (edits : List SpanEdit) : List SpanEdit :=
   edits.mergeSort candidateOrder
 
-/-- Splice `[0, startByte) ++ replacement ++ [endByte, src.size)` into `src`. -/
+/-- Splice `[0, startByte) ++ replacement ++ [endByte, src.size)` into `src` via `SyntaxPatch`. -/
 def applySpanEdit (src : ByteArray) (edit : SpanEdit)
-    (_hInBounds : edit.anchor.span.endByte.val ≤ src.size) : ByteArray :=
-  src.extract 0 edit.anchor.span.startByte.val ++
-  edit.replacement.raw ++
-  src.extract edit.anchor.span.endByte.val src.size
+    (hInBounds : edit.anchor.span.endByte.val ≤ src.size) : ByteArray :=
+  applyRawSpanPatch src edit.toRawPatch hInBounds
 
 /-- Exact resulting byte length after applying an in-bounds `SpanEdit`. -/
 theorem applySpanEdit_size (src : ByteArray) (edit : SpanEdit)
     (hInBounds : edit.anchor.span.endByte.val ≤ src.size) :
     (applySpanEdit src edit hInBounds).size =
       edit.anchor.span.startByte.val + edit.replacement.size +
-        (src.size - edit.anchor.span.endByte.val) := by
-  have hStart : edit.anchor.span.startByte.val ≤ edit.anchor.span.endByte.val :=
-    edit.anchor.span.valid
-  simp only [applySpanEdit, ByteArray.size_append, ByteArray.size_extract, SourceBytes.size_eq]
-  omega
+        (src.size - edit.anchor.span.endByte.val) :=
+  applyRawSpanPatch_size src edit.toRawPatch hInBounds
 
 /-- Every in-bounds `SpanEdit` strictly decreases byte length (`INV-TEMP-04`). -/
 theorem applySpanEdit_strictly_shrinks (src : ByteArray) (edit : SpanEdit)

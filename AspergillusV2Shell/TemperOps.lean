@@ -1,0 +1,206 @@
+import Lean
+import AspergillusV2.Types.Values
+import AspergillusV2.Types.Values.Count
+import AspergillusV2.KernelEnv
+import AspergillusV2.TypeDoctrine
+import AspergillusV2.Certificate
+import AspergillusV2.SyntaxPatch
+import AspergillusV2.ShellSupport
+import AspergillusV2Shell.ExternalTool
+
+/-!
+  Thin in-process `Lean.Syntax` reprinting, command splicing, and candidate elaboration shell
+  (`AspergillusV2Shell.TemperOps`).
+  - Zero `leanprover-community/repl`, zero `ExternalTool` / `IO.Process` subprocess calls,
+    zero `unsafe`, zero `enableInitializersExecution`, zero `partial`, zero `sorry`,
+    zero `!`/`getD`/`panic*`.
+  - All pure types and helpers (`ParsedCommand`, `TacticSnapshot`, `ElabCandidateResult`,
+    `CommandBoundary`, `GoalClosureState`, `MVarEscapeState`, `ElabStatus`, `ReplayStatus`,
+    `BadAxiomUsage`, `parseCommandsLoop`, `applyCommandPatches`, `collectTreeTactics`,
+    `sortTacticSnapshots`) live in `AspergillusV2.ShellSupport`; this thin shell executes
+    `Lean.importModules`, `Lean.PrettyPrinter`, `Lean.Elab.IO.processCommands`,
+    `IO.getNumHeartbeats`, and `Lean.Kernel.Environment.replay` strictly in-process.
+-/
+
+namespace AspergillusV2Shell.TemperOps
+
+open Lean
+open AspergillusV2.Types.Values
+open AspergillusV2.KernelEnv
+open AspergillusV2.TypeDoctrine
+open AspergillusV2.Certificate
+open AspergillusV2.SyntaxPatch
+open AspergillusV2.ShellSupport
+
+export AspergillusV2.ShellSupport (
+  CommandBoundary
+  ParsedCommand
+  GoalClosureState
+  MVarEscapeState
+  TacticSnapshot
+  ElabStatus
+  ReplayStatus
+  BadAxiomUsage
+  ElabCandidateResult
+  applyCommandPatches
+)
+
+/-- Load parent `.olean` modules once from `searchPath` with `loadExts := true` (empty plugin
+    array `#[]`, zero subprocess calls) after enabling Lean frontend initializers exclusively
+    through `ExternalTool.enableLeanFrontendInitializers` (called only on the `temper` path,
+    never on `aspergillus check`). -/
+def preloadEnvWithParsers (searchPath : Lean.SearchPath) (imports : Array Lean.Import) :
+    IO (Except String Environment) := do
+  let prevSearchPath ← Lean.searchPathRef.get
+  try
+    if !searchPath.isEmpty then
+      Lean.searchPathRef.set searchPath
+    let effImports := if imports.isEmpty then #[{ module := `Init }] else imports
+    ExternalTool.enableLeanFrontendInitializers
+    match ← (Lean.importModules effImports {} (loadExts := true)).toBaseIO with
+    | .error err =>
+      return .error s!"preloadEnvWithParsers: Lean.importModules failed: {err}"
+    | .ok env =>
+      return .ok env
+  finally
+    Lean.searchPathRef.set prevSearchPath
+
+/-- Parse a `.lean` source buffer into `(headerSyntax, commands)` with exact original byte spans. -/
+def parseCommandsWithSpans (env : Environment) (fileName : String) (src : SourceBytes) :
+    IO (Except String (Lean.Syntax × List ParsedCommand)) := do
+  let some srcStr := String.fromUTF8? src.raw
+    | return .error s!"file '{fileName}' is not valid UTF-8"
+  let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let (hdr, initSt, hdrMsgs) ←
+    match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
+    | .ok r => pure r
+    | .error e => return .error s!"Lean.Parser.parseHeader failed on '{fileName}': {e}"
+  if hdrMsgs.hasErrors then
+    let errs ← hdrMsgs.toList.filterMapM fun msg =>
+      if msg.severity == .error then do pure (some (← msg.toString)) else pure none
+    return .error s!"header parse error in '{fileName}': {String.intercalate "; " errs}"
+  return (parseCommandsLoop env inputCtx src initSt []).map (fun cmds => (hdr, cmds))
+
+/-- Reprint a `Lean.Syntax` command in-process via `Lean.PrettyPrinter.parenthesizeCommand`
+    and `Lean.PrettyPrinter.formatCommand`. -/
+def reprintCommand (env : Environment) (cmd : Lean.Syntax)
+    (opts : Lean.Options := {}) (width : Nat := 100) : IO (Except String SourceBytes) := do
+  let ctx : Core.Context := {
+    fileName := "<temper-reprint>"
+    fileMap  := FileMap.ofString ""
+    options  := opts
+  }
+  let state : Core.State := { env := env }
+  let action : CoreM String := do
+    let stx ← Lean.PrettyPrinter.parenthesizeCommand cmd
+    let fmt ← Lean.PrettyPrinter.formatCommand stx
+    pure (fmt.pretty width)
+  match ← (action.run' ctx state).toBaseIO with
+  | .error e =>
+    let msg ← e.toMessageData.toString
+    return .error s!"reprintCommand failed: {msg}"
+  | .ok rendered =>
+    match SourceBytes.parse rendered.toUTF8 with
+    | .ok sb => return .ok sb
+    | .error e => return .error s!"reprintCommand produced invalid buffer: {e}"
+
+/-- Reprint `newCmd` and package it as a `RawSpanPatch` anchored to `target.anchor`. -/
+def patchCommandWithSyntax (env : Environment) (target : ParsedCommand) (newCmd : Lean.Syntax)
+    (opts : Lean.Options := {}) (width : Nat := 100) : IO (Except String RawSpanPatch) := do
+  match ← reprintCommand env newCmd opts width with
+  | .error e => return .error e
+  | .ok bytes => return .ok { anchor := target.anchor, replacement := bytes }
+
+/-- Elaborate candidate Lean source in-memory against `baseEnv`, extract `InfoTree` tactic
+    snapshots, measure deterministic `IO.getNumHeartbeats`, replay all new constants through
+    `Lean.Kernel.Environment.replay`, and fail closed on any error, replay rejection, or
+    non-standard axiom (`sorryAx`, `Lean.ofReduceBool`, custom axioms). -/
+def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : SourceBytes)
+    (opts : Lean.Options := {}) (maxHeartbeats : Nat := 200000) : IO ElabCandidateResult := do
+  let failClosed (msg : String) (hb : Nat := 0) (postEnv : Environment := baseEnv) :
+      ElabCandidateResult := {
+    status            := .rejected
+    errors            := [NonEmptyText.ofOr "elab error" msg]
+    warnings          := []
+    heartbeats        := FiniteCount.saturate hb
+    tactics           := []
+    newConstants      := {}
+    nonStandardAxioms := []
+    replay            := .clean
+    postEnv           := postEnv
+  }
+  let some srcStr := String.fromUTF8? src.raw
+    | return failClosed s!"candidate '{fileName}' is not valid UTF-8"
+  let effOpts := opts.set `maxHeartbeats maxHeartbeats
+  let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let cmdState0 := Elab.Command.mkState baseEnv {} effOpts
+  let cmdState := { cmdState0 with infoState := { cmdState0.infoState with enabled := true } }
+  let hb0 ← IO.getNumHeartbeats
+  let st ←
+    match ← (Elab.IO.processCommands inputCtx {} cmdState).toBaseIO with
+    | .ok r => pure r
+    | .error e =>
+      let hb1 ← IO.getNumHeartbeats
+      return failClosed s!"processCommands failed on '{fileName}': {e}" (hb1 - hb0)
+  let hb1 ← IO.getNumHeartbeats
+  let hbDelta := hb1 - hb0
+  let msgs := st.commandState.messages
+  let mut errors : List NonEmptyText := []
+  let mut warnings : List NonEmptyText := []
+  for msg in msgs.toList do
+    let txt ← msg.toString
+    match msg.severity with
+    | .error => errors := NonEmptyText.ofOr "elab error" txt :: errors
+    | .warning => warnings := NonEmptyText.ofOr "elab warning" txt :: warnings
+    | .information => pure ()
+  errors := errors.reverse
+  warnings := warnings.reverse
+  let tacticsRaw := st.commandState.infoState.trees.foldl (init := ([] : List TacticSnapshot))
+    fun acc tree => collectTreeTactics src.size src.valid tree acc
+  let tactics := sortTacticSnapshots tacticsRaw
+  let postEnv := st.commandState.env
+  let baseMap := envConstMap baseEnv
+  let postMap := envConstMap postEnv
+  let newConsts := collectNewConstants baseMap postMap
+  -- Replay all newly introduced constants independently through the Lean kernel.
+  let (replayStatus, replayedMap) ← do
+    if newConsts.isEmpty then
+      pure (ReplayStatus.clean, postMap)
+    else
+      match ← (Lean.Kernel.Environment.replay newConsts baseEnv.toKernelEnv).toBaseIO with
+      | .ok kEnv =>
+        let rEnv := Environment.ofKernelEnv kEnv
+        pure (ReplayStatus.clean, envConstMap rEnv)
+      | .error e =>
+        pure (ReplayStatus.failed (NonEmptyText.ofOr "kernel replay failed" s!"kernel replay failed: {e}"), postMap)
+  -- Reject any newly declared or transitively reachable non-standard axiom.
+  let mut badAxioms : List BadAxiomUsage := []
+  for (nm, ci) in newConsts.toList do
+    match ci with
+    | .axiomInfo _ =>
+      if !isStandardAxiom nm then
+        badAxioms := { declName := nm, axiomName := nm } :: badAxioms
+    | _ =>
+      let reachable := collectReachableAxioms replayedMap nm
+      for ax in reachable do
+        if !isStandardAxiom ax then
+          badAxioms := { declName := nm, axiomName := ax } :: badAxioms
+  badAxioms := badAxioms.mergeSort fun a b =>
+    a.declName.toString < b.declName.toString ||
+      (a.declName.toString == b.declName.toString && a.axiomName.toString ≤ b.axiomName.toString)
+  let replayOk := match replayStatus with | .clean => true | .failed _ => false
+  let status : ElabStatus :=
+    if errors.isEmpty && replayOk && badAxioms.isEmpty then .accepted else .rejected
+  return {
+    status            := status
+    errors            := errors
+    warnings          := warnings
+    heartbeats        := FiniteCount.saturate hbDelta
+    tactics           := tactics
+    newConstants      := newConsts
+    nonStandardAxioms := badAxioms
+    replay            := replayStatus
+    postEnv           := postEnv
+  }
+
+end AspergillusV2Shell.TemperOps

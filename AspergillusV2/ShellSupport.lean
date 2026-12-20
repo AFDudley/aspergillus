@@ -3,6 +3,7 @@ import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
 import AspergillusV2.TypeDoctrine
+import AspergillusV2.SyntaxPatch
 import AspergillusV2.Contraction
 import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.Machine.Slice0
@@ -20,6 +21,7 @@ namespace AspergillusV2.ShellSupport
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
 open AspergillusV2.TypeDoctrine
+open AspergillusV2.SyntaxPatch
 open AspergillusV2.Contraction
 open AspergillusV2.Machine.Slice0
 
@@ -439,5 +441,232 @@ def harvestCstBlocksPure (env : Lean.Environment) (inputCtx : Lean.Parser.InputC
   termination_by totalBytes - st.pos.byteIdx
   decreasing_by omega
   (go initSt []).reverse
+
+/-! ### Section 5: Pure Temper Command Parsing, Patching & `InfoTree` Types (Zero Raw Primitives) -/
+
+/-- Classification of a parsed top-level command boundary. -/
+inductive CommandBoundary where
+  | regular
+  | endOfInput
+  deriving Repr, BEq, DecidableEq
+
+/-- A single parsed top-level command paired with its exact original UTF-8 byte span. -/
+structure ParsedCommand where
+  stx      : Lean.Syntax
+  anchor   : SubtreeAnchor
+  boundary : CommandBoundary
+
+/-- Whether an elaborated tactic step closed a single goal (`1 → 0`). -/
+inductive GoalClosureState where
+  | closedSingleGoal
+  | openOrMultiGoal
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether an elaborated tactic step left any unassigned escaping metavariable. -/
+inductive MVarEscapeState where
+  | contained
+  | escaping
+  deriving Repr, BEq, DecidableEq
+
+/-- Snapshot of a single elaborated tactic step extracted from `InfoTree` (zero raw primitives). -/
+structure TacticSnapshot where
+  span        : ByteSpan
+  syntaxKind  : Lean.SyntaxNodeKind
+  goalsBefore : FiniteCount
+  goalsAfter  : FiniteCount
+  closure     : GoalClosureState
+  mvarEscape  : MVarEscapeState
+  deriving Repr, BEq
+
+/-- Closed acceptance outcome for an in-process candidate elaboration & kernel replay. -/
+inductive ElabStatus where
+  | accepted
+  | rejected
+  deriving Repr, BEq, DecidableEq
+
+/-- Closed kernel-replay outcome for an in-process candidate elaboration. -/
+inductive ReplayStatus where
+  | clean
+  | failed (detail : NonEmptyText)
+  deriving Repr, BEq, DecidableEq
+
+/-- Recorded use or declaration of a non-standard axiom (`sorryAx`, `Lean.ofReduceBool`, custom). -/
+structure BadAxiomUsage where
+  declName  : Lean.Name
+  axiomName : Lean.Name
+  deriving Repr, BEq, DecidableEq
+
+/-- Structured outcome of elaborating and kernel-replaying a candidate Lean buffer in-process
+    (zero raw primitives). -/
+structure ElabCandidateResult where
+  status            : ElabStatus
+  errors            : List NonEmptyText
+  warnings          : List NonEmptyText
+  heartbeats        : FiniteCount
+  tactics           : List TacticSnapshot
+  newConstants      : Std.HashMap Lean.Name Lean.ConstantInfo
+  nonStandardAxioms : List BadAxiomUsage
+  replay            : ReplayStatus
+  postEnv           : Lean.Environment
+
+namespace ElabCandidateResult
+
+def isAccepted (r : ElabCandidateResult) : Bool :=
+  match r.status with
+  | .accepted => true
+  | .rejected => false
+
+end ElabCandidateResult
+
+namespace TacticSnapshot
+
+def isClosedContained (t : TacticSnapshot) : Bool :=
+  match t.closure, t.mvarEscape with
+  | .closedSingleGoal, .contained => true
+  | _, _ => false
+
+end TacticSnapshot
+
+/-- Build an exact (non-line-snapped) `SubtreeAnchor` from `stx`'s `getPos?`/`getTailPos?`
+    inside `src`, preserving all surrounding comments and trivia byte-for-byte. -/
+def mkExactAnchor? (src : SourceBytes) (stx : Lean.Syntax) : Option SubtreeAnchor :=
+  match stx.getPos?, stx.getTailPos? with
+  | some p, some q =>
+    let startIdx := p.byteIdx
+    let endIdx := q.byteIdx
+    if h : startIdx ≤ endIdx ∧ endIdx ≤ src.raw.size then
+      have hEndMax : endIdx ≤ maxFileBytes := Nat.le_trans h.2 src.valid
+      have hStartMax : startIdx ≤ maxFileBytes := Nat.le_trans h.1 hEndMax
+      let span := ByteSpan.ofProof (ByteOffset.ofProof startIdx hStartMax)
+        (ByteOffset.ofProof endIdx hEndMax) h.1
+      match NonEmptyText.parse stx.getKind.toString with
+      | .ok nk => some { nodeKind := nk, span := span }
+      | .error _ => none
+    else none
+  | _, _ => none
+
+/-- Pure command parsing loop over `Lean.Parser.parseCommand`, terminating strictly on remaining
+    bytes `src.raw.size - st.pos.byteIdx` (zero fuel, zero `partial`). -/
+def parseCommandsLoop (env : Lean.Environment) (inputCtx : Lean.Parser.InputContext)
+    (src : SourceBytes) (st : Lean.Parser.ModuleParserState) (acc : List ParsedCommand) :
+    Except String (List ParsedCommand) :=
+  let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
+  let totalBytes := src.raw.size
+  if _hlt : st.pos.byteIdx < totalBytes then
+    let (cmd, st', msgs) := Lean.Parser.parseCommand inputCtx pmctx st {}
+    if msgs.hasErrors then
+      .error s!"parse error near byte {st.pos.byteIdx}"
+    else if cmd.getKind == ``Lean.Parser.Command.eoi then
+      .ok acc.reverse
+    else
+      let acc' :=
+        match mkExactAnchor? src cmd with
+        | some anchor => { stx := cmd, anchor := anchor, boundary := .regular } :: acc
+        | none => acc
+      if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
+        parseCommandsLoop env inputCtx src st' acc'
+      else
+        .ok acc'.reverse
+  else
+    .ok acc.reverse
+termination_by src.raw.size - st.pos.byteIdx
+decreasing_by omega
+
+/-- Validate disjointness and splice command patches into `src`, preserving 100% of untouched
+    spans (comments, whitespace, trivia) byte-for-byte. -/
+def applyCommandPatches (src : SourceBytes) (patches : List RawSpanPatch) :
+    Except String SourceBytes := do
+  let disjoint ← DisjointPatches.fromList patches
+  applyDisjointPatchesSourceChecked src disjoint
+
+/-- Check whether any goal metavariable from `ti.goalsBefore` has an unassigned metavariable
+    remaining inside its instantiated assignment in `ti.mctxAfter`. -/
+def tacticHasEscapingMVar (ti : Lean.Elab.TacticInfo) : MVarEscapeState :=
+  if !ti.goalsAfter.isEmpty then
+    .escaping
+  else
+    let mctx := ti.mctxAfter
+    let escaped := ti.goalsBefore.any fun g =>
+      match mctx.getExprAssignmentCore? g with
+      | none => true
+      | some e =>
+        let (inst, _) := Lean.instantiateMVarsCore mctx e
+        inst.hasExprMVar
+    if escaped then .escaping else .contained
+
+mutual
+/-- Structurally walk an `InfoTree` (and its `PersistentArray` children) to extract
+    `TacticSnapshot`s with verified byte spans (zero fuel, zero `partial`). -/
+def collectNodeTactics (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
+    (node : Lean.PersistentArrayNode Lean.Elab.InfoTree) (cur : List TacticSnapshot) :
+    List TacticSnapshot :=
+  match node with
+  | .node cs =>
+    cs.attach.foldl (init := cur) fun c ⟨child, _⟩ =>
+      collectNodeTactics maxBytes fileValid child c
+  | .leaf vs =>
+    vs.attach.foldl (init := cur) fun c ⟨t, _⟩ =>
+      collectTreeTactics maxBytes fileValid t c
+termination_by sizeOf node
+decreasing_by
+  all_goals
+    have h := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf
+    omega
+
+def collectTreeTactics (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
+    (tree : Lean.Elab.InfoTree) (acc : List TacticSnapshot) : List TacticSnapshot :=
+  match tree with
+  | .context _ inner =>
+    collectTreeTactics maxBytes fileValid inner acc
+  | .hole _ => acc
+  | .node info children =>
+    let acc1 :=
+      match info with
+      | .ofTacticInfo ti =>
+        match ti.stx.getPos?, ti.stx.getTailPos? with
+        | some p, some q =>
+          let s := p.byteIdx
+          let e := q.byteIdx
+          if h : s ≤ e ∧ e ≤ maxBytes then
+            have hEndMax : e ≤ maxFileBytes := Nat.le_trans h.2 fileValid
+            have hStartMax : s ≤ maxFileBytes := Nat.le_trans h.1 hEndMax
+            let span := ByteSpan.ofProof (ByteOffset.ofProof s hStartMax)
+              (ByteOffset.ofProof e hEndMax) h.1
+            let gBefore := ti.goalsBefore.length
+            let gAfter := ti.goalsAfter.length
+            let closure : GoalClosureState :=
+              if gBefore == 1 && gAfter == 0 then .closedSingleGoal else .openOrMultiGoal
+            let snap : TacticSnapshot := {
+              span        := span
+              syntaxKind  := ti.stx.getKind
+              goalsBefore := FiniteCount.saturate gBefore
+              goalsAfter  := FiniteCount.saturate gAfter
+              closure     := closure
+              mvarEscape  := tacticHasEscapingMVar ti
+            }
+            snap :: acc
+          else acc
+        | _, _ => acc
+      | _ => acc
+    let acc2 := collectNodeTactics maxBytes fileValid children.root acc1
+    children.tail.attach.foldl (init := acc2) fun c ⟨t, _⟩ =>
+      collectTreeTactics maxBytes fileValid t c
+termination_by sizeOf tree
+decreasing_by
+  · simp_wf; omega
+  · cases children; simp_wf; omega
+  · cases children
+    have h := Array.sizeOf_lt_of_mem ‹_›
+    dsimp only at h
+    simp_wf
+    omega
+end
+
+def sortTacticSnapshots (ts : List TacticSnapshot) : List TacticSnapshot :=
+  ts.mergeSort fun a b =>
+    a.span.startByte.val < b.span.startByte.val ||
+      (a.span.startByte.val == b.span.startByte.val &&
+        a.span.endByte.val ≤ b.span.endByte.val)
 
 end AspergillusV2.ShellSupport

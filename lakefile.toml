@@ -25,7 +25,9 @@ name = "AspergillusV2Shell"
 [[lean_exe]]
 name = "aspergillus"
 root = "Main"
+supportInterpreter = true
 
 [[lean_exe]]
 name = "aspergillus_tests"
 root = "Tests.Main"
+supportInterpreter = true

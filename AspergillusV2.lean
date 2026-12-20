@@ -12,6 +12,7 @@ import AspergillusV2.SourceDoctrine
 import AspergillusV2.TestDoctrine
 import AspergillusV2.ModuleRoleAllowlist
 import AspergillusV2.ReachabilityAndLedger
+import AspergillusV2.SyntaxPatch
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe.AntiUnify

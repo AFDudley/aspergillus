@@ -3,6 +3,7 @@ import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Domain
 import AspergillusV2.TypeDoctrine
+import AspergillusV2.SyntaxPatch
 import AspergillusV2.Contraction
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe
@@ -11,6 +12,7 @@ import AspergillusV2.Dedupe.CstClones
 import AspergillusV2.Fca
 import AspergillusV2.Certificate
 import AspergillusV2Shell.ContractionOps
+import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.CertificateOps
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.TestHarness
@@ -246,6 +248,13 @@ def counterexample (ops : HarnessOps) : ViolationTag → Counterexample
             "def csimpSlow : IO Unit := pure ()\n\ndef csimpFast : IO Unit := pure ()\n\n" ++
             "@[csimp]\nprivate theorem csimpSlow_eq_csimpFast : @csimpSlow = @csimpFast := rfl\n"))
           [ (.prepend "FixtureShell.lean" "import FixtureShell.Csimp\n") ],
+        patch "unsafe def using unsafeCast inside authorized ExternalTool (INV-ARCH-05)"
+          (.append "FixtureShell/ExternalTool.lean"
+            "\nunsafe def badUnsafeCast (x : Nat) : Int := unsafeCast x\n"),
+        patch "unsafe Lean.enableInitializersExecution in non-ExternalTool shell module (INV-ARCH-05)"
+          (.write "FixtureShell/BadInit.lean"
+            "import Lean\nunsafe def badEnableInit : IO Unit := Lean.enableInitializersExecution\n")
+          [ (.prepend "FixtureShell.lean" "import FixtureShell.BadInit\n") ],
         patch "Std.Data.Evil path-dep smuggling (provenance defeats prefix heuristic)"
           (.append ".gitignore" "evil_std/\n")
           [ (.write "evil_std/lakefile.toml" (evilDepToml "evilstd" "EvilStd" "Std.Data.Evil")),
@@ -3869,6 +3878,163 @@ private def runCertificateE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Un
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperOpsE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "temper-ops-e2e"
+  try
+    IO.FS.createDirAll dir
+    let baseSrc :=
+      "namespace TemperOpsFixtureBase\n\n" ++
+      "def baseVal (x : Nat) : Nat := x + 2\n\n" ++
+      "theorem basePos (x : Nat) : baseVal x > x := by\n" ++
+      "  unfold baseVal\n" ++
+      "  omega\n\n" ++
+      "end TemperOpsFixtureBase\n"
+    let sysroot ←
+      match ← compileLeanFiles ops dir [("TemperOpsFixtureBase", baseSrc)] with
+      | .ok sr => pure sr
+      | .error e => return .error s!"compiling TemperOpsFixtureBase failed: {e}"
+    let sp : Lean.SearchPath := [dir, sysroot / "lib" / "lean"]
+    let env ← searchPathMutex.atomically do
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `TemperOpsFixtureBase }] with
+      | .ok e => pure e
+      | .error err => throw (IO.userError s!"preloadEnvWithParsers failed: {err}")
+
+    -- 1. Parse with exact byte spans, reprint a modified command in-process, and splice
+    --    a growing replacement + shrinking deletion while preserving untouched comments byte-for-byte.
+    let docStr :=
+      "-- keep-leading-comment\n" ++
+      "def shortFn (n : Nat) : Nat := TemperOpsFixtureBase.baseVal n\n" ++
+      "/- keep-middle-comment -/\n" ++
+      "def deadHelperToDelete (k : Nat) : Nat := k + k + k + k\n" ++
+      "-- keep-trailing-comment\n"
+    let docBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse docStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error s!"SourceBytes.parse failed: {e}"
+    let (_, cmds) ←
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans env "TemperDoc.lean" docBytes with
+      | .ok r => pure r
+      | .error e => return .error s!"parseCommandsWithSpans failed: {e}"
+    if cmds.length != 2 then
+      return .error s!"expected 2 parsed commands, got {cmds.length}"
+    let some cmd0 := cmds[0]? | return .error "missing command 0"
+    let some cmd1 := cmds[1]? | return .error "missing command 1"
+
+    -- Parse a replacement command whose reprinted output is LONGER than `cmd0`,
+    -- exercising `Lean.PrettyPrinter.parenthesizeCommand` + `formatCommand` inside standalone binary.
+    let replStr := "def expandedHelperName (n : Nat) : Nat := TemperOpsFixtureBase.baseVal (n + 1)"
+    let replBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse replStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error s!"SourceBytes.parse(repl) failed: {e}"
+    let (_, replCmds) ←
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans env "Repl.lean" replBytes with
+      | .ok r => pure r
+      | .error e => return .error s!"parseCommandsWithSpans(repl) failed: {e}"
+    let some replCmd := replCmds[0]? | return .error "missing replacement command"
+
+    let patch0 ←
+      match ← AspergillusV2Shell.TemperOps.patchCommandWithSyntax env cmd0 replCmd.stx with
+      | .ok p => pure p
+      | .error e => return .error s!"patchCommandWithSyntax failed: {e}"
+    if patch0.replacement.size ≤ cmd0.anchor.span.len then
+      return .error s!"expected growing patch0 (repl={patch0.replacement.size}, orig={cmd0.anchor.span.len})"
+    let patch1 := AspergillusV2.SyntaxPatch.RawSpanPatch.delete cmd1.anchor
+    let spliced ←
+      match AspergillusV2Shell.TemperOps.applyCommandPatches docBytes [patch1, patch0] with
+      | .ok sb => pure sb
+      | .error e => return .error s!"applyCommandPatches failed: {e}"
+    let some splicedStr := String.fromUTF8? spliced.raw
+      | return .error "spliced buffer is not valid UTF-8"
+    if !hasSub splicedStr "-- keep-leading-comment\n" then
+      return .error s!"leading comment was corrupted: {splicedStr}"
+    if !hasSub splicedStr "\n/- keep-middle-comment -/\n" then
+      return .error s!"middle comment was corrupted: {splicedStr}"
+    if !hasSub splicedStr "\n-- keep-trailing-comment\n" then
+      return .error s!"trailing comment was corrupted: {splicedStr}"
+    if hasSub splicedStr "deadHelperToDelete" then
+      return .error s!"deleted command still present: {splicedStr}"
+    if !hasSub splicedStr "expandedHelperName" then
+      return .error s!"reprinted replacement missing: {splicedStr}"
+    let expectedSize := docBytes.size + patch0.replacement.size - cmd0.anchor.span.len - cmd1.anchor.span.len
+    if spliced.size != expectedSize then
+      return .error s!"byte accounting mismatch: got {spliced.size}, expected {expectedSize}"
+
+    -- Overlapping patch rejection.
+    let overlapPatch : AspergillusV2.SyntaxPatch.RawSpanPatch :=
+      { anchor := cmd0.anchor, replacement := AspergillusV2.Types.Values.SourceBytes.empty }
+    match AspergillusV2Shell.TemperOps.applyCommandPatches docBytes [patch0, overlapPatch] with
+    | .error _ => pure ()
+    | .ok _ => return .error "applyCommandPatches wrongly accepted overlapping patches"
+
+    -- 2. Elaborate the reprinted spliced buffer in-process and verify kernel replay + InfoTree + heartbeats.
+    let goodCandStr :=
+      splicedStr ++
+      "\ntheorem candThm (n : Nat) : expandedHelperName n > n + 1 := by\n" ++
+      "  unfold expandedHelperName\n" ++
+      "  exact TemperOpsFixtureBase.basePos (n + 1)\n"
+    let goodBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse goodCandStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error s!"SourceBytes.parse(goodCand) failed: {e}"
+    let goodRes ← AspergillusV2Shell.TemperOps.elaborateCandidate env "CandGood.lean" goodBytes
+    if !goodRes.isAccepted then
+      return .error s!"good candidate failed: errors={repr goodRes.errors}, replay={repr goodRes.replay}, badAxioms={repr goodRes.nonStandardAxioms}"
+    if goodRes.heartbeats.val == 0 then
+      return .error s!"expected deterministic heartbeats > 0, got 0"
+    if goodRes.tactics.isEmpty then
+      return .error "expected non-empty InfoTree tactic snapshots"
+    if !goodRes.tactics.any (fun t => t.isClosedContained) then
+      return .error s!"expected at least one closed single-goal tactic without escaping mvars, got {repr goodRes.tactics}"
+    if !goodRes.newConstants.contains `candThm then
+      return .error "newConstants missing candThm"
+    if !goodRes.newConstants.contains `expandedHelperName then
+      return .error "newConstants missing expandedHelperName"
+
+    -- 3. Fail closed on type error.
+    let badTypeBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse "theorem badType : (1 : Nat) = 2 := rfl\n".toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let badTypeRes ← AspergillusV2Shell.TemperOps.elaborateCandidate env "BadType.lean" badTypeBytes
+    if badTypeRes.isAccepted || badTypeRes.errors.isEmpty then
+      return .error s!"type-error candidate was NOT rejected: status={repr badTypeRes.status}, errors={repr badTypeRes.errors}"
+
+    -- 4. Fail closed on `sorry` (`sorryAx`).
+    let sorryBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse "theorem badSorry : 1 = 2 := by sorry\n".toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let sorryRes ← AspergillusV2Shell.TemperOps.elaborateCandidate env "BadSorry.lean" sorryBytes
+    if sorryRes.isAccepted || !sorryRes.nonStandardAxioms.any (fun b => b.axiomName == ``sorryAx) then
+      return .error s!"sorry candidate was NOT rejected with sorryAx: status={repr sorryRes.status}, badAxioms={repr sorryRes.nonStandardAxioms}"
+
+    -- 5. Fail closed on `native_decide` (`_native.native_decide.ax_*` / `Lean.ofReduceBool`).
+    let ndBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse "theorem badNd : (List.range 3).length = 3 := by native_decide\n".toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let ndRes ← AspergillusV2Shell.TemperOps.elaborateCandidate env "BadNd.lean" ndBytes
+    if ndRes.isAccepted || !ndRes.nonStandardAxioms.any (fun b =>
+        b.axiomName == `Lean.ofReduceBool || hasSub b.axiomName.toString "ofReduceBool" ||
+          hasSub b.axiomName.toString "native_decide") then
+      return .error s!"native_decide candidate was NOT rejected with non-standard axiom: status={repr ndRes.status}, badAxioms={repr ndRes.nonStandardAxioms}"
+
+    -- 6. Fail closed on custom axiom.
+    let axBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse "axiom myCustomAx : 1 = 2\ntheorem badAx : 1 = 2 := myCustomAx\n".toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let axRes ← AspergillusV2Shell.TemperOps.elaborateCandidate env "BadAx.lean" axBytes
+    if axRes.isAccepted || !axRes.nonStandardAxioms.any (fun b => b.axiomName == `myCustomAx) then
+      return .error s!"custom-axiom candidate was NOT rejected: status={repr axRes.status}, badAxioms={repr axRes.nonStandardAxioms}"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -3935,7 +4101,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("temper-cli / aspergillus --json temper --check tour (clean exit 0, dirty exit 1, apply fails closed)",
       runTemperCheckCliE2E ops bin template scratch lakeEnv),
     ("certificate / transitive closure attacks (alteredReachableDef, unentailedStatement, axiomWeakened) and valid Tier-2 bridge",
-      runCertificateE2E ops searchPathMutex scratch)]
+      runCertificateE2E ops searchPathMutex scratch),
+    ("temper-ops / SyntaxPatch disjoint splicing, comment preservation, Lean.PrettyPrinter reprint, in-process Elab/InfoTree/heartbeats/replay",
+      runTemperOpsE2E ops searchPathMutex scratch)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

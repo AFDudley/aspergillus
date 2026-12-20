@@ -343,4 +343,10 @@ def findLeanSrcPath (cwd : Option System.FilePath := none) : IO (Except String S
   | .error e => return .error s!"failed resolving LEAN_SRC_PATH via lake: {e}"
   | .ok (stdout, _) => return .ok (System.SearchPath.parse stdout.trimAscii.toString)
 
+/-- Enable Lean frontend initializer execution strictly for in-process `loadExts := true`
+    elaboration (`AspergillusV2Shell.TemperOps`). Confined to `authorizedToolModules`
+    (`INV-ARCH-05`) with zero other unsafe constants. -/
+def enableLeanFrontendInitializers : IO Unit := do
+  unsafe Lean.enableInitializersExecution
+
 end AspergillusV2Shell.ExternalTool

@@ -45,7 +45,7 @@ Contraction, and `ExprCompression` invariants end-to-end through the compiled
 - **INV-ARCH-04** (`machine-clause`, rung: `Construction`):
   Every external tool invocation (`IO.Process.*`, `Lean.findSysroot`) is confined strictly to `AspergillusV2Shell.ExternalTool` over the closed `ExternalTool` sum with an explicit `ExitPolicy`; the confinement is transitive (a shell/exe declaration reaching a spawn primitive through `Lake.*`/`Lean.*` is refused) and shell/exe modules declare no local `@[extern]`/`@[implemented_by]`.
 - **INV-ARCH-05** (`machine-clause`, rung: `Construction`):
-  Zero `partial`, zero `sorry`, zero `unsafe`, zero escape hatches in any production library or executable: any constant whose last name component contains `!`, `getD`/`headD`/`getLastD`/`getDM`, `panic*`/`outOfBounds`, `pathExists`; production shell/exe modules declare no local `@[csimp]` (like `@[extern]`/`@[implemented_by]`, it lets executed code diverge from verified code).
+  Zero `partial`, zero `sorry`, zero `unsafe` (except 0-argument `Lean.enableInitializersExecution` wrappers confined to `authorizedToolModules` `*.ExternalTool` with zero other unsafe, `partial_fixpoint`, or local `@[extern]`/`@[implemented_by]` constants), zero escape hatches in any production library or executable: any constant whose last name component contains `!`, `getD`/`headD`/`getLastD`/`getDM`, `panic*`/`outOfBounds`, `pathExists`; production shell/exe modules declare no local `@[csimp]` (like `@[extern]`/`@[implemented_by]`, it lets executed code diverge from verified code).
 - **INV-ARCH-06** (`machine-clause`, rung: `Construction + Proof`):
   Zero arbitrary hardcoded fuel constants (e.g., `exprFuel := 256`) in pure checkers or traversals; every recursion terminates structurally on AST/`Expr`/`List` structure or by well-founded measure (`termination_by`).
 - **INV-ARCH-07** (`machine-clause`, rung: `Construction + Proof`):
@@ -88,8 +88,8 @@ Contraction, and `ExprCompression` invariants end-to-end through the compiled
   Every `Machine.State` is reachable from the initial state via `runEvents`, and every non-terminal state transitions cleanly on every `Event`.
 - **INV-TEMP-04** (`machine-clause`, rung: `Proof`, Controllability):
   Every shell refusal event drives any non-terminal state cleanly to `.done (.refused r)` without panicking or leaking partial state.
-- **INV-TEMP-05** (`machine-clause`, rung: `Proof`, Contraction Termination & Monotonicity):
-  `Contraction.runContraction` terminates by well-founded rank (`contraction_terminates`, zero fuel), never increases `sourceBytes`, and preserves the oracle predicate.
+- **INV-TEMP-05** (`machine-clause`, rung: `Proof`, Contraction & ChangeSet Monotonicity):
+  `Contraction.runContraction` terminates by well-founded rank (`contraction_terminates`, zero fuel), never increases `sourceBytes`, and preserves the oracle predicate; `SyntaxPatch.DisjointPatches` preserves exact byte-length accounting and untouched prefixes, and `SyntaxPatch.ChangeSet` enforces strict lexicographic monotonicity (`ChangeSet.rank_decreases`).
 
 ## 6. Formal Double Loop: Inner-Loop & Outer-Loop E2E Invariants (`process.md` §8.0, §8.4, §8.8)
 

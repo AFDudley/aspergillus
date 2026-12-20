@@ -486,7 +486,8 @@ def classifyDecl
   match ci with
   | .axiomInfo _ => .opaqueOrAxiom
   | .opaqueInfo _ =>
-    if role == .shell && authToolSet.contains modStr && Lean.isExtern env nm then
+    if role == .shell && authToolSet.contains modStr &&
+       (Lean.isExtern env nm || isAuthorizedFrontendInitImpl env targetModSet authToolSet nm ci) then
       .effectAdapter
     else
       .opaqueOrAxiom

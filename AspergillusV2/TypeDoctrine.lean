@@ -4210,9 +4210,46 @@ def checkShellRegionConfinement (env : Environment) (snap : BuildGraphSnapshot)
             reachViol ++ bypassViol
         trampViols ++ shellExitCodeViols ++ trampBranchViols ++ mainViols
 
+/-- True iff `nm` is an authorized `Lean.enableInitializersExecution` wrapper living inside
+    `authorizedToolModules` (`*.ExternalTool`) with zero other unsafe, `partial_fixpoint`, or
+    local `@[extern]`/`@[implemented_by]` constants (`INV-ARCH-05`). -/
+def isAuthorizedFrontendInitWrapper (env : Environment) (targetSet authSet : Std.HashSet String)
+    (nm : Name) (ci : ConstantInfo) : Bool :=
+  if !isInModuleSet env authSet nm || !ci.isUnsafe then false
+  else
+    match ci with
+    | .defnInfo _ =>
+      let used := ci.getUsedConstantsAsSet
+      used.contains ``Lean.enableInitializersExecution &&
+      used.foldl (init := true) fun ok c =>
+        if !ok || c == ``Lean.enableInitializersExecution then ok
+        else
+          !(env.find? c).any (·.isUnsafe) &&
+          !isPartialFixpointConst c &&
+          !(isInModuleSet env targetSet c &&
+            (Lean.isExtern env c || (Lean.Compiler.getImplementedBy? env c).isSome))
+    | _ => false
+
+/-- True iff `nm` is the compiler-generated safe-facing `opaque` trampoline whose
+    `@[implemented_by]` target is an `isAuthorizedFrontendInitWrapper` in the same
+    `authorizedToolModules` set (`INV-ARCH-05`). -/
+def isAuthorizedFrontendInitImpl (env : Environment) (targetSet authSet : Std.HashSet String)
+    (nm : Name) (ci : ConstantInfo) : Bool :=
+  if !isInModuleSet env authSet nm then false
+  else
+    match ci with
+    | .opaqueInfo _ =>
+      match Lean.Compiler.getImplementedBy? env nm with
+      | some implNm =>
+        isInModuleSet env authSet implNm &&
+        (env.find? implNm).any (isAuthorizedFrontendInitWrapper env targetSet authSet implNm)
+      | none => false
+    | _ => false
+
 /-- Enforce production safety (`sorry`, `unsafe`, `partial`/`opaque` outside `@[extern]` in
-    authorized `ExternalTool` modules, `partial_fixpoint`, non-standard axioms, `Init.Util` debug
-    trace escapes, compiler extensions, and structural `!`/`getD`/panic/`pathExists`/`isDir` escape
+    authorized `ExternalTool` modules and `Lean.enableInitializersExecution` wrappers confined to
+    `authorizedToolModules`, `partial_fixpoint`, non-standard axioms, `Init.Util` debug trace
+    escapes, compiler extensions, and structural `!`/`getD`/panic/`pathExists`/`isDir` escape
     hatches) across all shell libraries and production executables in `O(V + E)` time.
     Enforces: INV-ARCH-05 -/
 def checkProdSafety (env : Environment) (sysrootModules : Std.HashSet Name)
@@ -4235,14 +4272,15 @@ def checkProdSafety (env : Environment) (sysrootModules : Std.HashSet Name)
         let (thmRoots, defRoots, viols) := acc
         let used := ci.getUsedConstantsAsSet
         let vUnsafe :=
-          (if ci.isUnsafe then
+          (if ci.isUnsafe && !isAuthorizedFrontendInitWrapper env targetSet authSet nm ci then
             [mkViol .unsafeInPureCore nm.toString "production declaration is marked `unsafe`"]
            else []) ++
           (match ci with
            | .opaqueInfo _ =>
-             if Lean.isExtern env nm && isInModuleSet env authSet nm then []
+             if isInModuleSet env authSet nm &&
+                (Lean.isExtern env nm || isAuthorizedFrontendInitImpl env targetSet authSet nm ci) then []
              else [mkViol .unsafeInPureCore nm.toString
-               "production shell/exe declaration is `partial` or unauthorized `opaque` (only `@[extern] opaque` in authorized ExternalTool is allowed)"]
+               "production shell/exe declaration is `partial` or unauthorized `opaque` (only `@[extern] opaque` or authorized frontend-init trampoline in authorized ExternalTool is allowed)"]
            | .defnInfo dv =>
              if dv.safety == .partial && !isCompilerSafeRecAux env nm then
                [mkViol .unsafeInPureCore nm.toString "production shell/exe declaration has `partial` definition safety"]
