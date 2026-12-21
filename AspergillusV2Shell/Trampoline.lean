@@ -21,6 +21,7 @@ import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperLocalHoistOps
 import AspergillusV2Shell.TemperBundleShrinkOps
+import AspergillusV2Shell.TemperCstOps
 import AspergillusV2Shell.TemperCacheOps
 
 /-!
@@ -316,29 +317,44 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       | .error e => return .error s!"Local/Hoist failed on '{relPath}': {e}"
     else
       pure (curSrc, {})
-  -- Pass 3: automatic Fca -> ConceptBundleSpec structure bundling.
+  -- Pass 3: automatic Fca -> ConceptBundleSpec structure & premise bundling.
   let (afterBundle, bundleRewritten, bundleDiags) ←
     if runBundle then
       runAutoBundlePass baseEnv preEnv modName relPath modNe protectedClosureNames glossaryText afterLocalHoist
     else
       pure (afterLocalHoist, [], [])
+  -- Pass 3.5: pure-Lean CstClones contraction (fixtureBuilder private def & tacticBlock private theorem).
+  let protectedNameSet : Std.HashSet String :=
+    protectedClosureNames.foldl (fun s n => s.insert n.toString) {}
+  let existingModDecls := AspergillusV2.Temper.Hoist.collectModuleDeclNames preEnv modName
+  let (afterCst, cstRewritten, cstDiags) ←
+    match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass
+        baseEnv relPath afterBundle protectedNameSet existingModDecls with
+    | .ok (nextSrc, cstRep) =>
+      let rwSites := cstRep.accepted.flatMap fun p => p.sites.map (·.declName.raw)
+      let rejectDiags := cstRep.skipped.filterMap fun
+        | .elabRejected detail =>
+          some (mkDiag "cst-contract: " s!"'{relPath}': {detail.raw}")
+        | _ => none
+      pure (nextSrc, rwSites, rejectDiags)
+    | .error e =>
+      pure (afterBundle, [], [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
   let rewrittenOrBloated : Std.HashSet String :=
     let withLocal := localHoistRewritten.fold (init := bloatHotspotNames) fun s nm => s.insert nm
-    bundleRewritten.foldl (init := withLocal) fun s nm => s.insert nm.toString
+    let withBundle := bundleRewritten.foldl (init := withLocal) fun s nm => s.insert nm.toString
+    cstRewritten.foldl (init := withBundle) fun s nm => s.insert nm
   -- Pass 4: two-phase parallel per-command GoalProofClass-driven Temper.ShrinkProof + zero-oracle
   -- dead-private batch deletion (verified once by `Trampoline`'s final `lake build` + `Certificate`
   -- with atomic rollback) + isolated single-command targeted contraction.
   -- Protected theorem proof bodies may shrink (preserving exact types & `afterAxioms ⊆ beforeAxioms`),
   -- while non-theorem `protectedDefNames` are never altered.
-  let protectedNameSet : Std.HashSet String :=
-    protectedClosureNames.foldl (fun s n => s.insert n.toString) {}
   let (afterShrink, validPostEnv?) ←
     match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPassWithEnv
-        baseEnv relPath afterBundle 200000 true protectedNameSet rewrittenOrBloated false
+        baseEnv relPath afterCst 200000 true protectedNameSet rewrittenOrBloated false
         maxIntraFileProbeThreads declCacheCtx? protectedDefNames with
     | .ok (rep, pEnv?) => pure (rep.afterSource, pEnv?)
     | .error e => return .error s!"ShrinkProof failed on '{relPath}': {e}"
-  return .ok (afterShrink.raw, baseEnv, validPostEnv?, bundleDiags)
+  return .ok (afterShrink.raw, baseEnv, validPostEnv?, bundleDiags ++ cstDiags)
 
 private def workerStageDir (buildDir : System.FilePath) : System.FilePath :=
   buildDir / "aspergillus-temper-stage"
