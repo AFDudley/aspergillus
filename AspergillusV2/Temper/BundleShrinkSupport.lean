@@ -260,13 +260,16 @@ def moduleNeedsLocalPass (env : Environment) (modName : String) (src : SourceByt
 
 /-- Pure fast-path predicate: true iff module `modName` has at least one real `Temper` candidate
     (dead private decl, `reexportWrapperTheorem`, `aliasHypothesis`, `rawScalarIfChain`,
-    `Hoist` cluster member, or potentially shrinkable multi-step `by` proof). Modules where this
-    returns `false` are skipped in <1 ms without `preloadEnvWithParsers` or `elaborateCandidate`. -/
+    `Hoist` cluster member, `Fca` struct bundle candidate, or potentially shrinkable multi-step
+    `by` proof). Modules where this returns `false` are skipped in <1 ms without
+    `preloadEnvWithParsers` or `elaborateCandidate`. -/
 def moduleNeedsTemperPass (env : Environment) (modName : String) (src : SourceBytes)
     (deadPrivMods : Std.HashSet String) (hoistMods : Std.HashSet String)
+    (bundleMods : Std.HashSet String)
     (protectedRoots : List ProtectedRoot) : Bool :=
   deadPrivMods.contains modName ||
   hoistMods.contains modName ||
+  bundleMods.contains modName ||
   moduleNeedsLocalPass env modName src protectedRoots ||
   hasPotentialMultiStepProofSource src
 

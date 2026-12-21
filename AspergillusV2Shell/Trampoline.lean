@@ -5,6 +5,7 @@ import AspergillusV2.Dedupe
 import AspergillusV2.Machine.Slice0
 import AspergillusV2.ReachabilityAndLedger
 import AspergillusV2.ShellSupport
+import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
@@ -120,32 +121,73 @@ private def rollbackFileSnapshots (snaps : List (System.FilePath × ByteArray)) 
   for (fp, origBytes) in snaps do
     let _ ← (IO.FS.writeBinFile fp origBytes).toBaseIO
 
+private def readOptionalGlossary (repoRoot : System.FilePath) : IO String := do
+  for rel in [System.FilePath.mk "glossary.md", System.FilePath.mk "docs" / "glossary.md"] do
+    let p := repoRoot / rel
+    match ← AspergillusV2Shell.ExternalTool.probePath p with
+    | .ok .regularFile | .ok .symlink =>
+      match ← (IO.FS.readFile p).toBaseIO with
+      | .ok txt => return txt
+      | .error _ => pure ()
+    | .ok .absent | .ok .directory | .ok .other | .error _ => pure ()
+  return ""
+
+private def runAutoBundlePass (baseEnv preEnv : Lean.Environment)
+    (modName relPath : String) (modNe : NonEmptyText)
+    (protectedClosureNames : List Lean.Name) (glossaryText : String)
+    (src : SourceBytes) : IO SourceBytes := do
+  let initCmds ←
+    match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath src with
+    | .ok (_, cs) => pure cs
+    | .error _ => return src
+  let initSpecs := AspergillusV2.Temper.Bundle.synthesizeStructBundleSpecs
+    preEnv [modName.toName] initCmds src protectedClosureNames
+  if initSpecs.isEmpty then
+    return src
+  let namespaces := (initSpecs.map (·.targetNamespace)).eraseDups
+  let mut cur := src
+  let mut first := true
+  for ns in namespaces do
+    let specs ←
+      if first then
+        first := false
+        pure initSpecs
+      else
+        match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath cur with
+        | .ok (_, cs) =>
+          pure (AspergillusV2.Temper.Bundle.synthesizeStructBundleSpecs
+            preEnv [modName.toName] cs cur protectedClosureNames)
+        | .error _ => pure []
+    let nsSpecs := specs.filter fun s => s.targetNamespace == ns
+    if !nsSpecs.isEmpty then
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runBundlePass
+          baseEnv relPath cur nsSpecs glossaryText ns [modNe] with
+      | .ok rep =>
+        if rep.afterSource.raw != cur.raw then
+          cur := rep.afterSource
+      | .error _ =>
+        -- Fail closed per bundle group: leave unbundled source intact if a brownfield
+        -- caller uses incompatible positional constructors or an unsupported rewrite.
+        pure ()
+  return cur
+
 private def temperSingleFilePass (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
     (protectedRoots : List ProtectedRoot)
+    (protectedClosureNames : List Lean.Name)
+    (glossaryText : String)
     (modName relPath : String) (imports : Array Lean.Import)
-    (runHoist : Bool)
-    (lastEnvCache : Option (List (Lean.Name × Bool) × Lean.Environment))
+    (runHoist runBundle : Bool)
     (curRaw : ByteArray) :
-    IO (Except String (ByteArray × Nat × Nat × Option (List (Lean.Name × Bool) × Lean.Environment))) := do
+    IO (Except String ByteArray) := do
   let curSrc ←
     match SourceBytes.parse curRaw with
     | .ok sb => pure sb
     | .error e => return .error s!"invalid source buffer for '{relPath}': {e}"
-  let impKey := importsKeyOf imports
-  let (baseEnv, nextCache) ←
-    match lastEnvCache with
-    | some (k, cachedEnv) =>
-      if k == impKey then
-        pure (cachedEnv, lastEnvCache)
-      else
-        match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers searchPath imports with
-        | .ok e => pure (e, some (impKey, e))
-        | .error e => return .error s!"preloadEnvWithParsers failed for '{relPath}': {e}"
-    | none =>
-      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers searchPath imports with
-      | .ok e => pure (e, some (impKey, e))
-      | .error e => return .error s!"preloadEnvWithParsers failed for '{relPath}': {e}"
+  let baseEnv ←
+    match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers searchPath imports with
+    | .ok e => pure e
+    | .error e => return .error s!"preloadEnvWithParsers failed for '{relPath}': {e}"
   let modNe := NonEmptyText.ofOr "<mod>" modName
   let needLocal :=
     AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsLocalPass preEnv modName curSrc protectedRoots
@@ -158,96 +200,74 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       | .error e => return .error s!"Local/Hoist failed on '{relPath}': {e}"
     else
       pure curSrc
-  -- Pass 3: incremental per-command Temper.ShrinkProof + targeted in-memory ContractionOps cleanup.
-  let (afterShrink, initCst, afterCst) ←
-    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
-        baseEnv relPath afterLocalHoist 200000 true with
-    | .ok rep => pure (rep.afterSource, rep.beforeMetrics.cstNodes.val, rep.afterMetrics.cstNodes.val)
-    | .error _ => pure (afterLocalHoist, 0, 0)
-  return .ok (afterShrink.raw, initCst, afterCst, nextCache)
-
-private def runTemperOuterLoop (searchPath : Lean.SearchPath)
-    (preEnv : Lean.Environment)
-    (protectedRoots : List ProtectedRoot)
-    (hoistMods : Std.HashSet String)
-    (targets : List (String × String × System.FilePath × Array Lean.Import × List String))
-    (activeMods : Std.HashSet String)
-    (bufs : Std.HashMap String ByteArray)
-    (curRank : TemperFixpointRank) : IO (Except String (Std.HashMap String ByteArray × Bool)) := do
-  let mut curBufs := bufs
-  let mut lastEnvCache : Option (List (Lean.Name × Bool) × Lean.Environment) := none
-  let mut changedMods : Std.HashSet String := {}
-  let mut changedAny := false
-  let mut beforeCstDirty : Nat := 0
-  let mut afterCstDirty : Nat := 0
-  let mut nextBytesTotal : Nat := 0
-  for (modName, relPath, _, imports, localDeps) in targets do
-    match curBufs[modName]? with
-    | none => pure ()
-    | some bs =>
-      let depChanged := localDeps.any changedMods.contains
-      if !activeMods.contains modName && !depChanged then
-        nextBytesTotal := nextBytesTotal + bs.size
-      else
-        match ← temperSingleFilePass searchPath preEnv protectedRoots modName relPath imports
-            (hoistMods.contains modName) lastEnvCache bs with
-        | .error e => return .error e
-        | .ok (nextBs, bCst, aCst, nextCache) =>
-          lastEnvCache := nextCache
-          beforeCstDirty := beforeCstDirty + bCst
-          afterCstDirty := afterCstDirty + aCst
-          nextBytesTotal := nextBytesTotal + nextBs.size
-          if nextBs != bs then
-            curBufs := curBufs.insert modName nextBs
-            changedMods := changedMods.insert modName
-            changedAny := true
-  if !changedAny then
-    return .ok (curBufs, false)
-  let nextCst :=
-    if afterCstDirty < beforeCstDirty then
-      curRank.totalCstNodes.val - (Nat.min curRank.totalCstNodes.val (beforeCstDirty - afterCstDirty))
+  -- Pass 3: automatic Fca -> ConceptBundleSpec structure bundling.
+  let afterBundle ←
+    if runBundle then
+      runAutoBundlePass baseEnv preEnv modName relPath modNe protectedClosureNames glossaryText afterLocalHoist
     else
-      curRank.totalCstNodes.val
-  let nextRank : TemperFixpointRank := {
-    openFindingsAndClusters := curRank.openFindingsAndClusters
-    totalCstNodes           := FiniteCount.saturate (if afterCstDirty < beforeCstDirty && curRank.totalCstNodes.val == 0 then afterCstDirty else nextCst)
-    totalSourceBytes        := FiniteCount.saturate nextBytesTotal
-  }
-  -- Only re-visit modules that changed in this iteration or depend on one that did.
-  let nextActive : Std.HashSet String :=
-    targets.foldl (init := changedMods) fun s (mn, _, _, _, deps) =>
-      if deps.any changedMods.contains then s.insert mn else s
-  if _hDec : TemperRankLt nextRank curRank then
-    match ← runTemperOuterLoop searchPath preEnv protectedRoots hoistMods targets nextActive curBufs nextRank with
-    | .error e => return .error e
-    | .ok (finalBufs, _) => return .ok (finalBufs, true)
-  else
-    return .ok (curBufs, true)
-termination_by rankTriple curRank
-decreasing_by
-  exact _hDec
+      pure afterLocalHoist
+  -- Pass 4: incremental per-command Temper.ShrinkProof + targeted in-memory ContractionOps cleanup.
+  -- Strictly skip every declaration in `protectedClosureNames` so `Certificate` stays unchangedExact.
+  let protectedNameSet : Std.HashSet String :=
+    protectedClosureNames.foldl (fun s n => s.insert n.toString) {}
+  let afterShrink ←
+    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
+        baseEnv relPath afterBundle 200000 true protectedNameSet with
+    | .ok rep => pure rep.afterSource
+    | .error _ => pure afterBundle
+  return .ok afterShrink.raw
 
-private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv) : IO Event := do
+private def runWorkerTemperModule (repoRoot : System.FilePath) (modName : String) :
+    IO (Except String Unit) := do
+  let args := #["--json", "temper", "--module", modName, "--no-rebuild", repoRoot.toString]
+  match ← AspergillusV2Shell.ExternalTool.runTool .aspergillusSelf args .probeExitStatus (some repoRoot) with
+  | .error e =>
+    return .error s!"failed spawning isolated temper worker for '{modName}': {e}"
+  | .ok (.exitedZero _ _) =>
+    return .ok ()
+  | .ok (.exitedNonZero code stdout stderr) =>
+    let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
+    return .error s!"isolated temper worker for '{modName}' exited {code}: {detail}"
+
+private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv)
+    (modSel : ModuleSelection) (rebuild : RebuildPolicy) : IO Event := do
   let targetMods := selectTemperTargetModules preLoaded.disc.snapshot preLoaded.disc.checkedModules
   let enforcesNames ← readEnforcesNames repoRoot preLoaded
   let roots := collectProtectedRoots preLoaded.env enforcesNames
   let preClosure := computeProtectedClosure preLoaded.env roots
+  let valueCone := collectProtectedLocalCone preLoaded.env roots preLoaded.disc.checkedModules
+  let extStructs := AspergillusV2.Temper.Bundle.collectExternallyDestructuredStructs
+    preLoaded.env targetMods preLoaded.disc.checkedModules
+  let protectedClosureNames :=
+    ((preClosure.members ++ valueCone).map AspergillusV2.KernelEnv.userName) ++ extStructs
+  let glossaryText ← readOptionalGlossary repoRoot
   let targetSet : Std.HashSet String := targetMods.foldl (fun s m => s.insert m.raw) {}
+  -- Filter to single module when `--module <Name>` is supplied.
+  let selectedMods ←
+    match modSel with
+    | .allModules => pure targetMods
+    | .single modNe =>
+      if targetMods.any (fun m => m.raw == modNe.raw) then
+        pure [modNe]
+      else
+        return .temperRefused (mkRefusal "temper: "
+          s!"module '{modNe.raw}' is not a temper target module"
+          (NonEmptyText.ofLiteral "pass a module belonging to a pure library of this repository"))
   -- Single authoritative static analysis from `preLoaded.env` (zero extra `importModules` calls).
-  let deadEntries := findDeadPrivateDeclEntries preLoaded.env targetMods preLoaded.disc.checkedModules
+  let deadEntries := findDeadPrivateDeclEntries preLoaded.env selectedMods preLoaded.disc.checkedModules
   let deadPrivMods : Std.HashSet String :=
     deadEntries.foldl (fun s e => s.insert e.moduleName.raw) {}
   let hoistMods :=
-    AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules preLoaded.env targetMods
+    AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules preLoaded.env selectedMods
+  let bundleMods :=
+    AspergillusV2.Temper.Bundle.detectBundleCandidateModules preLoaded.env selectedMods protectedClosureNames
   -- Read original bytes and parse headers only (`parseModuleImports` <0.1ms/file); skip clean
   -- modules without ever calling `preloadEnvWithParsers` or `elaborateCandidate`.
   let mut snapshots : List (System.FilePath × ByteArray) := []
   let mut rawEntries : List (String × List String) := []
-  let mut metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × List String) := {}
-  let mut initBufs : Std.HashMap String ByteArray := {}
+  let mut metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray) := {}
   let mut activeMods : Std.HashSet String := {}
-  let mut initBytes : Nat := 0
-  for m in targetMods do
+  for m in selectedMods do
     match preLoaded.disc.modToRelPath[m.raw]? with
     | none => pure ()
     | some relPath =>
@@ -270,86 +290,113 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
             return .temperRefused (mkRefusal "temper: " s!"cannot parse header of '{relPath}': {e}"
               (NonEmptyText.ofLiteral "fix syntax errors before running `aspergillus temper`"))
         if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
-            preLoaded.env m.raw sb deadPrivMods hoistMods roots then
+            preLoaded.env m.raw sb deadPrivMods hoistMods bundleMods roots then
           activeMods := activeMods.insert m.raw
         let localDeps := (imports.toList.map (·.module.toString)).filter targetSet.contains
         snapshots := (fp, origBytes) :: snapshots
         rawEntries := (m.raw, localDeps) :: rawEntries
-        metaMap := metaMap.insert m.raw (relPath, fp, imports, localDeps)
-        initBufs := initBufs.insert m.raw origBytes
-        initBytes := initBytes + origBytes.size
+        metaMap := metaMap.insert m.raw (relPath, fp, imports, origBytes)
   let orderedNames := topoSortModuleNames rawEntries.reverse
-  let orderedTargets : List (String × String × System.FilePath × Array Lean.Import × List String) :=
-    orderedNames.filterMap fun nm =>
-      metaMap[nm]?.map fun (rel, fp, imps, deps) => (nm, rel, fp, imps, deps)
-  let initRank : TemperFixpointRank := {
-    openFindingsAndClusters := FiniteCount.saturate deadEntries.length
-    totalCstNodes           := FiniteCount.saturate initBytes
-    totalSourceBytes        := FiniteCount.saturate initBytes
-  }
-  -- Run deterministic pass pipeline to fixpoint (governed by `TemperFixpointRank`).
-  let (finalBufs, changedAny) ←
-    match ← runTemperOuterLoop preLoaded.searchPath preLoaded.env roots hoistMods orderedTargets activeMods initBufs initRank with
-    | .ok r => pure r
-    | .error e =>
-      rollbackFileSnapshots snapshots
-      return .temperRefused (mkRefusal "temper: " e
-        (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
-  if !changedAny then
-    let certVerdict := verifyProtectedClosure preLoaded.env preLoaded.env preClosure
-    return ← buildTemperAuditEvent repoRoot preLoaded targetMods roots.length certVerdict
-  -- Atomically write modified buffers to disk, tracking snapshots for full rollback on any failure.
-  let mut wroteAny := false
-  for (fp, origBytes) in snapshots do
-    match orderedTargets.find? (fun (_, _, tFp, _, _) => tFp == fp) with
+  let activeOrdered := orderedNames.filter activeMods.contains
+  -- Execute pass:
+  -- - 0 active modules: zero `preloadEnvWithParsers` calls, zero worker spawns.
+  -- - 1 active module (or explicit `--module`): single in-process pass (<= 1 compacted region).
+  -- - >1 active modules: isolated child `.aspergillusSelf` worker per module so 100% of Lean 4's
+  --   compacted `.olean` region memory (~370 MB/import) is reclaimed by the OS on every exit!
+  let mut pendingWrites : List (System.FilePath × ByteArray) := []
+  match activeOrdered with
+  | [] => pure ()
+  | [singleMod] =>
+    match metaMap[singleMod]? with
     | none => pure ()
-    | some (modName, _, _, _, _) =>
-      match finalBufs[modName]? with
-      | none => pure ()
-      | some newBytes =>
+    | some (relPath, fp, imports, origBytes) =>
+      match ← temperSingleFilePass preLoaded.searchPath preLoaded.env roots protectedClosureNames
+          glossaryText singleMod relPath imports
+          (hoistMods.contains singleMod) (bundleMods.contains singleMod) origBytes with
+      | .error e =>
+        return .temperRefused (mkRefusal "temper: " e
+          (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
+      | .ok newBytes =>
         if newBytes != origBytes then
-          match ← (IO.FS.writeBinFile fp newBytes).toBaseIO with
-          | .ok () => wroteAny := true
+          pendingWrites := (fp, newBytes) :: pendingWrites
+  | manyMods =>
+    for modName in manyMods do
+      match metaMap[modName]? with
+      | none => pure ()
+      | some (_, fp, _, origBytes) =>
+        match ← runWorkerTemperModule repoRoot modName with
+        | .error e =>
+          rollbackFileSnapshots snapshots
+          return .temperRefused (mkRefusal "temper: " e
+            (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
+        | .ok () =>
+          match ← (IO.FS.readBinFile fp).toBaseIO with
           | .error e =>
             rollbackFileSnapshots snapshots
-            return .temperRefused (mkRefusal "temper: " s!"failed writing '{fp}': {e}"
+            return .temperRefused (mkRefusal "temper: " s!"failed reading worker output '{fp}': {e}"
               (NonEmptyText.ofLiteral "check filesystem permissions and rerun"))
-  if !wroteAny then
-    let certVerdict := verifyProtectedClosure preLoaded.env preLoaded.env preClosure
-    return ← buildTemperAuditEvent repoRoot preLoaded targetMods roots.length certVerdict
-  -- Run one real `lake build` and roll back atomically on failure.
-  match ← AspergillusV2Shell.ExternalTool.runTool .lake #["build"] .probeExitStatus (some repoRoot) with
-  | .error e =>
-    rollbackFileSnapshots snapshots
-    return .temperRefused (mkRefusal "temper: " s!"post-temper `lake build` failed to execute: {e}"
-      (NonEmptyText.ofLiteral "all edits were rolled back; check lake toolchain configuration"))
-  | .ok (.exitedNonZero code stdout stderr) =>
-    rollbackFileSnapshots snapshots
-    let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
-    return .temperRefused (mkRefusal "temper: "
-      s!"post-temper `lake build` failed (exit {code}); rolled back all edits: {detail}"
-      (NonEmptyText.ofLiteral "inspect the temper pass refusal and run `aspergillus temper --check`"))
-  | .ok (.exitedZero _ _) =>
-    -- Reload post-temper environment and verify `Certificate` against pre-temper protected closure.
-    match ← (loadRepoLeanEnv repoRoot preLoaded.disc).run with
-    | .error r =>
+          | .ok afterBytes =>
+            if afterBytes != origBytes then
+              pendingWrites := (fp, afterBytes) :: pendingWrites
+              -- Restore original bytes immediately so subsequent independent workers observe
+              -- fresh `.olean`s matching disk before the single final `lake build`.
+              let _ ← (IO.FS.writeBinFile fp origBytes).toBaseIO
+  if pendingWrites.isEmpty then
+    match rebuild with
+    | .skipRebuild =>
+      return .temperClean { TemperSummary.empty preLoaded.disc.snapshot.packageName with
+        protectedRoots := FiniteCount.saturate roots.length }
+    | .rebuildAndVerify =>
+      let certVerdict := verifyProtectedClosure preLoaded.env preLoaded.env preClosure
+      return ← buildTemperAuditEvent repoRoot preLoaded targetMods roots.length certVerdict
+  -- Atomically write all modified buffers to disk, tracking `snapshots` for full rollback on error.
+  for (fp, newBytes) in pendingWrites do
+    match ← (IO.FS.writeBinFile fp newBytes).toBaseIO with
+    | .ok () => pure ()
+    | .error e =>
       rollbackFileSnapshots snapshots
+      return .temperRefused (mkRefusal "temper: " s!"failed writing '{fp}': {e}"
+        (NonEmptyText.ofLiteral "check filesystem permissions and rerun"))
+  -- Worker mode skips repo-wide `lake build` and `Certificate`; the parent runs both once.
+  match rebuild with
+  | .skipRebuild =>
+    return .temperClean { TemperSummary.empty preLoaded.disc.snapshot.packageName with
+      protectedRoots := FiniteCount.saturate roots.length }
+  | .rebuildAndVerify =>
+    -- Run one real `lake build` and roll back atomically on failure.
+    match ← AspergillusV2Shell.ExternalTool.runTool .lake #["build"] .probeExitStatus (some repoRoot) with
+    | .error e =>
+      rollbackFileSnapshots snapshots
+      return .temperRefused (mkRefusal "temper: " s!"post-temper `lake build` failed to execute: {e}"
+        (NonEmptyText.ofLiteral "all edits were rolled back; check lake toolchain configuration"))
+    | .ok (.exitedNonZero code stdout stderr) =>
+      rollbackFileSnapshots snapshots
+      let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
       return .temperRefused (mkRefusal "temper: "
-        s!"failed reloading post-temper environment; rolled back all edits: {r.reason.raw}"
-        r.remedy)
-    | .ok postLoaded =>
-      let certVerdict := verifyProtectedClosure preLoaded.env postLoaded.env preClosure
-      match certVerdict with
-      | .refused fs =>
+        s!"post-temper `lake build` failed (exit {code}); rolled back all edits: {detail}"
+        (NonEmptyText.ofLiteral "inspect the temper pass refusal and run `aspergillus temper --check`"))
+    | .ok (.exitedZero _ _) =>
+      -- Reload post-temper environment and verify `Certificate` against pre-temper protected closure.
+      match ← (loadRepoLeanEnv repoRoot preLoaded.disc).run with
+      | .error r =>
         rollbackFileSnapshots snapshots
-        let detail := "; ".intercalate (fs.toList.map fun f => s!"{f.rootName}: {f.detail.raw}")
         return .temperRefused (mkRefusal "temper: "
-          s!"post-temper Certificate refused protected closure; rolled back all edits: {detail}"
-          (NonEmptyText.ofLiteral "protected roots must remain unchanged or carry a verified bridge"))
-      | .unchangedExact | .entailedByBridge _ =>
-        buildTemperAuditEvent repoRoot postLoaded targetMods roots.length certVerdict
+          s!"failed reloading post-temper environment; rolled back all edits: {r.reason.raw}"
+          r.remedy)
+      | .ok postLoaded =>
+        let certVerdict := verifyProtectedClosure preLoaded.env postLoaded.env preClosure
+        match certVerdict with
+        | .refused fs =>
+          rollbackFileSnapshots snapshots
+          let detail := "; ".intercalate (fs.toList.map fun f => s!"{f.rootName}: {f.detail.raw}")
+          return .temperRefused (mkRefusal "temper: "
+            s!"post-temper Certificate refused protected closure; rolled back all edits: {detail}"
+            (NonEmptyText.ofLiteral "protected roots must remain unchanged or carry a verified bridge"))
+        | .unchangedExact | .entailedByBridge _ =>
+          buildTemperAuditEvent repoRoot postLoaded targetMods roots.length certVerdict
 
-private def runTemperAudit (tMode : TemperMode) (repo : TargetRepo) : IO Event := do
+private def runTemperAudit (tMode : TemperMode) (modSel : ModuleSelection)
+    (rebuild : RebuildPolicy) (repo : TargetRepo) : IO Event := do
   let repoRoot := System.FilePath.mk repo.path.raw
   match ← (checkBuildGraph repoRoot).run with
   | .error r => pure (.temperRefused r)
@@ -366,9 +413,14 @@ private def runTemperAudit (tMode : TemperMode) (repo : TargetRepo) : IO Event :
     | .ok loaded =>
       match tMode with
       | .apply =>
-        runTemperApply repoRoot loaded
+        runTemperApply repoRoot loaded modSel rebuild
       | .checkOnly =>
-        let targetMods := selectTemperTargetModules loaded.disc.snapshot loaded.disc.checkedModules
+        let targetMods :=
+          match modSel with
+          | .allModules => selectTemperTargetModules loaded.disc.snapshot loaded.disc.checkedModules
+          | .single modNe =>
+            (selectTemperTargetModules loaded.disc.snapshot loaded.disc.checkedModules).filter
+              (fun m => m.raw == modNe.raw)
         let enforcesNames ← readEnforcesNames repoRoot loaded
         let roots := collectProtectedRoots loaded.env enforcesNames
         let closure := computeProtectedClosure loaded.env roots
@@ -376,9 +428,9 @@ private def runTemperAudit (tMode : TemperMode) (repo : TargetRepo) : IO Event :
         buildTemperAuditEvent repoRoot loaded targetMods roots.length certVerdict
 
 private def executeEffect : Effect → IO Event
-  | .resolveRepoPath selection  => resolveRepoPath selection
-  | .runDoctrineCheck repo      => runDoctrine repo
-  | .runTemperCheck tMode repo  => runTemperAudit tMode repo
+  | .resolveRepoPath selection            => resolveRepoPath selection
+  | .runDoctrineCheck repo                => runDoctrine repo
+  | .runTemperCheck tMode modSel rb repo  => runTemperAudit tMode modSel rb repo
 
 /-- Drive the machine to a terminal outcome; terminates by `State.rank`. The executor is a
     parameter so the recursion's equation lemmas never reach the Lake-backed effect handlers. -/

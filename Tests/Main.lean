@@ -3041,6 +3041,12 @@ private def runExternalToolBoundaryCheck : IO (Except String Unit) := do
   | .error e =>
     if !hasSub e "pantograph" then
       return .error s!"ExternalTool.pantograph failure did not mention pantograph: {e}"
+  match ← AspergillusV2Shell.ExternalTool.resolveToolPath .aspergillusSelf with
+  | .ok p =>
+    if p.trimAscii.toString.isEmpty then
+      return .error "ExternalTool.aspergillusSelf resolved to empty path"
+  | .error e =>
+    return .error s!"ExternalTool.aspergillusSelf resolution failed: {e}"
   return .ok ()
 
 /-- Self-contained E2E test for Engine 2 (`AspergillusV2.Dedupe.AntiUnify`) and the `exact`-mode
@@ -3566,13 +3572,16 @@ private def cliTour (ops : HarnessOps) (failures : IO.Ref (Array String)) (bin :
   let run (args : Array String) : IO CmdResult :=
     ops.runCmd bin args "." #[]
   let help ← run #["--help"]
-  report failures "aspergillus --help: exit 0, mentions check, temper, --check, and --json"
+  report failures "aspergillus --help: exit 0, mentions check, temper, --check, --module, and --json"
     (if help.exitCode == 0 && hasSub help.stdout "check" && hasSub help.stdout "temper" &&
-        hasSub help.stdout "--check" && hasSub help.stdout "--json" then .ok ()
+        hasSub help.stdout "--check" && hasSub help.stdout "--module" && hasSub help.stdout "--json" then .ok ()
      else .error (failureText "help" help))
   let bogus ← run #["--bogus-flag"]
   report failures "aspergillus --bogus-flag: exit 2"
     (if bogus.exitCode == 2 then .ok () else .error (failureText "bogus flag" bogus))
+  let missingMod ← run #["temper", "--module"]
+  report failures "aspergillus temper --module: exit 2"
+    (if missingMod.exitCode == 2 then .ok () else .error (failureText "missing module name" missingMod))
   let extra ← run #["check", ".", "extra"]
   report failures "aspergillus check . extra: exit 2"
     (if extra.exitCode == 2 then .ok () else .error (failureText "extra operand" extra))
@@ -3636,10 +3645,23 @@ private def runTemperCheckCliE2E (ops : HarnessOps) (bin template scratch : Syst
       | .ok true, .ok "temper", .ok "unchangedExact" => pure ()
       | _, _, _ => return .error s!"unexpected clean temper apply JSON: {applyOut.stdout}"
 
-    -- 3. Repo with duplicate def and unreferenced private theorem exits 1 and reports both kinds.
+    -- 3. Repo with duplicate def, unreferenced private def, dead private chain, AND a live
+    --    `mutual ... end` block whose private sibling def/theorem are reachable via `._f`
+    --    (negative control: mutual siblings must NOT be flagged; truly dead lemmas MUST be).
     freshCopy template dir
     applyEdit dir (.append domainFile (
       "\nprivate def unusedTemperHelper (x : Nat) : Nat := x + 7\n" ++
+      "private def deadMutChainLeaf (x : Nat) : Nat := x + 9\n" ++
+      "private def deadMutChainTop (x : Nat) : Nat := deadMutChainLeaf x + 1\n" ++
+      "mutual\n" ++
+      "  private theorem mutLiveA : ∀ n : Nat, n = 0 → n + 0 = 0\n" ++
+      "    | 0, _ => rfl\n" ++
+      "    | k + 1, h => by cases h\n" ++
+      "  private theorem mutLiveB : ∀ n : Nat, n + 0 = n\n" ++
+      "    | 0 => mutLiveA 0 rfl\n" ++
+      "    | k + 1 => congrArg Nat.succ (mutLiveB k)\n" ++
+      "end\n" ++
+      "theorem pubUsesMutual (n : Nat) : (n + 0) + 0 = n := Eq.trans (mutLiveB (n + 0)) (mutLiveB n)\n" ++
       "def dupTemperAlpha (x : Nat) : Nat := ((x + 1) * (x + 2)) + ((x + 3) * (x + 4))\n" ++
       "def dupTemperBeta (y : Nat) : Nat := ((y + 1) * (y + 2)) + ((y + 3) * (y + 4))\n"))
     let built ← runIn ops dir "lake" #["build"] lakeEnv
@@ -3658,6 +3680,48 @@ private def runTemperCheckCliE2E (ops : HarnessOps) (bin template scratch : Syst
         return .error s!"expected duplicateDef finding: {dirtyOut.stdout}"
       if !hasSub dirtyOut.stdout "contractionCandidate" then
         return .error s!"expected contractionCandidate finding: {dirtyOut.stdout}"
+      if !hasSub dirtyOut.stdout "unusedTemperHelper" then
+        return .error s!"expected unusedTemperHelper to be flagged: {dirtyOut.stdout}"
+      if !hasSub dirtyOut.stdout "deadMutChainLeaf" || !hasSub dirtyOut.stdout "deadMutChainTop" then
+        return .error s!"expected dead private chain to be flagged: {dirtyOut.stdout}"
+      let contractionTargets : List String :=
+        match j.getObjValAs? (Array Json) "findings" with
+        | .ok arr =>
+          arr.toList.filterMap fun f =>
+            match f.getObjValAs? String "kind", f.getObjValAs? String "target" with
+            | .ok "contractionCandidate", .ok t => some t
+            | _, _ => none
+        | .error _ => []
+      if contractionTargets.any (fun t => hasSub t "mutLiveA" || hasSub t "mutLiveB") then
+        return .error s!"false positive: live mutual sibling was flagged as dead: {dirtyOut.stdout}"
+    -- 4. Dedicated mutual-only negative control: zero contractionCandidates!
+    let dirMut := scratch / "temper-mutual-negctrl"
+    try
+      freshCopy template dirMut
+      applyEdit dirMut (.append domainFile (
+        "\nmutual\n" ++
+        "  private theorem mutNegEven : ∀ (n : Nat), (n * 2) % 2 = 0\n" ++
+        "    | 0 => rfl\n" ++
+        "    | k + 1 => mutNegOdd k\n" ++
+        "  private theorem mutNegOdd : ∀ (n : Nat), ((n + 1) * 2) % 2 = 0\n" ++
+        "    | 0 => rfl\n" ++
+        "    | k + 1 => by have h := mutNegEven k; omega\n" ++
+        "end\n" ++
+        "theorem pubUsesMutNeg (n : Nat) : (n * 2) % 2 + 0 = 0 := Eq.trans (Nat.add_zero _) (mutNegEven n)\n"))
+      let builtM ← runIn ops dirMut "lake" #["build"] lakeEnv
+      if builtM.exitCode != 0 then
+        return .error (failureText "temper-mutual-negctrl build failed" builtM)
+      let mutOut ← ops.runCmd bin #["--json", "temper", "--check", dirMut.toString] "." lakeEnv
+      match Json.parse mutOut.stdout.trimAscii.toString with
+      | .error e => return .error s!"invalid JSON on mutual negctrl ({e})\n{mutOut.stdout}"
+      | .ok j =>
+        match j.getObjValAs? Nat "contractionCandidates" with
+        | .ok 0 => pure ()
+        | other => return .error s!"expected contractionCandidates=0 on live mutual block, got {repr other}\n{mutOut.stdout}"
+        if mutOut.exitCode != 0 then
+          return .error (failureText "temper --check on live mutual block should exit 0" mutOut)
+    finally
+      let _ ← (IO.FS.removeDirAll dirMut).toBaseIO
     return .ok ()
   catch e => return .error s!"IO error: {e}"
   finally
@@ -5044,6 +5108,92 @@ private def runTemperBundleAutoE2E (ops : HarnessOps)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperApplyBundleCliE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "temper-apply-bundle"
+  try
+    freshCopy template dir
+    -- Two unprotected sibling structures sharing 3 fields (using domain Color/Unit-free types
+    -- so `aspergillus --json check` stays clean? Wait: check allows String/Nat in pure core?
+    -- No, doctrine forbids raw primitives in domain structures! Use FixtureDomain.Color!).
+    applyEdit dir (.append domainFile (
+      "\nnamespace BundleCli\n\n" ++
+      "structure ClientCfg where\n" ++
+      "  primary : FixtureDomain.Color\n" ++
+      "  backup : FixtureDomain.Color\n" ++
+      "  fallback : FixtureDomain.Color\n" ++
+      "  clientTag : FixtureDomain.Color\n" ++
+      "  deriving BEq\n\n" ++
+      "structure ServerCfg where\n" ++
+      "  primary : FixtureDomain.Color\n" ++
+      "  backup : FixtureDomain.Color\n" ++
+      "  fallback : FixtureDomain.Color\n" ++
+      "  serverTag : FixtureDomain.Color\n" ++
+      "  deriving BEq\n\n" ++
+      "def mkClientCfg : ClientCfg :=\n" ++
+      "  { primary := .red, backup := .green, fallback := .red, clientTag := .green }\n\n" ++
+      "def mkServerCfg : ServerCfg :=\n" ++
+      "  { primary := .green, backup := .red, fallback := .green, serverTag := .red }\n\n" ++
+      "end BundleCli\n"))
+    -- Second dirty module exercises bounded-RSS multi-module `.aspergillusSelf` worker isolation!
+    applyEdit dir (.append inspectFile (
+      "\nprivate def unusedInspectHelper (c : FixtureDomain.Color) : FixtureDomain.Color := c.next\n"))
+    let built ← runIn ops dir "lake" #["build"] lakeEnv
+    if built.exitCode != 0 then
+      return .error (failureText "temper-apply-bundle fixture build failed" built)
+    let domPath := dir / domainFile
+    let inspPath := dir / inspectFile
+    let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run1.exitCode != 0 then
+      return .error (failureText "temper-apply-bundle run1 exited non-zero" run1)
+    match Json.parse run1.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from temper-apply-bundle run1 ({e})\n{run1.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict",
+            j.getObjValAs? Nat "contractionCandidates" with
+      | .ok true, .ok cv, .ok 0 =>
+        if cv != "unchangedExact" && cv != "entailedByBridge" then
+          return .error s!"unexpected certVerdict: {cv}\n{run1.stdout}"
+      | _, _, _ => return .error s!"unexpected temper-apply-bundle JSON: {run1.stdout}"
+    let afterDom1 ← IO.FS.readBinFile domPath
+    let afterInsp1 ← IO.FS.readBinFile inspPath
+    let some domStr1 := String.fromUTF8? afterDom1
+      | return .error "bundled domain file is not valid UTF-8"
+    let some inspStr1 := String.fromUTF8? afterInsp1
+      | return .error "tempered inspect file is not valid UTF-8"
+    if !hasSub domStr1 "structure PrimaryBackupFallback where" then
+      return .error s!"expected auto-emitted structure PrimaryBackupFallback:\n{domStr1}"
+    if !hasSub domStr1 "structure ClientCfg extends PrimaryBackupFallback where" then
+      return .error s!"expected ClientCfg extends PrimaryBackupFallback:\n{domStr1}"
+    if !hasSub domStr1 "structure ServerCfg extends PrimaryBackupFallback where" then
+      return .error s!"expected ServerCfg extends PrimaryBackupFallback:\n{domStr1}"
+    if hasSub domStr1 "_1" then
+      return .error s!"unexpected gensym _1 suffix in auto-bundled output:\n{domStr1}"
+    if hasSub inspStr1 "unusedInspectHelper" then
+      return .error s!"expected isolated worker to delete unusedInspectHelper:\n{inspStr1}"
+    -- Post-temper `aspergillus --json check` must pass clean!
+    let chkOut ← ops.runCmd bin #["--json", "check", dir.toString] "." lakeEnv
+    if chkOut.exitCode != 0 then
+      return .error (failureText "post-bundle `aspergillus --json check` failed" chkOut)
+    match Json.parse chkOut.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from post-bundle check ({e})\n{chkOut.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? (Array String) "violationTags" with
+      | .ok true, .ok #[] => pure ()
+      | _, _ => return .error s!"post-bundle check unexpected: {chkOut.stdout}"
+    -- Run 2 must be byte-identical (fixpoint idempotence)!
+    let run2 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run2.exitCode != 0 then
+      return .error (failureText "temper-apply-bundle run2 exited non-zero" run2)
+    let afterDom2 ← IO.FS.readBinFile domPath
+    let afterInsp2 ← IO.FS.readBinFile inspPath
+    if afterDom2 != afterDom1 || afterInsp2 != afterInsp1 then
+      return .error "temper-apply-bundle was NOT byte-identical on Run 2!"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -5111,6 +5261,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperCheckCliE2E ops bin template scratch lakeEnv),
     ("temper-apply / aspergillus --json temper E2E (contraction, alias, match, shrink, cert, check, idempotence, determinism, fail-closed)",
       runTemperApplyCliE2E ops bin template scratch lakeEnv),
+    ("temper-apply-bundle / aspergillus --json temper auto Fca bundling + multi-module worker isolation + check + idempotence",
+      runTemperApplyBundleCliE2E ops bin template scratch lakeEnv),
     ("certificate / transitive closure attacks (alteredReachableDef, unentailedStatement, axiomWeakened) and valid Tier-2 bridge",
       runCertificateE2E ops searchPathMutex scratch),
     ("temper-ops / SyntaxPatch disjoint splicing, comment preservation, Lean.PrettyPrinter reprint, in-process Elab/InfoTree/heartbeats/replay",

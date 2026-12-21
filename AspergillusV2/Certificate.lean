@@ -360,6 +360,20 @@ def computeProtectedClosure (baseEnv : Environment) (roots : List ProtectedRoot)
     (closureOfRoot baseMap r.name).foldl (fun s n => s.insert n) acc
   { roots := sortedRoots, members := sortUniqueNames membersSet.toList }
 
+/-- Collect every local constant transitively reachable from `roots` across both `type` and
+    `value` (including `roots` themselves). Used by `temper` so proof shrinking never introduces
+    a new axiom (e.g. `Classical.choice`) into a protected theorem's axiom cone. -/
+def collectProtectedLocalCone (baseEnv : Environment) (roots : List ProtectedRoot)
+    (localModules : List NonEmptyText) : List Name :=
+  let baseMap := envConstMap baseEnv
+  let localSet : Std.HashSet String := localModules.foldl (fun s m => s.insert m.raw) {}
+  let seeds := roots.map (·.name)
+  let reached := collectReachable baseMap
+    (fun cur ci =>
+      if isInModuleSet baseEnv localSet cur then ci.getUsedConstantsAsSet.toList else [])
+    seeds
+  sortUniqueNames reached.toList
+
 /-- Collect every `.axiomInfo` constant transitively reachable from `rootName` in `constMap`
     (traversing both `type` and `value` of every reachable constant). Returns a sorted,
     deduplicated list. Well-founded via `KernelEnv.walkConstGraph` (zero fuel). -/

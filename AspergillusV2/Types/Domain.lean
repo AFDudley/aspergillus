@@ -14,6 +14,7 @@ inductive ExternalTool where
   | git
   | lake
   | pantograph
+  | aspergillusSelf
   deriving Repr, BEq, DecidableEq
 
 /-- Validated repository root path. -/

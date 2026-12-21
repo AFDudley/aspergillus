@@ -218,20 +218,34 @@ private def resolveConfiguredOrDefault (configured? : Option NonEmptyText) (tool
       return .error s!"required {toolLabel} not found on PATH or standard install path (fail-closed)"
 
 def resolveToolPath (tool : ExternalTool) : IO (Except String String) := do
-  let home ← match ← readValidatedHome with
-    | .ok h => pure h
-    | .error e => return .error e
-  let cfg ← match ← readHostConfig home with
-    | .ok c => pure c
-    | .error e => return .error e
   match tool with
-  | .git =>
-    resolveConfiguredOrDefault cfg.git "ExternalTool.git (`git`)" ["git"]
-  | .lake =>
-    resolveConfiguredOrDefault cfg.lake "ExternalTool.lake (`lake`)"
-      ["lake", s!"{home}/.elan/bin/lake"]
-  | .pantograph =>
-    resolveConfiguredOrDefault cfg.pantograph "ExternalTool.pantograph (`pantograph`)" ["pantograph"]
+  | .aspergillusSelf =>
+    try
+      let p ← IO.appPath
+      canonicalizeExecPath p.toString
+    catch e =>
+      return .error s!"cannot resolve ExternalTool.aspergillusSelf via IO.appPath: {e}"
+  | .git | .lake | .pantograph =>
+    let home ← match ← readValidatedHome with
+      | .ok h => pure h
+      | .error e => return .error e
+    let cfg ← match ← readHostConfig home with
+      | .ok c => pure c
+      | .error e => return .error e
+    match tool with
+    | .git =>
+      resolveConfiguredOrDefault cfg.git "ExternalTool.git (`git`)" ["git"]
+    | .lake =>
+      resolveConfiguredOrDefault cfg.lake "ExternalTool.lake (`lake`)"
+        ["lake", s!"{home}/.elan/bin/lake"]
+    | .pantograph =>
+      resolveConfiguredOrDefault cfg.pantograph "ExternalTool.pantograph (`pantograph`)" ["pantograph"]
+    | .aspergillusSelf =>
+      try
+        let p ← IO.appPath
+        canonicalizeExecPath p.toString
+      catch e =>
+        return .error s!"cannot resolve ExternalTool.aspergillusSelf via IO.appPath: {e}"
 
 private def applyExitPolicy (policy : ExitPolicy) (out : IO.Process.Output) : Except String policy.Result :=
   match policy with
@@ -293,7 +307,7 @@ def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
     let dynamicScrub ←
       match tool with
       | .git => listMatchingEnvNames ["GIT_"] []
-      | .lake => listMatchingEnvNames ["LEAN_", "LAKE_", "ELAN_"] ["LEAN", "LAKE", "ELAN"]
+      | .lake | .aspergillusSelf => listMatchingEnvNames ["LEAN_", "LAKE_", "ELAN_"] ["LEAN", "LAKE", "ELAN"]
       | .pantograph => pure (.ok #[])
     let dynVars ← match dynamicScrub with
       | .error e => return .error e
@@ -301,11 +315,11 @@ def runTool (tool : ExternalTool) (args : Array String) (policy : ExitPolicy)
     let finalArgs : Array String :=
       match tool with
       | .git => gitSafeArgs ++ args
-      | .lake | .pantograph => args
+      | .lake | .pantograph | .aspergillusSelf => args
     let envOverrides : Array (String × Option String) :=
       match tool with
       | .git => gitScrubEnv ++ dynVars ++ (extraEnv.filter fun (k, _) => !k.startsWith "GIT_") ++ gitIsolatedConfigEnv
-      | .lake => lakeStaticScrubEnv ++ dynVars ++ extraEnv
+      | .lake | .aspergillusSelf => lakeStaticScrubEnv ++ dynVars ++ extraEnv
       | .pantograph => extraEnv
     let rawOut ←
       try

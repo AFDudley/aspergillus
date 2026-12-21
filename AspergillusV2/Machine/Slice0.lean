@@ -47,7 +47,7 @@ end ExitCode
 /-- Pending repository action selected after resolving the repository path. -/
 inductive PendingAction where
   | check
-  | temper (temperMode : TemperMode)
+  | temper (temperMode : TemperMode) (modSel : ModuleSelection) (rebuild : RebuildPolicy)
   deriving Repr, BEq, DecidableEq
 
 inductive EffectTag where
@@ -71,15 +71,15 @@ end EffectTag
 inductive Effect where
   | resolveRepoPath  (selection : RepoSelection)
   | runDoctrineCheck (repo : TargetRepo)
-  | runTemperCheck   (temperMode : TemperMode) (repo : TargetRepo)
+  | runTemperCheck   (temperMode : TemperMode) (modSel : ModuleSelection) (rebuild : RebuildPolicy) (repo : TargetRepo)
   deriving Repr, BEq, DecidableEq
 
 namespace Effect
 
 def tag : Effect → EffectTag
-  | .resolveRepoPath _  => .resolveRepoPath
-  | .runDoctrineCheck _ => .runDoctrineCheck
-  | .runTemperCheck _ _ => .runTemperCheck
+  | .resolveRepoPath _      => .resolveRepoPath
+  | .runDoctrineCheck _     => .runDoctrineCheck
+  | .runTemperCheck _ _ _ _ => .runTemperCheck
 
 end Effect
 
@@ -156,22 +156,86 @@ structure DeadPrivateEntry where
   kind       : DeadPrivateKind
   deriving Repr, BEq, DecidableEq
 
+/-- Walk `.str` ancestors across compiler-generated auxiliary components (`_f`, `_mutual`,
+    `_unary`, `eq_*`, `match_*`, `_proof_*`, etc.) to find enclosing declarations present in
+    `constMap`. Strictly structurally recursive on `Lean.Name`. -/
+private def ancestorAuxParents (constMap : Std.HashMap Lean.Name Lean.ConstantInfo) :
+    Lean.Name → List Lean.Name
+  | .str parent s =>
+    if KernelEnv.isAuxComponent s || s.startsWith "_" then
+      let rest := ancestorAuxParents constMap parent
+      if constMap.contains parent then parent :: rest else rest
+    else []
+  | _ => []
+
+/-- Collect outgoing reachability edges inside `inScope`, lifting private compiler-generated
+    auxiliary references (`<sibling>._f`, `._mutual`, `._unary`, `.eq_*`, etc.) to their
+    enclosing private parent declarations so Lean 4 `mutual ... end` siblings called by live
+    declarations are never falsely flagged as dead. -/
+private def liveReachEdges (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (inScope : Lean.Name → Bool) (cur : Lean.Name) (ci : Lean.ConstantInfo) : List Lean.Name :=
+  if !inScope cur then []
+  else
+    ci.getUsedConstantsAsSet.foldl (init := []) fun acc dep =>
+      if dep == cur || !inScope dep then acc
+      else if Lean.isPrivateName dep then
+        dep :: (ancestorAuxParents constMap dep ++ acc)
+      else
+        dep :: acc
+
+/-- True iff `nm` is a compiler-generated auxiliary nested under another compiler auxiliary
+    (e.g. `foo.match_1.eq_1`, `foo._mutual.eq_1`). -/
+private def isNestedCompilerAux (nm : Lean.Name) : Bool :=
+  match nm with
+  | .str parent s =>
+    KernelEnv.isAuxComponent s &&
+    (KernelEnv.isAuxComponent (KernelEnv.lastNameComponent parent) ||
+     KernelEnv.hasAuxComponent (KernelEnv.userName parent))
+  | _ => false
+
+/-- True iff `nm` is a Lean 4 compiler-generated mutual-block core auxiliary (`._mutual`, `._f`,
+    `._unary`) nested under a private declaration in `constMap`. Only wrapper declarations of
+    the same `mutual ... end` block directly reference these constants. -/
+private def isMutualCompilerAux (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (nm : Lean.Name) : Bool :=
+  match nm with
+  | .str parent s =>
+    (s == "_mutual" || s == "_f" || s == "_unary") &&
+    Lean.isPrivateName nm && constMap.contains parent
+  | _ => false
+
+/-- True iff `ci` is a `mutual ... end` sibling wrapper sharing a reachable compiler-generated
+    mutual-block core auxiliary (`._mutual`, `._f`, `._unary`). -/
+private def isLiveViaMutualAux (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (liveReachable : Std.HashSet Lean.Name) (ci : Lean.ConstantInfo) : Bool :=
+  ci.getUsedConstantsAsSet.any fun dep =>
+    isMutualCompilerAux constMap dep && liveReachable.contains dep
+
 /-- Pure read-only discovery of unreferenced `private` definitions and theorems eligible for
     contraction inside `targetMods` (single authoritative source shared by `temper --check`
-    and mutating `temper`). -/
+    and mutating `temper`). Uses transitive reachability from non-private, instance, and
+    non-`defn`/`thm` roots via `KernelEnv.collectReachable` and lifts private compiler
+    auxiliaries (`._f`, `._mutual`, `._unary`, etc.) to their enclosing declarations. -/
 def findDeadPrivateDeclEntries (env : Lean.Environment) (targetMods : List NonEmptyText)
     (allLocalMods : List NonEmptyText) : List DeadPrivateEntry :=
   let constMap := KernelEnv.envConstMap env
   let targetModSet : Std.HashSet String := targetMods.foldl (fun s m => s.insert m.raw) {}
   let localModSet : Std.HashSet String := allLocalMods.foldl (fun s m => s.insert m.raw) {}
-  let instSet := KernelEnv.collectInstanceSet env targetModSet
+  let instSet := KernelEnv.collectInstanceSet env localModSet
   let instUserSet := KernelEnv.userNameSet instSet
-  let referenced : Std.HashSet Lean.Name :=
-    KernelEnv.foldConstants env {} fun acc nm ci =>
-      if !KernelEnv.isInModuleSet env localModSet nm then acc
+  let inLocal : Lean.Name → Bool := fun nm => KernelEnv.isInModuleSet env localModSet nm
+  let liveRoots : List Lean.Name :=
+    KernelEnv.foldConstants env ([] : List Lean.Name) fun acc nm ci =>
+      if !inLocal nm then acc
+      else if !Lean.isPrivateName nm then nm :: acc
+      else if KernelEnv.hasNamePrefixIn instSet nm ||
+              KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) then nm :: acc
       else
-        ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
-          if dep == nm then s else s.insert dep
+        match ci with
+        | .defnInfo _ | .thmInfo _ => acc
+        | _ => nm :: acc
+  let liveReachable : Std.HashSet Lean.Name :=
+    KernelEnv.collectReachable constMap (liveReachEdges constMap inLocal) liveRoots
   let raw :=
     KernelEnv.foldConstants env ([] : List DeadPrivateEntry) fun acc nm ci =>
       if !Lean.isPrivateName nm then acc
@@ -180,10 +244,10 @@ def findDeadPrivateDeclEntries (env : Lean.Environment) (targetMods : List NonEm
         | none => acc
         | some modNm =>
           if !targetModSet.contains modNm.toString then acc
-          else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux constMap nm then acc
+          else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux constMap nm || isNestedCompilerAux nm then acc
           else if KernelEnv.hasNamePrefixIn instSet nm ||
                   KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) then acc
-          else if referenced.contains nm then acc
+          else if liveReachable.contains nm || isLiveViaMutualAux constMap liveReachable ci then acc
           else
             match ci with
             | .defnInfo dv =>
@@ -220,17 +284,27 @@ def findDeadPrivateDecls (env : Lean.Environment) (targetMods : List NonEmptyTex
 
 /-- Pure single-file discovery of unreferenced `private` user declaration names within an
     in-memory elaborated `newConstants` map (used by targeted post-shrink contraction so live
-    declarations are never probed). -/
+    declarations are never probed). Shares `liveReachEdges` and `isLiveViaMutualAux` with
+    `findDeadPrivateDeclEntries`. -/
 def findDeadPrivateNamesInConsts (env : Lean.Environment)
     (newConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : Std.HashSet String :=
-  let referenced : Std.HashSet Lean.Name :=
-    newConsts.fold (init := {}) fun acc nm ci =>
-      ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
-        if dep == nm then s else s.insert dep
+  let inConsts : Lean.Name → Bool := fun nm => newConsts.contains nm
+  let liveRoots : List Lean.Name :=
+    newConsts.fold (init := ([] : List Lean.Name)) fun acc nm ci =>
+      if !Lean.isPrivateName nm then nm :: acc
+      else
+        match ci with
+        | .defnInfo dv =>
+          if KernelEnv.hasTypeclassReturnHead (KernelEnv.returnTypeOf dv.type) then nm :: acc
+          else acc
+        | .thmInfo _ => acc
+        | _ => nm :: acc
+  let liveReachable : Std.HashSet Lean.Name :=
+    KernelEnv.collectReachable newConsts (liveReachEdges newConsts inConsts) liveRoots
   newConsts.fold (init := {}) fun acc nm ci =>
     if !Lean.isPrivateName nm then acc
-    else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux newConsts nm then acc
-    else if referenced.contains nm then acc
+    else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux newConsts nm || isNestedCompilerAux nm then acc
+    else if liveReachable.contains nm || isLiveViaMutualAux newConsts liveReachable ci then acc
     else
       let u := KernelEnv.userName nm
       if u.hasMacroScopes then acc
@@ -364,10 +438,10 @@ def protocolFault : Refusal where
 
 /-- Route the parse result: refuse, show help, or request repository resolution. -/
 def startFrom : Except CliParseError CliInvocation → StepResult
-  | .error e                    => .halt .text (.parseError e)
-  | .ok ⟨mode, .help⟩           => .halt mode .help
-  | .ok ⟨mode, .check sel⟩      => .emit (.awaitingRepoPath mode .check) (.resolveRepoPath sel)
-  | .ok ⟨mode, .temper tm sel⟩  => .emit (.awaitingRepoPath mode (.temper tm)) (.resolveRepoPath sel)
+  | .error e                        => .halt .text (.parseError e)
+  | .ok ⟨mode, .help⟩               => .halt mode .help
+  | .ok ⟨mode, .check sel⟩          => .emit (.awaitingRepoPath mode .check) (.resolveRepoPath sel)
+  | .ok ⟨mode, .temper tm ms rb sel⟩ => .emit (.awaitingRepoPath mode (.temper tm ms rb)) (.resolveRepoPath sel)
 
 /-- Total transition function (zero catch-all arms).
     Enforces: INV-CORE-01 -/
@@ -385,8 +459,8 @@ def step : State → Event → StepResult
     .halt .text (.refused protocolFault)
   | .awaitingRepoPath mode .check, .repoPathResolved repo =>
     .emit (.awaitingDoctrine mode repo) (.runDoctrineCheck repo)
-  | .awaitingRepoPath mode (.temper tm), .repoPathResolved repo =>
-    .emit (.awaitingTemper mode repo) (.runTemperCheck tm repo)
+  | .awaitingRepoPath mode (.temper tm ms rb), .repoPathResolved repo =>
+    .emit (.awaitingTemper mode repo) (.runTemperCheck tm ms rb repo)
   | .awaitingRepoPath mode _, .repoPathRefused r =>
     .halt mode (.refused r)
   | .awaitingRepoPath mode _, .argsReceived _
@@ -449,7 +523,7 @@ theorem startFrom_rank_lt (r : Except CliParseError CliInvocation) :
   | .error _                => simp [startFrom, StepResult.nextState, State.rank]
   | .ok ⟨_, .help⟩          => simp [startFrom, StepResult.nextState, State.rank]
   | .ok ⟨_, .check _⟩       => simp [startFrom, StepResult.nextState, State.rank]
-  | .ok ⟨_, .temper _ _⟩    => simp [startFrom, StepResult.nextState, State.rank]
+  | .ok ⟨_, .temper _ _ _ _⟩ => simp [startFrom, StepResult.nextState, State.rank]
 
 /-- Strict termination (`INV-TEMP-02`): every transition out of a
     non-terminal state strictly decreases `rank`.

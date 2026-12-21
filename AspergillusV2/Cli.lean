@@ -40,12 +40,26 @@ inductive GlobalFlag where
 /-- Closed subcommand flags accepted by `temper`. -/
 inductive TemperFlag where
   | check
+  | module
+  | noRebuild
   deriving Repr, BEq, DecidableEq
 
 /-- Closed execution mode for `temper`. -/
 inductive TemperMode where
   | checkOnly
   | apply
+  deriving Repr, BEq, DecidableEq
+
+/-- Optional single-module target for `temper`. -/
+inductive ModuleSelection where
+  | allModules
+  | single (moduleName : NonEmptyText)
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether mutating `temper` runs the final repo-wide `lake build` and `Certificate` check. -/
+inductive RebuildPolicy where
+  | rebuildAndVerify
+  | skipRebuild
   deriving Repr, BEq, DecidableEq
 
 namespace CliSubcommand
@@ -79,10 +93,14 @@ end GlobalFlag
 namespace TemperFlag
 
 def token : TemperFlag → String
-  | .check => "--check"
+  | .check     => "--check"
+  | .module    => "--module"
+  | .noRebuild => "--no-rebuild"
 
 def description : TemperFlag → String
-  | .check => "Read-only audit over Dedupe, contraction candidates, and Certificate (exit 1 if findings exist)"
+  | .check     => "Read-only audit over Dedupe, contraction candidates, and Certificate (exit 1 if findings exist)"
+  | .module    => "Run temper on a single named module (isolated worker / targeted pass)"
+  | .noRebuild => "Skip repo-wide lake build and Certificate reload (used by parent-orchestrated workers)"
 
 end TemperFlag
 
@@ -100,7 +118,7 @@ def allGlobalFlags : List GlobalFlag := [.helpShort, .helpLong, .helpWord, .json
 
 theorem allGlobalFlags_nodup : allGlobalFlags.Nodup := by decide
 
-def allTemperFlags : List TemperFlag := [.check]
+def allTemperFlags : List TemperFlag := [.check, .module, .noRebuild]
 
 @[simp] theorem mem_allTemperFlags (f : TemperFlag) : f ∈ allTemperFlags := by
   cases f <;> simp [allTemperFlags]
@@ -140,7 +158,7 @@ def helpText : String :=
     , ""
     , "Usage:"
     , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.check.token} [REPO_PATH]"
-    , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.temper.token} [{TemperFlag.check.token}] [REPO_PATH]"
+    , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.temper.token} [{TemperFlag.check.token}] [{TemperFlag.module.token} MODULE] [{TemperFlag.noRebuild.token}] [REPO_PATH]"
     , s!"  aspergillus {GlobalFlag.helpLong.token}"
     , ""
     , "Commands:" ]
@@ -191,7 +209,7 @@ end RepoSelection
 inductive CliCommand where
   | help
   | check  (repo : RepoSelection)
-  | temper (temperMode : TemperMode) (repo : RepoSelection)
+  | temper (temperMode : TemperMode) (modSel : ModuleSelection) (rebuild : RebuildPolicy) (repo : RepoSelection)
   deriving Repr, BEq, DecidableEq
 
 structure CliInvocation where
@@ -204,6 +222,7 @@ inductive CliParseError where
   | unknownToken (token : NonEmptyText)
   | unexpectedExtraArgs (extra : NonEmptyText)
   | emptyRepoPath
+  | missingModuleName
   | emptyToken
   deriving Repr, BEq, DecidableEq
 
@@ -213,6 +232,7 @@ def render : CliParseError → String
   | .unknownToken t          => s!"unrecognized argument '{t.raw}'"
   | .unexpectedExtraArgs t   => s!"unexpected extra argument '{t.raw}'"
   | .emptyRepoPath           => "repository path must not be empty"
+  | .missingModuleName       => "flag '--module' requires a non-empty module name"
   | .emptyToken              => "empty argument"
 
 end CliParseError
@@ -241,21 +261,31 @@ def parseCheckTail (mode : OutputMode) (repo : RepoSelection) :
         | .ok p    => parseCheckTail mode (.explicit p) rest
         | .error _ => .error .emptyRepoPath
 
-/-- Arguments after `temper`: optional `--check`, `--json` anywhere, at most one repository path. -/
-def parseTemperTail (mode : OutputMode) (tMode : TemperMode) (repo : RepoSelection) :
+/-- Arguments after `temper`: optional `--check`, `--module <Name>`, `--no-rebuild`,
+    `--json` anywhere, at most one repository path. -/
+def parseTemperTail (mode : OutputMode) (tMode : TemperMode)
+    (modSel : ModuleSelection) (rebuild : RebuildPolicy) (repo : RepoSelection) :
     List String → Except CliParseError CliInvocation
-  | []        => .ok ⟨mode, .temper tMode repo⟩
+  | []        => .ok ⟨mode, .temper tMode modSel rebuild repo⟩
   | a :: rest =>
-    if a = GlobalFlag.json.token then parseTemperTail .json tMode repo rest
+    if a = GlobalFlag.json.token then parseTemperTail .json tMode modSel rebuild repo rest
     else
       match lookupToken TemperFlag.token allTemperFlags a with
-      | some .check => parseTemperTail mode .checkOnly repo rest
+      | some .check => parseTemperTail mode .checkOnly modSel rebuild repo rest
+      | some .noRebuild => parseTemperTail mode tMode modSel .skipRebuild repo rest
+      | some .module =>
+        match rest with
+        | [] => .error .missingModuleName
+        | m :: rest' =>
+          match NonEmptyText.parse m with
+          | .ok mne => parseTemperTail mode tMode (.single mne) rebuild repo rest'
+          | .error _ => .error .missingModuleName
       | none =>
         match repo with
         | .explicit _ => .error (refuseWith .unexpectedExtraArgs a)
         | .currentDir =>
           match NonEmptyText.parse a with
-          | .ok p    => parseTemperTail mode tMode (.explicit p) rest
+          | .ok p    => parseTemperTail mode tMode modSel rebuild (.explicit p) rest
           | .error _ => .error .emptyRepoPath
 
 /-- Dispatch on the leading token via the closed tables. -/
@@ -270,11 +300,11 @@ def parseFrom (mode : OutputMode) : List String → Except CliParseError CliInvo
     | none =>
       match lookupToken CliSubcommand.token allSubcommands tok with
       | some .check  => parseCheckTail mode .currentDir rest
-      | some .temper => parseTemperTail mode .apply .currentDir rest
+      | some .temper => parseTemperTail mode .apply .allModules .rebuildAndVerify .currentDir rest
       | none         => .error (refuseWith .unknownToken tok)
 
 /-- Total pure parser: `[]`, `-h`, `--help`, `help`, `[--json] check [REPO_PATH]`,
-    `[--json] temper [--check] [REPO_PATH]` (with `--json` / `--check` accepted in any order).
+    `[--json] temper [--check] [--module MODULE] [--no-rebuild] [REPO_PATH]`.
     Enforces: INV-CONTRACT-01 -/
 def parseArgs (args : List String) : Except CliParseError CliInvocation :=
   parseFrom .text args

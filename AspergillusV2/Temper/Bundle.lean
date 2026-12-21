@@ -864,6 +864,99 @@ private theorem synthesizeFromConcepts_cardinalities
         · exact ih _ (conceptIdx + 1) hTail
     · exact ih claimed conceptIdx hSpec
 
+private def countSimpleStructsInModule (env : Lean.Environment) (modName : String)
+    (protSet : Std.HashSet String) : Nat :=
+  match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
+  | none => 0
+  | some idx =>
+    if h : idx < env.header.moduleData.size then
+      let md := env.header.moduleData[idx]
+      (md.constNames.zip md.constants).foldl (init := (0 : Nat)) fun c (nm, ci) =>
+        match ci with
+        | .inductInfo iv =>
+          let un := KernelEnv.userName nm
+          if iv.numParams == 0 && iv.numIndices == 0 && iv.levelParams.isEmpty &&
+             iv.ctors.length == 1 && !protSet.contains un.toString &&
+             !KernelEnv.hasAuxComponent un &&
+             KernelEnv.returnTypeOf iv.type != .sort .zero then
+            c + 1
+          else c
+        | _ => c
+    else 0
+
+/-- Fast pre-loaded detector returning modules that have at least one unprotected `Fca`
+    `structure` concept bundle candidate (`≥ 2` shared fields across `≥ 2` unprotected simple
+    unparametrized single-constructor non-`Prop` structures). Used by `moduleNeedsTemperPass` so
+    modules with repeated sibling `structure`s are never fast-path skipped. -/
+def detectBundleCandidateModules (env : Lean.Environment)
+    (targetModules : List NonEmptyText) (protectedRoots : List Lean.Name := []) :
+    Std.HashSet String :=
+  let protSet : Std.HashSet String :=
+    protectedRoots.foldl (fun s n => s.insert n.toString) {}
+  targetModules.foldl (init := ({} : Std.HashSet String)) fun acc modNe =>
+    let simpleCount := countSimpleStructsInModule env modNe.raw protSet
+    if simpleCount < 2 then acc
+    else
+      let sctx := Fca.buildStructFieldContext env [modNe]
+      let concepts := Fca.cover (Fca.concepts2Plus sctx.ctx)
+      let hasBundle := concepts.any fun c =>
+        if c.intent.popCount < 2 || c.extent.popCount < 2 then false
+        else
+          let unprot : Nat := (List.range sctx.objects.size).foldl (init := (0 : Nat)) fun n g =>
+            if c.extent.get g then
+              match sctx.objects[g]? with
+              | some objNm => if protSet.contains objNm.raw then n else n + 1
+              | none => n
+            else n
+          unprot ≥ 2
+      if hasBundle then acc.insert modNe.raw else acc
+
+/-- Collect user names of `structure`s whose constructor or eliminator (`mk`, `rec`, `recOn`,
+    `casesOn`) is referenced from a *different* local module. Rewriting such a structure to
+    `extends` changes its constructor arity and would break cross-module positional matches or
+    `mk` calls; callers pass this set into `protectedRoots` so single-module auto-bundling never
+    breaks downstream modules. -/
+def collectExternallyDestructuredStructs (env : Lean.Environment)
+    (targetModules : List NonEmptyText) (allLocalModules : List NonEmptyText) :
+    List Lean.Name :=
+  let constMap := KernelEnv.envConstMap env
+  let targetModSet : Std.HashSet String := targetModules.foldl (fun s m => s.insert m.raw) {}
+  let localModSet : Std.HashSet String := allLocalModules.foldl (fun s m => s.insert m.raw) {}
+  let ctorOrElimParent? (dep : Lean.Name) : Option Lean.Name :=
+    match dep with
+    | .str parent s =>
+      if s == "mk" || s == "rec" || s == "recOn" || s == "casesOn" || s == "ndrec" || s == "ndrecOn" then
+        match constMap[parent]? with
+        | some (.inductInfo iv) =>
+          if iv.ctors.length == 1 then some parent else none
+        | _ => none
+      else none
+    | _ => none
+  let found : Std.HashSet Lean.Name :=
+    KernelEnv.foldConstants env {} fun acc nm ci =>
+      match KernelEnv.moduleNameOf env nm with
+      | none => acc
+      | some callerMod =>
+        if !localModSet.contains callerMod.toString then acc
+        else
+          ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
+            match ctorOrElimParent? dep with
+            | none => s
+            | some structNm =>
+              match KernelEnv.moduleNameOf env structNm with
+              | none => s
+              | some structMod =>
+                if structMod != callerMod && targetModSet.contains structMod.toString then
+                  s.insert (KernelEnv.userName structNm)
+                else s
+  found.toList
+
+/-- Shared namespace prefix of a concept bundle's member declarations (`.anonymous` if empty). -/
+def ConceptBundleSpec.targetNamespace (spec : ConceptBundleSpec) : Lean.Name :=
+  match spec.members.head? with
+  | some m => m.declName.getPrefix
+  | none   => .anonymous
+
 /-- Automatically synthesize deterministic `ConceptBundleSpec`s from a module's `structure`
     declarations via `Fca.buildStructFieldContext → Fca.concepts2Plus → Fca.cover`.
     - Filters to concepts with `≥ 2` exact shared fields and `≥ 2` simple, non-dependent,
