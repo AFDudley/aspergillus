@@ -4,6 +4,7 @@ import AspergillusV2.Types.Values.Count
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.Dedupe
 import AspergillusV2.Certificate
+import AspergillusV2.Machine.Slice0
 import AspergillusV2.ShellSupport
 import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
@@ -19,8 +20,9 @@ import AspergillusV2Shell.ContractionOps
   - Uses `TemperOps.preloadEnvWithParsers`, `parseCommandsWithSpans`, `reprintCommand`,
     `elaborateCandidate` (in-process `Lean.Elab` + `InfoTree` + `IO.getNumHeartbeats` +
     `Lean.Kernel.Environment.replay`), `Dedupe.exprDagNodeCount`, and
-    `ContractionOps.contractLeanFileWith` (post-shrink cleanup stripping orphaned `have`
-    bindings and dead private helpers while preserving every non-private declaration and type).
+    `ContractionOps.contractTargetedSourceWith` (in-memory targeted post-shrink cleanup stripping
+    only statically dead private declarations and orphaned/modified `have`/`let` bindings while
+    preserving every non-private declaration and type).
   - All pure types and logic reside in `AspergillusV2.Temper.{Naming,Bundle,ShrinkProof}`.
   - Zero `partial`, zero `unsafe`, zero `sorry`, zero `!`/`getD`/`panic*`, zero subprocesses.
 -/
@@ -126,36 +128,122 @@ def probeCandidateReplacement (baseEnv : Environment) (fileName : String)
   let verdict := evaluateShrinkGate beforeMetrics afterMetrics
   return .ok (verdict, beforeMetrics, afterMetrics, candSrc)
 
-private def tryProbeLattice (baseEnv : Environment) (fileName : String)
-    (initConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
-    (curSrc : SourceBytes) (curMetrics : ProofMetrics)
+private def checkCmdAxiomsAndReplay (baseEnv : Environment)
+    (newConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : IO ProofAxiomVerdict := do
+  if newConsts.isEmpty then
+    return .standardOnly
+  let (replayOk, replayedMap) ←
+    match ← (Lean.Kernel.Environment.replay newConsts baseEnv.toKernelEnv).toBaseIO with
+    | .ok kEnv =>
+      let rEnv := Environment.ofKernelEnv kEnv
+      pure (true, AspergillusV2.KernelEnv.envConstMap rEnv)
+    | .error _ =>
+      pure (false, {})
+  if !replayOk then
+    return .nonStandard [{ declName := `kernelReplay, axiomName := `kernelReplayFailed }]
+  let seeds := newConsts.toList.map (·.1)
+  let badFound := AspergillusV2.Certificate.collectNonStandardAxiomsFromSeeds replayedMap seeds
+  if badFound.isEmpty then
+    return .standardOnly
+  let mut bad : List BadAxiomUsage := []
+  for (nm, ci) in newConsts.toList do
+    match ci with
+    | .axiomInfo _ =>
+      if !AspergillusV2.TypeDoctrine.isStandardAxiom nm then
+        bad := { declName := nm, axiomName := nm } :: bad
+    | _ =>
+      for ax in AspergillusV2.Certificate.collectReachableAxioms replayedMap nm do
+        if !AspergillusV2.TypeDoctrine.isStandardAxiom ax then
+          bad := { declName := nm, axiomName := ax } :: bad
+  return if bad.isEmpty then .standardOnly else .nonStandard bad
+
+/-- Elaborate a single command slice in-process via `Lean.Elab.IO.processCommands` (zero
+    `elabCommandTopLevel`, zero `evalTactic`, zero `runParserCategory`, 100% `check`-clean)
+    starting from the live scoped `baseCmdState`. -/
+private def elabSingleCommandWithState (fileName : String) (cmdSrc : SourceBytes)
+    (baseCmdState : Elab.Command.State) (maxHeartbeats : Nat) :
+    IO (Bool × FiniteCount × List TacticSnapshot × Elab.Command.State) := do
+  let some srcStr := String.fromUTF8? cmdSrc.raw
+    | return (false, FiniteCount.zero, [], baseCmdState)
+  let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let scope := match baseCmdState.scopes with
+    | s :: _ => { s with opts := s.opts.set `maxHeartbeats maxHeartbeats }
+    | []     => { header := "", opts := ({} : Lean.Options).set `maxHeartbeats maxHeartbeats }
+  let cmdStateIn := {
+    baseCmdState with
+    scopes    := match baseCmdState.scopes with
+                 | _ :: rest => scope :: rest
+                 | []        => [scope]
+    messages  := {}
+    infoState := { enabled := true, trees := {} }
+  }
+  let hb0 ← IO.getNumHeartbeats
+  let res ← (Elab.IO.processCommands inputCtx {} cmdStateIn).toBaseIO
+  let hb1 ← IO.getNumHeartbeats
+  let hbDelta := FiniteCount.saturate (hb1 - hb0)
+  match res with
+  | .error _ =>
+    return (false, hbDelta, [], baseCmdState)
+  | .ok st =>
+    let cmdStateOut := st.commandState
+    let hasErr := cmdStateOut.messages.hasErrors
+    let tacticsRaw := cmdStateOut.infoState.trees.foldl (init := ([] : List TacticSnapshot))
+      fun acc tree => collectTreeTactics cmdSrc.size cmdSrc.valid tree acc
+    return (!hasErr, hbDelta, sortTacticSnapshots tacticsRaw, cmdStateOut)
+
+private def tryProbeCommandLattice (fileName : String)
+    (preCmdState : Elab.Command.State)
+    (initCmdConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (origHb : Nat)
+    (curCmdSrc : SourceBytes) (curMetrics : ProofMetrics)
     (snap : TacticSnapshot) (usedLemmas : List NonEmptyText) (maxHeartbeatsPerProbe : Nat)
     (rejectedAcc : List RejectedShrink) :
-    IO (Option (AcceptedShrink × SourceBytes × List ParsedCommand × ElabCandidateResult × ProofMetrics) ×
+    IO (Option (AcceptedShrink × SourceBytes × Elab.Command.State × List TacticSnapshot × ProofMetrics) ×
         List RejectedShrink) := do
-  let hbCap := Nat.min maxHeartbeatsPerProbe (Nat.max 50000 (curMetrics.heartbeats.val * 2 + 10000))
+  -- Enforce the 1.10x heartbeat ceiling against `origHb` (prevents `1.10^k` compounding across
+  -- multiple accepted shrinks in a single large theorem). `maxHeartbeats` uses the same unit as
+  -- `IO.getNumHeartbeats` (with a 2000-hb floor for tiny commands).
+  let ceilHb := Nat.min curMetrics.heartbeats.val origHb
+  let hbCap := Nat.min maxHeartbeatsPerProbe (Nat.max 2000 ((ceilHb * 110) / 100 + 500))
   let mut rejected := rejectedAcc
   for tac in ShrinkTactic.baseLattice usedLemmas do
+    -- Skip `grind` on very large theorems (>300 CST nodes): its E-matching init ignores small
+    -- heartbeat caps and stalls for seconds per subgoal with minimal shrink yield.
+    if curMetrics.cstNodes.val > 300 && tac == .grindTac then
+      continue
     let patch ←
       match parseSpanPatch snap.span tac.render.raw with
       | .ok p => pure p
       | .error _ => continue
     let candSrc ←
-      match applyCommandPatches curSrc [patch] with
+      match applyCommandPatches curCmdSrc [patch] with
       | .ok sb => pure sb
       | .error _ => continue
-    if candSrc.raw == curSrc.raw then
+    if candSrc.raw == curCmdSrc.raw then
       continue
-    let candCmds ←
-      match ← parseCommandsWithSpans baseEnv fileName candSrc with
-      | .ok (_, cs) => pure cs
-      | .error _ => continue
-    let candRes ← elaborateCandidate baseEnv fileName candSrc {} hbCap
-    if !candRes.errors.isEmpty then
+    let some candStx := parseSingleCmdFromSource preCmdState fileName candSrc
+      | continue
+    -- Check strict CST node shrinkage on this single command BEFORE elaborating!
+    let candCstNodes := countSyntaxNodes candStx
+    if !(candCstNodes < curMetrics.cstNodes.val) then
       continue
-    if !allPublicDeclsPreserved initConsts candRes.newConstants then
+    let (ok, hbDelta, candTactics, candState) ←
+      elabSingleCommandWithState fileName candSrc preCmdState hbCap
+    if !ok then
       continue
-    let afterMetrics := proofMetricsOf (countCommandsCstNodes candCmds) candRes
+    let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
+    if !allPublicDeclsPreserved initCmdConsts candConsts then
+      continue
+    let axVerdict ← checkCmdAxiomsAndReplay preCmdState.env candConsts
+    -- Prevent `1.10^k` compounding of compile time across many shrinks inside one command.
+    if hbDelta.val * 100 > origHb * 110 then
+      continue
+    let afterMetrics : ProofMetrics := {
+      cstNodes   := FiniteCount.saturate candCstNodes
+      dagNodes   := FiniteCount.saturate (countProofDagNodes candConsts)
+      heartbeats := hbDelta
+      axioms     := axVerdict
+    }
     match evaluateShrinkGate curMetrics afterMetrics with
     | .accepted =>
       if hGate : ShrinkGateHolds curMetrics afterMetrics then
@@ -171,7 +259,7 @@ private def tryProbeLattice (baseEnv : Environment) (fileName : String)
           after       := afterMetrics
           gateHolds   := hGate
         }
-        return (some (accItem, candSrc, candCmds, candRes, afterMetrics), rejected)
+        return (some (accItem, candSrc, candState, candTactics, afterMetrics), rejected)
     | .rejected rs =>
       rejected := {
         span    := snap.span
@@ -182,100 +270,266 @@ private def tryProbeLattice (baseEnv : Environment) (fileName : String)
       } :: rejected
   return (none, rejected)
 
-/-- Well-founded bottom-up proof-shrinking loop terminating on
-    `(curMetrics.cstNodes.val, remaining.length)` — zero fuel, zero `partial`. -/
-private def shrinkFixpoint (baseEnv : Environment) (fileName : String)
-    (initConsts : Std.HashMap Lean.Name Lean.ConstantInfo) (maxHeartbeatsPerProbe : Nat)
-    (curSrc : SourceBytes) (curCmds : List ParsedCommand) (curRes : ElabCandidateResult)
+/-- Well-founded single-command bottom-up proof shrinking terminating on
+    `(curMetrics.cstNodes.val, remaining.length)` — never re-elaborates the rest of the file
+    and shifts `triedSpans` on accepted shrinks to prevent O(N^2) re-probing. -/
+private def shrinkCommandFixpoint (fileName : String)
+    (preCmdState : Elab.Command.State)
+    (initCmdConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (origHb : Nat)
+    (maxHeartbeatsPerProbe : Nat)
+    (curCmdSrc : SourceBytes) (curPostState : Elab.Command.State)
     (curMetrics : ProofMetrics) (remaining : List TacticSnapshot)
+    (triedSpans : Std.HashSet (Nat × Nat))
     (accepted : List AcceptedShrink) (rejected : List RejectedShrink) :
-    IO (SourceBytes × List AcceptedShrink × List RejectedShrink) := do
+    IO (SourceBytes × Elab.Command.State × ProofMetrics × List AcceptedShrink × List RejectedShrink) := do
   match remaining with
-  | [] => return (curSrc, accepted, rejected)
+  | [] => return (curCmdSrc, curPostState, curMetrics, accepted, rejected)
   | snap :: rest =>
-    let declName? := enclosingDeclName? curCmds snap.span
-    let usedLemmas := extractUsedLemmaNames curRes.postEnv curRes.newConstants declName?
-    let (hit?, rejected') ← tryProbeLattice baseEnv fileName initConsts
-      curSrc curMetrics snap usedLemmas maxHeartbeatsPerProbe rejected
-    match hit? with
-    | some (accItem, candSrc, candCmds, candRes, afterMetrics) =>
-      if _hShrink : afterMetrics.cstNodes.val < curMetrics.cstNodes.val then
-        let fresh := selectClosedTacticSpans candRes.tactics
-        shrinkFixpoint baseEnv fileName initConsts maxHeartbeatsPerProbe
-          candSrc candCmds candRes afterMetrics fresh (accItem :: accepted) rejected'
-      else
-        shrinkFixpoint baseEnv fileName initConsts maxHeartbeatsPerProbe
-          curSrc curCmds curRes curMetrics rest accepted rejected'
-    | none =>
-      shrinkFixpoint baseEnv fileName initConsts maxHeartbeatsPerProbe
-        curSrc curCmds curRes curMetrics rest accepted rejected'
+    let spanKey := (snap.span.startByte.val, snap.span.endByte.val)
+    if triedSpans.contains spanKey then
+      shrinkCommandFixpoint fileName preCmdState initCmdConsts origHb maxHeartbeatsPerProbe
+        curCmdSrc curPostState curMetrics rest triedSpans accepted rejected
+    else
+      let cmdConsts := collectMap2Delta preCmdState.env.constants.map₂ curPostState.env.constants.map₂
+      let usedLemmas := extractUsedLemmaNames curPostState.env cmdConsts none
+      let (hit?, rejected') ← tryProbeCommandLattice fileName preCmdState initCmdConsts
+        origHb curCmdSrc curMetrics snap usedLemmas maxHeartbeatsPerProbe rejected
+      match hit? with
+      | some (accItem, candSrc, candState, candTactics, afterMetrics) =>
+        if _hShrink : afterMetrics.cstNodes.val < curMetrics.cstNodes.val then
+          let oldStart := snap.span.startByte.val
+          let oldEnd := snap.span.endByte.val
+          let newEnd := oldStart + accItem.replacement.size
+          let shiftedTried := triedSpans.fold (init := ({} : Std.HashSet (Nat × Nat))) fun s (a, b) =>
+            if b ≤ oldStart then s.insert (a, b)
+            else if oldEnd ≤ a then
+              if newEnd ≤ oldEnd then
+                let d := oldEnd - newEnd
+                s.insert (a - d, b - d)
+              else
+                let d := newEnd - oldEnd
+                s.insert (a + d, b + d)
+            else s
+          let shiftedTried := shiftedTried.insert (oldStart, newEnd)
+          let fresh := (selectShrinkableTacticSpans candSrc candTactics).filter fun s =>
+            !shiftedTried.contains (s.span.startByte.val, s.span.endByte.val)
+          shrinkCommandFixpoint fileName preCmdState initCmdConsts origHb maxHeartbeatsPerProbe
+            candSrc candState afterMetrics fresh shiftedTried (accItem :: accepted) rejected'
+        else
+          shrinkCommandFixpoint fileName preCmdState initCmdConsts origHb maxHeartbeatsPerProbe
+            curCmdSrc curPostState curMetrics rest (triedSpans.insert spanKey) accepted rejected'
+      | none =>
+        shrinkCommandFixpoint fileName preCmdState initCmdConsts origHb maxHeartbeatsPerProbe
+          curCmdSrc curPostState curMetrics rest (triedSpans.insert spanKey) accepted rejected'
 termination_by (curMetrics.cstNodes.val, remaining.length)
 decreasing_by
   all_goals simp_wf
+  · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
   · exact Prod.Lex.left _ _ _hShrink
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
 
-/-- Run the deterministic bottom-up `InfoTree`-sliced proof shrinking pass followed by
-    `ContractionOps` cleanup (stripping orphaned `have` bindings and unused private helpers
-    while preserving every non-private declaration and type). -/
+/-- Walk a source file command-by-command using a single rolling `Elab.Command.State`, shrinking
+    only individual commands with non-trivial closed tactic spans. Terminates strictly on
+    `src.raw.size - parserState.pos.byteIdx` (zero fuel, zero `partial`). -/
+private def walkCommandsIncremental (fileName : String) (inputCtx : Lean.Parser.InputContext)
+    (src : SourceBytes) (maxHeartbeatsPerProbe : Nat)
+    (parserState : Lean.Parser.ModuleParserState) (cmdState : Elab.Command.State)
+    (patches : List RawSpanPatch) (modifiedDecls : Std.HashSet Lean.Name)
+    (accepted : List AcceptedShrink) (rejected : List RejectedShrink)
+    (totalCstBefore totalCstAfter totalDagBefore totalDagAfter totalHbBefore totalHbAfter maxCmdHb : Nat) :
+    IO (Elab.Command.State × List RawSpanPatch × Std.HashSet Lean.Name ×
+        List AcceptedShrink × List RejectedShrink ×
+        Nat × Nat × Nat × Nat × Nat × Nat × Nat) := do
+  let totalBytes := src.raw.size
+  if _hlt : parserState.pos.byteIdx < totalBytes then
+    let scope := match cmdState.scopes with
+      | s :: _ => s
+      | []     => { header := "" }
+    let pmctx : Lean.Parser.ParserModuleContext := {
+      env           := cmdState.env
+      options       := scope.opts
+      currNamespace := scope.currNamespace
+      openDecls     := scope.openDecls
+    }
+    let (cmd, parserState', _) := Lean.Parser.parseCommand inputCtx pmctx parserState {}
+    if cmd.getKind == ``Lean.Parser.Command.eoi then
+      return (cmdState, patches, modifiedDecls, accepted, rejected,
+        totalCstBefore, totalCstAfter, totalDagBefore, totalDagAfter, totalHbBefore, totalHbAfter, maxCmdHb)
+    else
+      let origCst := countSyntaxNodes cmd
+      let isDecl := cmd.getKind == ``Lean.Parser.Command.declaration
+      let cmdBounds? : Option (Nat × Nat × SourceBytes) :=
+        match cmd.getPos?, cmd.getTailPos? with
+        | some p, some q =>
+          let rawEnd := q.byteIdx
+          let lineStart := walkBackIndent src.raw p.byteIdx
+          if lineStart ≤ rawEnd && rawEnd ≤ src.raw.size then
+            match SourceBytes.parse (src.raw.extract lineStart rawEnd) with
+            | .ok sb   => some (lineStart, rawEnd, sb)
+            | .error _ => none
+          else none
+        | _, _ => none
+      let (ok, origHb, cmdTactics, nextCmdState) ←
+        match cmdBounds? with
+        | some (_, _, cmdSrc) =>
+          elabSingleCommandWithState fileName cmdSrc cmdState maxHeartbeatsPerProbe
+        | none =>
+          -- Fallback slice from `parserState.pos` to `parserState'.pos` for non-positioned cmds.
+          let p0 := parserState.pos.byteIdx
+          let p1 := Nat.min parserState'.pos.byteIdx src.raw.size
+          match SourceBytes.parse (src.raw.extract p0 p1) with
+          | .ok cs   => elabSingleCommandWithState fileName cs cmdState maxHeartbeatsPerProbe
+          | .error _ => pure (false, FiniteCount.zero, [], cmdState)
+      let (nextState, nextPatches, nextModDecls, nextAcc, nextRej, aCst, bDag, aDag, aHb) ← do
+        if !ok || !isDecl then
+          pure (nextCmdState, patches, modifiedDecls, accepted, rejected, origCst, 0, 0, origHb.val)
+        else
+          match cmdBounds? with
+          | none =>
+            pure (nextCmdState, patches, modifiedDecls, accepted, rejected, origCst, 0, 0, origHb.val)
+          | some (lineStart, rawEnd, cmdSrc) =>
+            let relQueue := selectShrinkableTacticSpans cmdSrc cmdTactics
+            if relQueue.isEmpty then
+              pure (nextCmdState, patches, modifiedDecls, accepted, rejected, origCst, 0, 0, origHb.val)
+            else if hB : lineStart ≤ rawEnd ∧ rawEnd ≤ src.raw.size then
+              let origConsts := collectMap2Delta cmdState.env.constants.map₂ nextCmdState.env.constants.map₂
+              let origDag := countProofDagNodes origConsts
+              let origMetrics : ProofMetrics := {
+                cstNodes   := FiniteCount.saturate origCst
+                dagNodes   := FiniteCount.saturate origDag
+                heartbeats := origHb
+                axioms     := .standardOnly
+              }
+              let (finalCmdSrc, finalCmdState, finalMetrics, acc', rej') ←
+                shrinkCommandFixpoint fileName cmdState origConsts origHb.val maxHeartbeatsPerProbe
+                  cmdSrc nextCmdState origMetrics relQueue {} accepted rejected
+              if finalCmdSrc.raw == cmdSrc.raw then
+                pure (nextCmdState, patches, modifiedDecls, acc', rej',
+                  origCst, origDag, origDag, origHb.val)
+              else
+                let hEndMax : rawEnd ≤ maxFileBytes := Nat.le_trans hB.2 src.valid
+                let hStartMax : lineStart ≤ maxFileBytes := Nat.le_trans hB.1 hEndMax
+                let span := ByteSpan.ofProof
+                  (ByteOffset.ofProof lineStart hStartMax)
+                  (ByteOffset.ofProof rawEnd hEndMax) hB.1
+                let patch : RawSpanPatch := {
+                  anchor      := { nodeKind := NonEmptyText.ofLiteral "command", span := span }
+                  replacement := finalCmdSrc
+                }
+                let mod' :=
+                  match findCommandDeclIdent? cmd with
+                  | some nm => modifiedDecls.insert nm
+                  | none    => modifiedDecls
+                pure (finalCmdState, patch :: patches, mod', acc', rej',
+                  finalMetrics.cstNodes.val, origDag, finalMetrics.dagNodes.val,
+                  finalMetrics.heartbeats.val)
+            else
+              pure (nextCmdState, patches, modifiedDecls, accepted, rejected, origCst, 0, 0, origHb.val)
+      if _hprog : parserState.pos.byteIdx < parserState'.pos.byteIdx then
+        walkCommandsIncremental fileName inputCtx src maxHeartbeatsPerProbe
+          parserState' nextState nextPatches nextModDecls nextAcc nextRej
+          (totalCstBefore + origCst) (totalCstAfter + aCst)
+          (totalDagBefore + bDag) (totalDagAfter + aDag)
+          (totalHbBefore + origHb.val) (totalHbAfter + aHb) (Nat.max maxCmdHb (Nat.max origHb.val aHb))
+      else
+        return (nextState, nextPatches, nextModDecls, nextAcc, nextRej,
+          totalCstBefore + origCst, totalCstAfter + aCst,
+          totalDagBefore + bDag, totalDagAfter + aDag,
+          totalHbBefore + origHb.val, totalHbAfter + aHb, Nat.max maxCmdHb (Nat.max origHb.val aHb))
+  else
+    return (cmdState, patches, modifiedDecls, accepted, rejected,
+      totalCstBefore, totalCstAfter, totalDagBefore, totalDagAfter, totalHbBefore, totalHbAfter, maxCmdHb)
+termination_by src.raw.size - parserState.pos.byteIdx
+decreasing_by omega
+
+/-- Run the deterministic incremental per-command `InfoTree`-sliced proof shrinking pass followed
+    by targeted in-memory `ContractionOps` cleanup (stripping only statically dead private helpers
+    and orphaned/modified `have`/`let` bindings while preserving every non-private declaration and
+    type). -/
 def runShrinkProofPass (baseEnv : Environment) (fileName : String) (src : SourceBytes)
     (maxHeartbeatsPerProbe : Nat := 200000)
     (runPostContraction : Bool := true) :
     IO (Except String ShrinkPassReport) := do
-  let (initCmds, initRes) ←
-    match ← collectTargetEnv baseEnv fileName src with
+  let some srcStr := String.fromUTF8? src.raw
+    | return .error s!"file '{fileName}' is not valid UTF-8"
+  let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let (_, initParserSt, hdrMsgs) ←
+    match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
     | .ok r => pure r
-    | .error e => return .error e
-  let initMetrics := proofMetricsOf (countCommandsCstNodes initCmds) initRes
-  let initQueue := selectClosedTacticSpans initRes.tactics
-  let (curSrc, acceptedRev, rejectedRev) ← shrinkFixpoint baseEnv fileName initRes.newConstants
-    maxHeartbeatsPerProbe src initCmds initRes initMetrics initQueue [] []
+    | .error e => return .error s!"Lean.Parser.parseHeader failed on '{fileName}': {e}"
+  if hdrMsgs.hasErrors then
+    return .error s!"header parse error in '{fileName}'"
+  let initCmdState := Elab.Command.mkState baseEnv {} ({} : Lean.Options)
+  let (endState, patchesRev, modifiedDecls, acceptedRev, rejectedRev,
+       bCst, aCst, bDag, aDag, bHb, aHb, maxCmdHb) ←
+    walkCommandsIncremental fileName inputCtx src maxHeartbeatsPerProbe
+      initParserSt initCmdState [] {} [] [] 0 0 0 0 0 0 0
+  let curSrc ←
+    if patchesRev.isEmpty then
+      pure src
+    else
+      match applyCommandPatches src patchesRev.reverse with
+      | .ok sb => pure sb
+      | .error e => return .error s!"shrink patch application failed: {e}"
   let accepted := acceptedRev.reverse
   let rejected := rejectedRev.reverse
+  let initMetrics : ProofMetrics := {
+    cstNodes   := FiniteCount.saturate bCst
+    dagNodes   := FiniteCount.saturate bDag
+    heartbeats := FiniteCount.saturate bHb
+    axioms     := .standardOnly
+  }
+  let shrinkMetrics : ProofMetrics := {
+    cstNodes   := FiniteCount.saturate aCst
+    dagNodes   := FiniteCount.saturate aDag
+    heartbeats := FiniteCount.saturate aHb
+    axioms     := .standardOnly
+  }
   let mut finalSrc := curSrc
   let mut contractionSaved : Nat := 0
   if runPostContraction then
-    let nonce ← IO.monoNanosNow
-    let tmpDir := System.FilePath.mk s!"/var/tmp/aspergillus-shrink-{nonce}"
-    IO.FS.createDirAll tmpDir
-    let tmpFile := tmpDir / fileName
-    try
-      match tmpFile.parent with
-      | some p => IO.FS.createDirAll p
-      | none   => pure ()
-      IO.FS.writeBinFile tmpFile curSrc.raw
-      let oracle : System.FilePath → IO Bool := fun fp => do
-        match ← (IO.FS.readBinFile fp).toBaseIO with
-        | .error _ => return false
-        | .ok bs =>
-          match SourceBytes.parse bs with
-          | .error _ => return false
-          | .ok sb =>
-            let r ← elaborateCandidate baseEnv fileName sb {} maxHeartbeatsPerProbe
-            return r.isAccepted && allPublicDeclsPreserved initRes.newConstants r.newConstants
-      match ← ContractionOps.contractLeanFileWith oracle tmpFile with
-      | .ok rep =>
-        let postRaw ← IO.FS.readBinFile tmpFile
-        match SourceBytes.parse postRaw with
-        | .ok sb =>
-          finalSrc := sb
-          contractionSaved := rep.beforeBytes.val - rep.afterBytes.val
-        | .error _ => pure ()
-      | .error _ => pure ()
-    finally
-      let _ ← (IO.FS.removeDirAll tmpDir).toBaseIO
-  let finalCmds ←
-    match ← parseCommandsWithSpans baseEnv fileName finalSrc with
-    | .ok (_, cs) => pure cs
-    | .error e => return .error s!"post-shrink parse failed: {e}"
-  let finalRes ← elaborateCandidate baseEnv fileName finalSrc {} maxHeartbeatsPerProbe
-  if !finalRes.isAccepted then
-    return .error s!"post-shrink elaboration/replay failed: {repr finalRes.errors}"
-  let finalMetrics := proofMetricsOf (countCommandsCstNodes finalCmds) finalRes
+    let endConsts := collectMap2All endState.env.constants.map₂
+    let deadPrivNames :=
+      AspergillusV2.Machine.Slice0.findDeadPrivateNamesInConsts endState.env endConsts
+    let modifiedSpans : List ByteSpan ←
+      if modifiedDecls.isEmpty then pure []
+      else
+        match ← parseCommandsWithSpans baseEnv fileName curSrc with
+        | .error _ => pure []
+        | .ok (_, curCmds) =>
+          pure (curCmds.filterMap fun cmd =>
+            match findCommandDeclIdent? cmd.stx with
+            | some nm => if modifiedDecls.contains nm then some cmd.anchor.span else none
+            | none    => none)
+    -- `maxHeartbeats` is per-command, so bound against `maxCmdHb` (NOT the whole-file sum `bHb`)
+    -- with a safe floor so small commands never falsely time out during deletion verification.
+    let oracleHbCap := Nat.min maxHeartbeatsPerProbe (Nat.max 5000 ((maxCmdHb * 120) / 100 + 1000))
+    let memOracle : SourceBytes → IO Bool := fun sb => do
+      let r ← elaborateCandidate baseEnv fileName sb {} oracleHbCap
+      return r.isAccepted && allPublicDeclsPreserved endConsts r.newConstants
+    match ← ContractionOps.contractTargetedSourceWith baseEnv fileName deadPrivNames
+        modifiedSpans memOracle curSrc with
+    | .ok (postSrc, rep) =>
+      finalSrc := postSrc
+      contractionSaved := rep.beforeBytes.val - rep.afterBytes.val
+    | .error _ => pure ()
+  let finalMetrics ←
+    if finalSrc.raw == curSrc.raw then
+      pure shrinkMetrics
+    else
+      let finalCmds ←
+        match ← parseCommandsWithSpans baseEnv fileName finalSrc with
+        | .ok (_, cs) => pure cs
+        | .error e => return .error s!"post-shrink parse failed: {e}"
+      let finalRes ← elaborateCandidate baseEnv fileName finalSrc {} maxHeartbeatsPerProbe
+      if !finalRes.isAccepted then
+        return .error s!"post-shrink elaboration/replay failed: {repr finalRes.errors}"
+      pure (proofMetricsOf (countCommandsCstNodes finalCmds) finalRes)
   return .ok {
-    accepted         := accepted.reverse
-    rejected         := rejected.reverse
+    accepted         := accepted
+    rejected         := rejected
     beforeMetrics    := initMetrics
     afterMetrics     := finalMetrics
     beforeSource     := src

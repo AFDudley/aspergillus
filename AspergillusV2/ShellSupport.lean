@@ -274,7 +274,7 @@ decreasing_by
   simpa [List.length_reverse] using _h
 
 /-- Walk backwards across ASCII horizontal indentation spaces/tabs on the current line. -/
-private def walkBackIndent (bs : ByteArray) : Nat → Nat
+def walkBackIndent (bs : ByteArray) : Nat → Nat
   | 0 => 0
   | i + 1 =>
     match bs[i]? with
@@ -282,7 +282,7 @@ private def walkBackIndent (bs : ByteArray) : Nat → Nat
       if b == ' '.toUInt8 || b == '\t'.toUInt8 then walkBackIndent bs i else i + 1
     | none => i + 1
 
-private theorem walkBackIndent_le (bs : ByteArray) : ∀ i : Nat, walkBackIndent bs i ≤ i
+theorem walkBackIndent_le (bs : ByteArray) : ∀ i : Nat, walkBackIndent bs i ≤ i
   | 0 => Nat.le_refl 0
   | i + 1 => by
     unfold walkBackIndent
@@ -407,6 +407,226 @@ def harvestSubtreeAnchorsPure (env : Lean.Environment) (inputCtx : Lean.Parser.I
   termination_by totalBytes - st.pos.byteIdx
   decreasing_by omega
   dedupAnchorsBySpan (go initSt []).reverse
+
+/-- True iff `k` is a nested `have` or `let` tactic syntax node. -/
+def isRemovableHaveOrLetKind (k : Lean.SyntaxNodeKind) : Bool :=
+  k == `Lean.Parser.Tactic.tacticHave__ ||
+  k == `Lean.Parser.Tactic.tacticHave_ ||
+  k == `Lean.Parser.Tactic.tacticLet__ ||
+  k == `Lean.Parser.Tactic.tacticLet_
+
+/-- True iff `stx` contains a `Lean.Parser.Command.private` modifier marking it `private`. -/
+def isPrivateDeclSyntax (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ kind args =>
+    if kind == ``Lean.Parser.Command.private then true
+    else
+      args.attach.any fun ⟨a, _⟩ => isPrivateDeclSyntax a
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Extract the first `declId` identifier inside a command syntax tree. -/
+def findCommandDeclIdent? (stx : Lean.Syntax) : Option Lean.Name :=
+  match stx with
+  | .node _ kind args =>
+    if kind == ``Lean.Parser.Command.declId then
+      match args[0]? with
+      | some (Lean.Syntax.ident _ _ nm _) => some nm
+      | _                                  => none
+    else
+      args.attach.foldl (init := none) fun acc ⟨a, _⟩ =>
+        match acc with
+        | some r => some r
+        | none   => findCommandDeclIdent? a
+  | _ => none
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Extract the explicit bound identifier of a `have` or `let` tactic node (returns `none` for
+    anonymous `have : ...` or wildcard `_`). -/
+def extractHaveLetBinderName? (stx : Lean.Syntax) : Option Lean.Name :=
+  let rec findIdent (node : Lean.Syntax) : Option Lean.Name :=
+    match node with
+    | .node _ kind args =>
+      if kind == `Lean.Parser.Term.haveId || kind == `Lean.Parser.Term.letId then
+        match args[0]? with
+        | some (Lean.Syntax.ident _ _ nm _) => if nm.isAnonymous then none else some nm
+        | _                                  => none
+      else if kind == `Lean.Parser.Term.haveIdDecl || kind == `Lean.Parser.Term.letIdDecl then
+        match _h0 : args[0]? with
+        | some (Lean.Syntax.ident _ _ nm _) => if nm.isAnonymous then none else some nm
+        | some child                         => findIdent child
+        | none                               => none
+      else
+        args.attach.foldl (init := none) fun acc ⟨a, _⟩ =>
+          match acc with
+          | some r => some r
+          | none   => findIdent a
+    | _ => none
+  termination_by sizeOf node
+  decreasing_by
+    · have hmem : child ∈ args := Array.mem_of_getElem? _h0
+      have := Array.sizeOf_lt_of_mem hmem
+      simp_wf
+      omega
+    · have := Array.sizeOf_lt_of_mem ‹_›
+      simp_wf
+      omega
+  findIdent stx
+
+/-- True iff `target` occurs as an identifier anywhere inside `stx` outside `[exclStart, exclEnd)`. -/
+def identOccursOutsideSpan (stx : Lean.Syntax) (exclStart exclEnd : Nat) (target : Lean.Name) : Bool :=
+  match stx with
+  | .ident _ _ nm _ =>
+    if nm == target then
+      match stx.getPos?, stx.getTailPos? with
+      | some p, some q => q.byteIdx ≤ exclStart || exclEnd ≤ p.byteIdx
+      | _, _           => true
+    else false
+  | .node _ _ args =>
+    args.attach.any fun ⟨a, _⟩ => identOccursOutsideSpan a exclStart exclEnd target
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- True iff `span` is contained within any span in `ranges`. -/
+def spanInsideAny (span : ByteSpan) (ranges : List ByteSpan) : Bool :=
+  ranges.any fun r => r.startByte.val ≤ span.startByte.val && span.endByte.val ≤ r.endByte.val
+
+/-- True iff `rawNm` (possibly qualified by `curNs`) matches a dead private name in `deadPrivNames`. -/
+private def matchesDeadPrivateName (deadPrivNames : Std.HashSet String) (curNs : Lean.Name)
+    (rawNm : Lean.Name) : Bool :=
+  deadPrivNames.contains rawNm.toString ||
+    deadPrivNames.contains (curNs ++ rawNm).toString ||
+    (match rawNm with
+     | .str _ _ =>
+       deadPrivNames.toList.any fun full =>
+         let fullStr := full
+         let rawStr := rawNm.toString
+         fullStr == rawStr || fullStr.endsWith ("." ++ rawStr)
+     | _ => false)
+
+/-- True iff `stx` contains a tactic that implicitly consumes local hypotheses (`omega`, `grind`,
+    `aesop`, `simp_all`, `assumption`, `contradiction`, `trivial`), making identifier-absence
+    insufficient to prove a `have`/`let` binding unused. -/
+private def usesImplicitHypTactic (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ kind args =>
+    let hit :=
+      kind == `Lean.Parser.Tactic.omega ||
+      kind == `Lean.Parser.Tactic.grind ||
+      kind == `Lean.Parser.Tactic.simpAll ||
+      kind == `Lean.Parser.Tactic.assumption ||
+      kind == `Lean.Parser.Tactic.contradiction ||
+      kind == `Lean.Parser.Tactic.trivial ||
+      kind == `Aesop.Frontend.Parser.aesopTactic
+    hit || args.attach.any fun ⟨a, _⟩ => usesImplicitHypTactic a
+  | .atom _ s =>
+    s == "omega" || s == "grind" || s == "simp_all" || s == "aesop" ||
+      s == "assumption" || s == "contradiction"
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Structurally collect only targeted `have`/`let` anchors inside `cmd`: those binding an
+    explicit identifier unused elsewhere in `cmd` (skipping commands that use implicit-hypothesis
+    tactics where deleting a live `have` would trigger expensive broken-proof elaboration). -/
+private def collectTargetedNestedAnchors (src : SourceBytes) (cmd : Lean.Syntax)
+    (_modifiedSpans : List ByteSpan) (stx : Lean.Syntax) : List SubtreeAnchor :=
+  match stx with
+  | .node _ kind args =>
+    let here :=
+      if isRemovableHaveOrLetKind kind then
+        match mkAnchor? src kind stx, stx.getPos?, stx.getTailPos? with
+        | some anc, some p, some q =>
+          match extractHaveLetBinderName? stx with
+          | some bn =>
+            if !identOccursOutsideSpan cmd p.byteIdx q.byteIdx bn then [anc] else []
+          | none => []
+        | _, _, _ => []
+      else []
+    let children := (args.attach.toList.map fun ⟨a, _⟩ =>
+      collectTargetedNestedAnchors src cmd _modifiedSpans a).flatten
+    here ++ children
+  | _ => []
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Targeted pure command-harvesting loop: emits ONLY
+    (a) top-level `private` declarations whose name is in `deadPrivateNames`, and
+    (b) nested `have`/`let` statements inside `modifiedSpans` or whose explicit bound identifier
+        is unused elsewhere in the enclosing command.
+    Live public declarations and referenced private declarations are NEVER harvested. -/
+def harvestTargetedAnchorsPure (env : Lean.Environment) (inputCtx : Lean.Parser.InputContext)
+    (src : SourceBytes) (initSt : Lean.Parser.ModuleParserState)
+    (deadPrivateNames : Std.HashSet String) (modifiedSpans : List ByteSpan) :
+    List SubtreeAnchor :=
+  let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
+  let totalBytes := src.raw.size
+  let rec go (st : Lean.Parser.ModuleParserState) (nsStack : List Lean.Name)
+      (acc : List SubtreeAnchor) : List SubtreeAnchor :=
+    if _hlt : st.pos.byteIdx < totalBytes then
+      let (cmd, st', msgs) := Lean.Parser.parseCommand inputCtx pmctx st {}
+      if cmd.getKind == ``Lean.Parser.Command.eoi then
+        acc
+      else
+        let curNs := match nsStack with
+          | h :: _ => h
+          | []     => .anonymous
+        let nextNsStack :=
+          if cmd.getKind == ``Lean.Parser.Command.namespace then
+            match cmd.getArgs[1]? with
+            | some (Lean.Syntax.ident _ _ nm _) => (curNs ++ nm) :: nsStack
+            | _                                  => nsStack
+          else if cmd.getKind == ``Lean.Parser.Command.section then
+            curNs :: nsStack
+          else if cmd.getKind == ``Lean.Parser.Command.end then
+            nsStack.drop 1
+          else nsStack
+        let harvested :=
+          if msgs.hasErrors || cmd.hasMissing then []
+          else
+            let top :=
+              if !deadPrivateNames.isEmpty &&
+                  (cmd.getKind == ``Lean.Parser.Command.declaration) &&
+                  isPrivateDeclSyntax cmd then
+                match findCommandDeclIdent? cmd with
+                | some rawNm =>
+                  if matchesDeadPrivateName deadPrivateNames curNs rawNm then
+                    (mkAnchor? src cmd.getKind cmd).toList
+                  else []
+                | none => []
+              else []
+            let nested :=
+              if usesImplicitHypTactic cmd then []
+              else collectTargetedNestedAnchors src cmd modifiedSpans cmd
+            top ++ nested
+        let acc' := harvested.reverse ++ acc
+        if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
+          go st' nextNsStack acc'
+        else
+          acc'
+    else
+      acc
+  termination_by totalBytes - st.pos.byteIdx
+  decreasing_by omega
+  dedupAnchorsBySpan (go initSt [] []).reverse
 
 /-- Pure command-harvesting loop over `Lean.Parser.parseCommand` emitting Type-2-hashed
     `CstBlockEntry` records for `by ...` tactic blocks and test/fixture builder commands.
@@ -668,6 +888,40 @@ def sortTacticSnapshots (ts : List TacticSnapshot) : List TacticSnapshot :=
     a.span.startByte.val < b.span.startByte.val ||
       (a.span.startByte.val == b.span.startByte.val &&
         a.span.endByte.val ≤ b.span.endByte.val)
+
+/-- Collect constants present in `afterMap` that were absent from `beforeMap`. -/
+def collectMap2Delta (beforeMap afterMap : Lean.PersistentHashMap Lean.Name Lean.ConstantInfo) :
+    Std.HashMap Lean.Name Lean.ConstantInfo :=
+  afterMap.foldl (init := {}) fun acc nm ci =>
+    if beforeMap.contains nm then acc else acc.insert nm ci
+
+/-- Materialize all constants in a `PersistentHashMap` (e.g. a single file's `constants.map₂`). -/
+def collectMap2All (m : Lean.PersistentHashMap Lean.Name Lean.ConstantInfo) :
+    Std.HashMap Lean.Name Lean.ConstantInfo :=
+  m.foldl (init := {}) fun acc nm ci => acc.insert nm ci
+
+/-- Deterministic normalized import-closure key for single-slot `Environment` reuse in `temper`. -/
+def importsKeyOf (imports : Array Lean.Import) : List (Lean.Name × Bool) :=
+  (imports.toList.map fun i => (i.module, i.importAll)).mergeSort fun a b =>
+    a.1.toString < b.1.toString || (a.1.toString == b.1.toString && (a.2 && !b.2))
+
+/-- Parse a single command from `cmdSrc` under the live scope of `cmdState` (returns `none` on
+    parse errors or missing syntax nodes). -/
+def parseSingleCmdFromSource (cmdState : Lean.Elab.Command.State) (fileName : String)
+    (cmdSrc : SourceBytes) : Option Lean.Syntax := do
+  let srcStr ← String.fromUTF8? cmdSrc.raw
+  let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let scope := match cmdState.scopes with
+    | s :: _ => s
+    | []     => { header := "" }
+  let pmctx : Lean.Parser.ParserModuleContext := {
+    env           := cmdState.env
+    options       := scope.opts
+    currNamespace := scope.currNamespace
+    openDecls     := scope.openDecls
+  }
+  let (stx, _, msgs) := Lean.Parser.parseCommand inputCtx pmctx {} {}
+  if msgs.hasErrors || stx.hasMissing then none else some stx
 
 /-! ### Section 6: Pure Temper Module Selection & Topological Sort -/
 

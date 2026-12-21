@@ -465,24 +465,27 @@ def reexportTargetOf? (env : Environment) (nm : Name) : Option Name :=
     | _ => none
   | _ => none
 
-/-- Look up a command's declaration name in `env`, checking both raw name and namespace-qualified
-    suffix match across `env.constants`. -/
+/-- Look up a command's declaration name in `env`, checking O(1) direct lookup and the current
+    file's `constants.map₂` first (avoiding scanning 100k+ imported constants in `map₁` on every
+    namespaced declaration). -/
 private def resolveEnvDeclName? (env : Environment) (cmdsName : Name) : Option Name :=
   if (env.find? cmdsName).isSome then some cmdsName
   else
     let want := lastNameComponent cmdsName
-    let found := foldConstants env (none : Option Name) fun acc nm ci =>
+    let matchEntry (acc : Option Name) (nm : Name) (ci : ConstantInfo) : Option Name :=
       match acc with
       | some _ => acc
       | none =>
         match ci with
         | .thmInfo _ | .defnInfo _ =>
-          if !isStructuralAuxDecl env nm &&
-              (userName nm == cmdsName || lastNameComponent (userName nm) == want) then
+          let u := userName nm
+          if (u == cmdsName || lastNameComponent u == want) && !isStructuralAuxDecl env nm then
             some nm
           else none
         | _ => none
-    found
+    let fromLocal := env.constants.map₂.foldl matchEntry none
+    if fromLocal.isSome then fromLocal
+    else env.constants.map₁.fold matchEntry none
 
 /-- Resolve `rawNm` in `env`, returning `rawNm` unchanged if absent. -/
 private def resolveOrRaw (env : Environment) (rawNm : Name) : Name :=
@@ -620,6 +623,12 @@ private def exprTelescopeGo : Nat → List (Name × Expr × Nat) → Expr →
   | k, acc, .forallE nm d b _ => exprTelescopeGo (k + 1) ((nm, d, k) :: acc) b
   | k, acc, .mdata _ b        => exprTelescopeGo k acc b
   | _, acc, e                 => (acc.reverse, e)
+
+/-- Pure pre-filter check: true iff `ty` contains any equality binder `(hv : v = rhs)` or
+    `(hv : rhs = v)` referencing an earlier binder variable `v` not free in `rhs`. -/
+def hasAliasBinderInType (ty : Expr) : Bool :=
+  let (telescope, _) := exprTelescopeGo 0 [] ty
+  telescope.any fun (_, dom, hypDepth) => (aliasEqParts? hypDepth dom).isSome
 
 /-- True iff `e` contains `bvar` index matching binder `varAbsIdx` (0-based from outermost) at
     current depth `curDepth`. -/

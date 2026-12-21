@@ -121,73 +121,104 @@ private def rollbackFileSnapshots (snaps : List (System.FilePath × ByteArray)) 
     let _ ← (IO.FS.writeBinFile fp origBytes).toBaseIO
 
 private def temperSingleFilePass (searchPath : Lean.SearchPath)
+    (preEnv : Lean.Environment)
     (protectedRoots : List ProtectedRoot)
     (modName relPath : String) (imports : Array Lean.Import)
-    (curRaw : ByteArray) : IO (Except String (ByteArray × Nat × Nat)) := do
+    (runHoist : Bool)
+    (lastEnvCache : Option (List (Lean.Name × Bool) × Lean.Environment))
+    (curRaw : ByteArray) :
+    IO (Except String (ByteArray × Nat × Nat × Option (List (Lean.Name × Bool) × Lean.Environment))) := do
   let curSrc ←
     match SourceBytes.parse curRaw with
     | .ok sb => pure sb
     | .error e => return .error s!"invalid source buffer for '{relPath}': {e}"
-  let baseEnv ←
-    match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers searchPath imports with
-    | .ok e => pure e
-    | .error e => return .error s!"preloadEnvWithParsers failed for '{relPath}': {e}"
+  let impKey := importsKeyOf imports
+  let (baseEnv, nextCache) ←
+    match lastEnvCache with
+    | some (k, cachedEnv) =>
+      if k == impKey then
+        pure (cachedEnv, lastEnvCache)
+      else
+        match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers searchPath imports with
+        | .ok e => pure (e, some (impKey, e))
+        | .error e => return .error s!"preloadEnvWithParsers failed for '{relPath}': {e}"
+    | none =>
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers searchPath imports with
+      | .ok e => pure (e, some (impKey, e))
+      | .error e => return .error s!"preloadEnvWithParsers failed for '{relPath}': {e}"
   let modNe := NonEmptyText.ofOr "<mod>" modName
-  let initCst ←
-    match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath curSrc with
-    | .ok (_, cmds) => pure (AspergillusV2.Temper.BundleShrinkSupport.countCommandsCstNodes cmds)
-    | .error _ => pure 0
-  -- Pass 1 & 2: Temper.Local (reexport, alias, scalar if-chain) + Temper.Hoist.
+  let needLocal :=
+    AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsLocalPass preEnv modName curSrc protectedRoots
+  -- Pass 1 & 2: skip Local/Hoist completely when the module has zero Local/Hoist candidates.
   let afterLocalHoist ←
-    match ← AspergillusV2Shell.TemperLocalHoistOps.applyLocalAndHoistFixpoint
-        baseEnv modNe relPath curSrc protectedRoots [modNe] with
-    | .ok (nextSrc, _, _) => pure nextSrc
-    | .error e => return .error s!"Local/Hoist failed on '{relPath}': {e}"
-  -- Pass 3: Temper.ShrinkProof + post-shrink ContractionOps cleanup.
-  let afterShrink ←
+    if needLocal || runHoist then
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyLocalAndHoistFixpoint
+          baseEnv modNe relPath curSrc protectedRoots [modNe] runHoist with
+      | .ok (nextSrc, _, _, _) => pure nextSrc
+      | .error e => return .error s!"Local/Hoist failed on '{relPath}': {e}"
+    else
+      pure curSrc
+  -- Pass 3: incremental per-command Temper.ShrinkProof + targeted in-memory ContractionOps cleanup.
+  let (afterShrink, initCst, afterCst) ←
     match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
         baseEnv relPath afterLocalHoist 200000 true with
-    | .ok rep => pure rep.afterSource
-    | .error _ => pure afterLocalHoist
-  if afterShrink.raw == curRaw then
-    return .ok (curRaw, initCst, initCst)
-  else
-    let afterCst ←
-      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath afterShrink with
-      | .ok (_, cmds) => pure (AspergillusV2.Temper.BundleShrinkSupport.countCommandsCstNodes cmds)
-      | .error _ => pure initCst
-    return .ok (afterShrink.raw, initCst, afterCst)
+    | .ok rep => pure (rep.afterSource, rep.beforeMetrics.cstNodes.val, rep.afterMetrics.cstNodes.val)
+    | .error _ => pure (afterLocalHoist, 0, 0)
+  return .ok (afterShrink.raw, initCst, afterCst, nextCache)
 
 private def runTemperOuterLoop (searchPath : Lean.SearchPath)
+    (preEnv : Lean.Environment)
     (protectedRoots : List ProtectedRoot)
-    (targets : List (String × String × System.FilePath × Array Lean.Import))
+    (hoistMods : Std.HashSet String)
+    (targets : List (String × String × System.FilePath × Array Lean.Import × List String))
+    (activeMods : Std.HashSet String)
     (bufs : Std.HashMap String ByteArray)
     (curRank : TemperFixpointRank) : IO (Except String (Std.HashMap String ByteArray × Bool)) := do
   let mut curBufs := bufs
+  let mut lastEnvCache : Option (List (Lean.Name × Bool) × Lean.Environment) := none
+  let mut changedMods : Std.HashSet String := {}
   let mut changedAny := false
-  let mut nextCstTotal : Nat := 0
+  let mut beforeCstDirty : Nat := 0
+  let mut afterCstDirty : Nat := 0
   let mut nextBytesTotal : Nat := 0
-  for (modName, relPath, _, imports) in targets do
+  for (modName, relPath, _, imports, localDeps) in targets do
     match curBufs[modName]? with
     | none => pure ()
     | some bs =>
-      match ← temperSingleFilePass searchPath protectedRoots modName relPath imports bs with
-      | .error e => return .error e
-      | .ok (nextBs, _, afterCst) =>
-        nextCstTotal := nextCstTotal + afterCst
-        nextBytesTotal := nextBytesTotal + nextBs.size
-        if nextBs != bs then
-          curBufs := curBufs.insert modName nextBs
-          changedAny := true
+      let depChanged := localDeps.any changedMods.contains
+      if !activeMods.contains modName && !depChanged then
+        nextBytesTotal := nextBytesTotal + bs.size
+      else
+        match ← temperSingleFilePass searchPath preEnv protectedRoots modName relPath imports
+            (hoistMods.contains modName) lastEnvCache bs with
+        | .error e => return .error e
+        | .ok (nextBs, bCst, aCst, nextCache) =>
+          lastEnvCache := nextCache
+          beforeCstDirty := beforeCstDirty + bCst
+          afterCstDirty := afterCstDirty + aCst
+          nextBytesTotal := nextBytesTotal + nextBs.size
+          if nextBs != bs then
+            curBufs := curBufs.insert modName nextBs
+            changedMods := changedMods.insert modName
+            changedAny := true
   if !changedAny then
     return .ok (curBufs, false)
+  let nextCst :=
+    if afterCstDirty < beforeCstDirty then
+      curRank.totalCstNodes.val - (Nat.min curRank.totalCstNodes.val (beforeCstDirty - afterCstDirty))
+    else
+      curRank.totalCstNodes.val
   let nextRank : TemperFixpointRank := {
     openFindingsAndClusters := curRank.openFindingsAndClusters
-    totalCstNodes           := FiniteCount.saturate nextCstTotal
+    totalCstNodes           := FiniteCount.saturate (if afterCstDirty < beforeCstDirty && curRank.totalCstNodes.val == 0 then afterCstDirty else nextCst)
     totalSourceBytes        := FiniteCount.saturate nextBytesTotal
   }
+  -- Only re-visit modules that changed in this iteration or depend on one that did.
+  let nextActive : Std.HashSet String :=
+    targets.foldl (init := changedMods) fun s (mn, _, _, _, deps) =>
+      if deps.any changedMods.contains then s.insert mn else s
   if _hDec : TemperRankLt nextRank curRank then
-    match ← runTemperOuterLoop searchPath protectedRoots targets curBufs nextRank with
+    match ← runTemperOuterLoop searchPath preEnv protectedRoots hoistMods targets nextActive curBufs nextRank with
     | .error e => return .error e
     | .ok (finalBufs, _) => return .ok (finalBufs, true)
   else
@@ -202,13 +233,19 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   let roots := collectProtectedRoots preLoaded.env enforcesNames
   let preClosure := computeProtectedClosure preLoaded.env roots
   let targetSet : Std.HashSet String := targetMods.foldl (fun s m => s.insert m.raw) {}
-  -- Read original bytes, parse imports, and measure initial CST one module at a time so only a
-  -- single preloaded `Environment` is live in memory at once.
+  -- Single authoritative static analysis from `preLoaded.env` (zero extra `importModules` calls).
+  let deadEntries := findDeadPrivateDeclEntries preLoaded.env targetMods preLoaded.disc.checkedModules
+  let deadPrivMods : Std.HashSet String :=
+    deadEntries.foldl (fun s e => s.insert e.moduleName.raw) {}
+  let hoistMods :=
+    AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules preLoaded.env targetMods
+  -- Read original bytes and parse headers only (`parseModuleImports` <0.1ms/file); skip clean
+  -- modules without ever calling `preloadEnvWithParsers` or `elaborateCandidate`.
   let mut snapshots : List (System.FilePath × ByteArray) := []
   let mut rawEntries : List (String × List String) := []
-  let mut metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import) := {}
+  let mut metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × List String) := {}
   let mut initBufs : Std.HashMap String ByteArray := {}
-  let mut initCst : Nat := 0
+  let mut activeMods : Std.HashSet String := {}
   let mut initBytes : Nat := 0
   for m in targetMods do
     match preLoaded.disc.modToRelPath[m.raw]? with
@@ -232,37 +269,27 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           | .error e =>
             return .temperRefused (mkRefusal "temper: " s!"cannot parse header of '{relPath}': {e}"
               (NonEmptyText.ofLiteral "fix syntax errors before running `aspergillus temper`"))
-        let fileCst ← do
-          match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers preLoaded.searchPath imports with
-          | .error e =>
-            return .temperRefused (mkRefusal "temper: " s!"preloadEnvWithParsers failed for '{relPath}': {e}"
-              (NonEmptyText.ofLiteral "ensure parent .olean artifacts are built via `lake build`"))
-          | .ok baseEnv =>
-            match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath sb with
-            | .ok (_, cmds) => pure (AspergillusV2.Temper.BundleShrinkSupport.countCommandsCstNodes cmds)
-            | .error _ => pure 0
+        if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
+            preLoaded.env m.raw sb deadPrivMods hoistMods roots then
+          activeMods := activeMods.insert m.raw
         let localDeps := (imports.toList.map (·.module.toString)).filter targetSet.contains
         snapshots := (fp, origBytes) :: snapshots
         rawEntries := (m.raw, localDeps) :: rawEntries
-        metaMap := metaMap.insert m.raw (relPath, fp, imports)
+        metaMap := metaMap.insert m.raw (relPath, fp, imports, localDeps)
         initBufs := initBufs.insert m.raw origBytes
-        initCst := initCst + fileCst
         initBytes := initBytes + origBytes.size
   let orderedNames := topoSortModuleNames rawEntries.reverse
-  let orderedTargets : List (String × String × System.FilePath × Array Lean.Import) :=
+  let orderedTargets : List (String × String × System.FilePath × Array Lean.Import × List String) :=
     orderedNames.filterMap fun nm =>
-      metaMap[nm]?.map fun (rel, fp, imps) => (nm, rel, fp, imps)
-  let initDedupe := analyzeDedupe preLoaded.env targetMods
-  let initDead := findDeadPrivateDecls preLoaded.env targetMods preLoaded.disc.checkedModules
-  let initOpen := initDedupe.exactDefClones.length + initDedupe.exactTheoremClones.length + initDead.length
+      metaMap[nm]?.map fun (rel, fp, imps, deps) => (nm, rel, fp, imps, deps)
   let initRank : TemperFixpointRank := {
-    openFindingsAndClusters := FiniteCount.saturate initOpen
-    totalCstNodes           := FiniteCount.saturate initCst
+    openFindingsAndClusters := FiniteCount.saturate deadEntries.length
+    totalCstNodes           := FiniteCount.saturate initBytes
     totalSourceBytes        := FiniteCount.saturate initBytes
   }
   -- Run deterministic pass pipeline to fixpoint (governed by `TemperFixpointRank`).
   let (finalBufs, changedAny) ←
-    match ← runTemperOuterLoop preLoaded.searchPath roots orderedTargets initBufs initRank with
+    match ← runTemperOuterLoop preLoaded.searchPath preLoaded.env roots hoistMods orderedTargets activeMods initBufs initRank with
     | .ok r => pure r
     | .error e =>
       rollbackFileSnapshots snapshots
@@ -274,9 +301,9 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   -- Atomically write modified buffers to disk, tracking snapshots for full rollback on any failure.
   let mut wroteAny := false
   for (fp, origBytes) in snapshots do
-    match orderedTargets.find? (fun (_, _, tFp, _) => tFp == fp) with
+    match orderedTargets.find? (fun (_, _, tFp, _, _) => tFp == fp) with
     | none => pure ()
-    | some (modName, _, _, _) =>
+    | some (modName, _, _, _, _) =>
       match finalBufs[modName]? with
       | none => pure ()
       | some newBytes =>

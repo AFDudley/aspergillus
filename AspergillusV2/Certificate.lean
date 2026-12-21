@@ -373,6 +373,20 @@ def collectReachableAxioms (constMap : Std.HashMap Name ConstantInfo) (rootName 
       | some ci => .cont acc ci.getUsedConstantsAsSet.toList
   sortUniqueNames axioms.toList
 
+/-- Fast single-pass reachability check over all newly introduced constants at once: visits each
+    shared dependency in `constMap` at most once (instead of repeating a full graph walk per
+    declaration). Returns the sorted list of non-standard axioms reachable from any seed. -/
+def collectNonStandardAxiomsFromSeeds (constMap : Std.HashMap Name ConstantInfo)
+    (seeds : List Name) : List Name :=
+  let bad :=
+    walkConstGraph constMap {} (seeds.map (·, ())) ({} : Std.HashSet Name) fun _ cur info? acc =>
+      match info? with
+      | none => .cont acc []
+      | some (.axiomInfo _) =>
+        if isStandardAxiom cur then .cont acc [] else .cont (acc.insert cur) []
+      | some ci => .cont acc ci.getUsedConstantsAsSet.toList
+  sortUniqueNames bad.toList
+
 /-- Collect any unresolved constant names transitively reachable from `rootName` in `constMap`. -/
 def collectUnresolvedConstants (constMap : Std.HashMap Name ConstantInfo) (rootName : Name) :
     List Name :=

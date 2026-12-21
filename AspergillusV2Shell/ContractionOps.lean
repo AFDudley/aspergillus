@@ -138,6 +138,95 @@ def harvestCandidateEdits (filePath : System.FilePath) (src : SourceBytes) :
   let env ← loadParserEnv
   harvestCandidateEditsWithEnv env filePath src
 
+/-- Harvest strictly shrinking deletion `SpanEdit`s ONLY for statically identified dead private
+    declarations and orphaned/modified `have`/`let` bindings (zero live declarations probed). -/
+def harvestTargetedCandidateEditsWithEnv (env : Lean.Environment) (fileName : String)
+    (deadPrivateNames : Std.HashSet String) (modifiedSpans : List ByteSpan)
+    (src : SourceBytes) : IO (Except String (List SpanEdit)) := do
+  if deadPrivateNames.isEmpty && modifiedSpans.isEmpty then
+    -- Still scan for orphaned `have`/`let` bindings only if the buffer mentions `have ` or `let `.
+    match String.fromUTF8? src.raw with
+    | none => return .error s!"file '{fileName}' is not valid UTF-8"
+    | some s =>
+      if (s.splitOn "have ").length ≤ 1 && (s.splitOn "let ").length ≤ 1 then
+        return .ok []
+  let some srcStr := String.fromUTF8? src.raw
+    | return .error s!"file '{fileName}' is not valid UTF-8"
+  let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let (_, initSt, _) ←
+    match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
+    | .ok r => pure r
+    | .error e => return .error s!"Lean.Parser.parseHeader failed on '{fileName}': {e}"
+  let anchors := harvestTargetedAnchorsPure env inputCtx src initSt deadPrivateNames modifiedSpans
+  let edits := anchors.filterMap fun anchor =>
+    if hPos : 0 < anchor.span.len then some (SpanEdit.delete anchor hPos) else none
+  return .ok (sortCandidatesDescending edits)
+
+/-- Well-founded in-memory targeted contraction loop: zero temp files, zero `loadParserEnv`,
+    zero `verify` calls when no targeted dead-private or orphaned/modified `have`/`let` exists. -/
+private def contractTargetedLoop (env : Lean.Environment) (fileName : String)
+    (deadPrivateNames : Std.HashSet String) (modifiedSpans : List ByteSpan)
+    (verify : SourceBytes → IO Bool) (initialBytes : ByteOffset) (cur : SourceBytes)
+    (rem : List SpanEdit) (accepted rejected : List SpanEdit) :
+    IO (Except String (SourceBytes × ContractionReport)) := do
+  match rem with
+  | [] =>
+    return .ok (cur, {
+      beforeBytes   := initialBytes
+      afterBytes    := ByteOffset.ofProof cur.size cur.valid
+      acceptedEdits := accepted.reverse
+      rejectedEdits := rejected.reverse
+    })
+  | edit :: rest =>
+    if hInBounds : edit.anchor.span.endByte.val ≤ cur.size then
+      let shrunk := applySpanEditSource cur edit hInBounds
+      match ← (verify shrunk).toBaseIO with
+      | .error err =>
+        return .error s!"verification oracle raised IO error on '{fileName}': {err}"
+      | .ok true =>
+        -- After deleting a declaration/have, re-harvest targeted candidates against `shrunk`.
+        -- Shift-sensitive `modifiedSpans` are cleared once an outer span shrinks (dead private
+        -- names and orphaned `have`/`let` checks remain exact).
+        match ← harvestTargetedCandidateEditsWithEnv env fileName deadPrivateNames [] shrunk with
+        | .error e => return .error e
+        | .ok fresh =>
+          contractTargetedLoop env fileName deadPrivateNames [] verify initialBytes shrunk fresh
+            (edit :: accepted) rejected
+      | .ok false =>
+        contractTargetedLoop env fileName deadPrivateNames modifiedSpans verify initialBytes cur rest
+          accepted (edit :: rejected)
+    else
+      contractTargetedLoop env fileName deadPrivateNames modifiedSpans verify initialBytes cur rest
+        accepted (edit :: rejected)
+termination_by (cur.size, rem.length)
+decreasing_by
+  all_goals simp_wf
+  · exact Prod.Lex.left _ _ (applySpanEditSource_strictly_shrinks cur edit hInBounds)
+  · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
+  · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
+
+/-- Deterministically contract a Lean source buffer in memory using `env` directly, probing ONLY
+    statically dead private declarations and orphaned/modified `have`/`let` statements. Performs
+    ZERO `verify` calls on clean buffers. -/
+def contractTargetedSourceWith (env : Lean.Environment) (fileName : String)
+    (deadPrivateNames : Std.HashSet String) (modifiedSpans : List ByteSpan)
+    (verify : SourceBytes → IO Bool) (initSrc : SourceBytes) :
+    IO (Except String (SourceBytes × ContractionReport)) := do
+  let initCandidates ←
+    match ← harvestTargetedCandidateEditsWithEnv env fileName deadPrivateNames modifiedSpans initSrc with
+    | .ok cs => pure cs
+    | .error e => return .error e
+  let initOffset := ByteOffset.ofProof initSrc.size initSrc.valid
+  if initCandidates.isEmpty then
+    return .ok (initSrc, {
+      beforeBytes   := initOffset
+      afterBytes    := initOffset
+      acceptedEdits := []
+      rejectedEdits := []
+    })
+  contractTargetedLoop env fileName deadPrivateNames modifiedSpans verify initOffset initSrc
+    initCandidates [] []
+
 private def writeFileBytes (filePath : System.FilePath) (bs : ByteArray) : IO (Except String Unit) := do
   match ← (IO.FS.writeBinFile filePath bs).toBaseIO with
   | .ok () => return .ok ()

@@ -187,32 +187,43 @@ def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : Source
     fun acc tree => collectTreeTactics src.size src.valid tree acc
   let tactics := sortTacticSnapshots tacticsRaw
   let postEnv := st.commandState.env
-  let baseMap := envConstMap baseEnv
-  let postMap := envConstMap postEnv
-  let newConsts := collectNewConstants baseMap postMap
+  -- Fast path: `processCommands` inserts newly elaborated constants into `map₂`, leaving the
+  -- imported `map₁` untouched. Avoid scanning 100k+ imported constants on every probe.
+  let newConsts : Std.HashMap Lean.Name Lean.ConstantInfo :=
+    if baseEnv.constants.map₂.isEmpty && postEnv.constants.map₁.size == baseEnv.constants.map₁.size then
+      postEnv.constants.map₂.foldl (init := {}) fun acc nm ci =>
+        if baseEnv.constants.map₁.contains nm then acc else acc.insert nm ci
+    else
+      collectNewConstants (envConstMap baseEnv) (envConstMap postEnv)
   -- Replay all newly introduced constants independently through the Lean kernel.
   let (replayStatus, replayedMap) ← do
     if newConsts.isEmpty then
-      pure (ReplayStatus.clean, postMap)
+      pure (ReplayStatus.clean, ({} : Std.HashMap Lean.Name Lean.ConstantInfo))
     else
       match ← (Lean.Kernel.Environment.replay newConsts baseEnv.toKernelEnv).toBaseIO with
       | .ok kEnv =>
         let rEnv := Environment.ofKernelEnv kEnv
         pure (ReplayStatus.clean, envConstMap rEnv)
       | .error e =>
-        pure (ReplayStatus.failed (NonEmptyText.ofOr "kernel replay failed" s!"kernel replay failed: {e}"), postMap)
-  -- Reject any newly declared or transitively reachable non-standard axiom.
+        pure (ReplayStatus.failed (NonEmptyText.ofOr "kernel replay failed" s!"kernel replay failed: {e}"),
+          envConstMap postEnv)
+  -- Reject any newly declared or transitively reachable non-standard axiom in one single shared
+  -- graph traversal; only attribute per-declaration blame on the rare failure path.
   let mut badAxioms : List BadAxiomUsage := []
-  for (nm, ci) in newConsts.toList do
-    match ci with
-    | .axiomInfo _ =>
-      if !isStandardAxiom nm then
-        badAxioms := { declName := nm, axiomName := nm } :: badAxioms
-    | _ =>
-      let reachable := collectReachableAxioms replayedMap nm
-      for ax in reachable do
-        if !isStandardAxiom ax then
-          badAxioms := { declName := nm, axiomName := ax } :: badAxioms
+  if !newConsts.isEmpty then
+    let seeds := newConsts.toList.map (·.1)
+    let badFound := collectNonStandardAxiomsFromSeeds replayedMap seeds
+    if !badFound.isEmpty then
+      for (nm, ci) in newConsts.toList do
+        match ci with
+        | .axiomInfo _ =>
+          if !isStandardAxiom nm then
+            badAxioms := { declName := nm, axiomName := nm } :: badAxioms
+        | _ =>
+          let reachable := collectReachableAxioms replayedMap nm
+          for ax in reachable do
+            if !isStandardAxiom ax then
+              badAxioms := { declName := nm, axiomName := ax } :: badAxioms
   badAxioms := badAxioms.mergeSort fun a b =>
     a.declName.toString < b.declName.toString ||
       (a.declName.toString == b.declName.toString && a.axiomName.toString ≤ b.axiomName.toString)

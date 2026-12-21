@@ -6,6 +6,8 @@ import AspergillusV2.Dedupe
 import AspergillusV2.Certificate
 import AspergillusV2.ShellSupport
 import AspergillusV2.Temper.ShrinkProof
+import AspergillusV2.Temper.Local
+import AspergillusV2.Temper.Hoist
 
 /-!
   Pure supporting CST/proof-metric/environment helpers for
@@ -24,6 +26,8 @@ open AspergillusV2.Dedupe
 open AspergillusV2.Certificate
 open AspergillusV2.ShellSupport
 open AspergillusV2.Temper.ShrinkProof
+open AspergillusV2.Temper.Local
+open AspergillusV2.Temper.Hoist
 
 def countSyntaxNodes : Lean.Syntax → Nat
   | .missing => 1
@@ -143,5 +147,127 @@ def parseSpanPatch (span : ByteSpan) (replacementText : String) :
 
 def collectExistingDeclNames (env : Environment) : Std.HashSet Lean.Name :=
   env.constants.fold (init := ({} : Std.HashSet Lean.Name)) fun acc nm _ => acc.insert nm
+
+private def lineIndent (line : String) : Nat :=
+  (line.toList.takeWhile fun c => c == ' ' || c == '\t').length
+
+/-- Fast zero-elaboration source scan detecting whether a file may contain a multi-step or
+    non-trivial `by` tactic block eligible for proof shrinking. -/
+def hasPotentialMultiStepProofSource (src : SourceBytes) : Bool :=
+  match String.fromUTF8? src.raw with
+  | none => false
+  | some text =>
+    let lines := text.splitOn "\n"
+    let rec go : List String → Bool
+      | [] => false
+      | line :: rest =>
+        let trimmed := line.trimAscii.toString
+        if trimmed.startsWith "--" then go rest
+        else
+          let baseInd := lineIndent line
+          let hasByEnd := trimmed.endsWith ":= by" || trimmed.endsWith " by" || trimmed == "by"
+          let inlineHit :=
+            match trimmed.splitOn ":= by " with
+            | _ :: after :: _ => isShrinkableTacticSlice after
+            | _ => false
+          if inlineHit then true
+          else if hasByEnd then
+            let proofLines :=
+              rest.takeWhile fun l =>
+                let lt := l.trimAscii.toString
+                lt.isEmpty || lt.startsWith "--" || lineIndent l > baseInd
+            let nonEmpty :=
+              proofLines.filter fun l =>
+                let lt := l.trimAscii.toString
+                !lt.isEmpty && !lt.startsWith "--"
+            match nonEmpty with
+            | [] => go rest
+            | [only] =>
+              if isShrinkableTacticSlice only then true else go rest
+            | _ :: _ :: _ => true
+          else
+            go rest
+    go lines
+
+/-- Build the set of module names that participate in an intra-module `Temper.Hoist` near-miss
+    clone cluster directly from `preLoaded.env` without calling `preloadEnvWithParsers` or
+    `elaborateCandidate`. -/
+def detectHoistCandidateModules (env : Environment) (targetMods : List NonEmptyText) :
+    Std.HashSet String :=
+  targetMods.foldl (init := {}) fun acc modNe =>
+    let modStr := modNe.raw
+    let targets : List AntiUnifyTarget :=
+      match env.header.moduleNames.findIdx? (fun mn => mn.toString == modStr) with
+      | none => []
+      | some idx =>
+        if h : idx < env.header.moduleData.size then
+          let md := env.header.moduleData[idx]
+          (md.constNames.zip md.constants).toList.filterMap fun (nm, ci) =>
+            match ci with
+            | .defnInfo dv =>
+              if AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm then none
+              else
+                let ir := lowerCompDefParametric env [] nm dv
+                if (irRootDagNodes ir).val < 5 then none
+                else
+                  let selfRec : SelfRecFlag :=
+                    if ir.nodes.any (fun n => match n.kind with | .selfRec _ => true | _ => false) then
+                      .selfRecursive
+                    else .nonRecursive
+                  some {
+                    member := {
+                      declName   := NonEmptyText.ofOr "decl" (AspergillusV2.KernelEnv.userName nm).toString
+                      moduleName := modNe
+                    }
+                    targetKind := .compDef
+                    ir         := ir
+                    selfRec    := selfRec
+                    topInduct  := .absent
+                  }
+            | _ => none
+        else []
+    if targets.length < 2 then acc
+    else
+      let rep := analyzeNearMissClones targets
+      if rep.clusters.isEmpty then acc else acc.insert modStr
+
+/-- Pure fast-path predicate for `Temper.Local` only: true iff module `modName` has a
+    `reexportWrapperTheorem`, `aliasHypothesis`, or `else if` scalar-chain candidate. -/
+def moduleNeedsLocalPass (env : Environment) (modName : String) (src : SourceBytes)
+    (protectedRoots : List ProtectedRoot) : Bool :=
+  let envHasLocal :=
+    match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
+    | none => false
+    | some idx =>
+      if h : idx < env.header.moduleData.size then
+        let md := env.header.moduleData[idx]
+        (md.constNames.zip md.constants).any fun (nm, ci) =>
+          if AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm then false
+          else
+            match ci with
+            | .thmInfo tv =>
+              (!isProtectedName protectedRoots nm && (reexportTargetOf? env nm).isSome) ||
+                hasAliasBinderInType tv.type
+            | .defnInfo dv =>
+              hasAliasBinderInType dv.type
+            | _ => false
+      else false
+  if envHasLocal then true
+  else
+    match String.fromUTF8? src.raw with
+    | some s => hasSubstr s "else if"
+    | none   => false
+
+/-- Pure fast-path predicate: true iff module `modName` has at least one real `Temper` candidate
+    (dead private decl, `reexportWrapperTheorem`, `aliasHypothesis`, `rawScalarIfChain`,
+    `Hoist` cluster member, or potentially shrinkable multi-step `by` proof). Modules where this
+    returns `false` are skipped in <1 ms without `preloadEnvWithParsers` or `elaborateCandidate`. -/
+def moduleNeedsTemperPass (env : Environment) (modName : String) (src : SourceBytes)
+    (deadPrivMods : Std.HashSet String) (hoistMods : Std.HashSet String)
+    (protectedRoots : List ProtectedRoot) : Bool :=
+  deadPrivMods.contains modName ||
+  hoistMods.contains modName ||
+  moduleNeedsLocalPass env modName src protectedRoots ||
+  hasPotentialMultiStepProofSource src
 
 end AspergillusV2.Temper.BundleShrinkSupport

@@ -143,10 +143,24 @@ def empty (pkg : PackageName) : TemperSummary :=
 
 end TemperSummary
 
+/-- Closed kind of an unreferenced private declaration eligible for contraction. -/
+inductive DeadPrivateKind where
+  | definition
+  | theoremDecl
+  deriving Repr, BEq, DecidableEq
+
+/-- Single authoritative record for an unreferenced private declaration found in `targetMods`. -/
+structure DeadPrivateEntry where
+  moduleName : NonEmptyText
+  userName   : NonEmptyText
+  kind       : DeadPrivateKind
+  deriving Repr, BEq, DecidableEq
+
 /-- Pure read-only discovery of unreferenced `private` definitions and theorems eligible for
-    contraction inside `targetMods`. -/
-def findDeadPrivateDecls (env : Lean.Environment) (targetMods : List NonEmptyText)
-    (allLocalMods : List NonEmptyText) : List TemperFinding :=
+    contraction inside `targetMods` (single authoritative source shared by `temper --check`
+    and mutating `temper`). -/
+def findDeadPrivateDeclEntries (env : Lean.Environment) (targetMods : List NonEmptyText)
+    (allLocalMods : List NonEmptyText) : List DeadPrivateEntry :=
   let constMap := KernelEnv.envConstMap env
   let targetModSet : Std.HashSet String := targetMods.foldl (fun s m => s.insert m.raw) {}
   let localModSet : Std.HashSet String := allLocalMods.foldl (fun s m => s.insert m.raw) {}
@@ -159,35 +173,77 @@ def findDeadPrivateDecls (env : Lean.Environment) (targetMods : List NonEmptyTex
         ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
           if dep == nm then s else s.insert dep
   let raw :=
-    KernelEnv.foldConstants env ([] : List TemperFinding) fun acc nm ci =>
-      if !KernelEnv.isInModuleSet env targetModSet nm || !Lean.isPrivateName nm then acc
-      else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux constMap nm then acc
-      else if KernelEnv.hasNamePrefixIn instSet nm ||
-              KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) then acc
-      else if referenced.contains nm then acc
+    KernelEnv.foldConstants env ([] : List DeadPrivateEntry) fun acc nm ci =>
+      if !Lean.isPrivateName nm then acc
+      else
+        match KernelEnv.moduleNameOf env nm with
+        | none => acc
+        | some modNm =>
+          if !targetModSet.contains modNm.toString then acc
+          else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux constMap nm then acc
+          else if KernelEnv.hasNamePrefixIn instSet nm ||
+                  KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) then acc
+          else if referenced.contains nm then acc
+          else
+            match ci with
+            | .defnInfo dv =>
+              if Lean.isRecCore env nm || (KernelEnv.userName nm).hasMacroScopes ||
+                 KernelEnv.isPropOrTypeFormer constMap dv.type ||
+                 KernelEnv.hasTypeclassReturnHead (KernelEnv.returnTypeOf dv.type) then acc
+              else
+                { moduleName := NonEmptyText.ofOr "<mod>" modNm.toString
+                  userName   := NonEmptyText.ofOr "<decl>" (KernelEnv.userName nm).toString
+                  kind       := .definition } :: acc
+            | .thmInfo _ =>
+              if (KernelEnv.userName nm).hasMacroScopes then acc
+              else
+                { moduleName := NonEmptyText.ofOr "<mod>" modNm.toString
+                  userName   := NonEmptyText.ofOr "<thm>" (KernelEnv.userName nm).toString
+                  kind       := .theoremDecl } :: acc
+            | _ => acc
+  raw.mergeSort fun a b =>
+    a.userName.raw < b.userName.raw ||
+      (a.userName.raw == b.userName.raw && a.moduleName.raw ≤ b.moduleName.raw)
+
+/-- Pure read-only discovery of unreferenced `private` definitions and theorems eligible for
+    contraction inside `targetMods`. -/
+def findDeadPrivateDecls (env : Lean.Environment) (targetMods : List NonEmptyText)
+    (allLocalMods : List NonEmptyText) : List TemperFinding :=
+  (findDeadPrivateDeclEntries env targetMods allLocalMods).map fun e =>
+    let noun := match e.kind with
+      | .definition  => "definition"
+      | .theoremDecl => "theorem"
+    { kind   := .contractionCandidate
+      target := e.userName
+      detail := NonEmptyText.ofOr "contraction: "
+        s!"private {noun} '{e.userName.raw}' is unreferenced and eligible for contraction" }
+
+/-- Pure single-file discovery of unreferenced `private` user declaration names within an
+    in-memory elaborated `newConstants` map (used by targeted post-shrink contraction so live
+    declarations are never probed). -/
+def findDeadPrivateNamesInConsts (env : Lean.Environment)
+    (newConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : Std.HashSet String :=
+  let referenced : Std.HashSet Lean.Name :=
+    newConsts.fold (init := {}) fun acc nm ci =>
+      ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
+        if dep == nm then s else s.insert dep
+  newConsts.fold (init := {}) fun acc nm ci =>
+    if !Lean.isPrivateName nm then acc
+    else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux newConsts nm then acc
+    else if referenced.contains nm then acc
+    else
+      let u := KernelEnv.userName nm
+      if u.hasMacroScopes then acc
       else
         match ci with
         | .defnInfo dv =>
-          if Lean.isRecCore env nm || (KernelEnv.userName nm).hasMacroScopes ||
-             KernelEnv.isPropOrTypeFormer constMap dv.type ||
+          if Lean.isRecCore env nm ||
+             KernelEnv.isPropOrTypeFormer newConsts dv.type ||
              KernelEnv.hasTypeclassReturnHead (KernelEnv.returnTypeOf dv.type) then acc
-          else
-            let uStr := (KernelEnv.userName nm).toString
-            { kind   := .contractionCandidate
-              target := NonEmptyText.ofOr "<decl>" uStr
-              detail := NonEmptyText.ofOr "contraction: "
-                s!"private definition '{uStr}' is unreferenced and eligible for contraction" } :: acc
+          else acc.insert u.toString
         | .thmInfo _ =>
-          if (KernelEnv.userName nm).hasMacroScopes then acc
-          else
-            let uStr := (KernelEnv.userName nm).toString
-            { kind   := .contractionCandidate
-              target := NonEmptyText.ofOr "<thm>" uStr
-              detail := NonEmptyText.ofOr "contraction: "
-                s!"private theorem '{uStr}' is unreferenced and eligible for contraction" } :: acc
+          acc.insert u.toString
         | _ => acc
-  raw.mergeSort fun a b =>
-    a.target.raw < b.target.raw || (a.target.raw == b.target.raw && a.detail.raw ≤ b.detail.raw)
 
 /-- Closed terminal outcome; `checkViolations` and `temperFindings` are non-empty by construction. -/
 inductive TerminalOutcome where

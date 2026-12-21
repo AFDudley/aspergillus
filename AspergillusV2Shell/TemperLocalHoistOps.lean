@@ -79,7 +79,7 @@ private def tryAliasFallbackTactics (baseEnv : Environment) (fileName : String)
                 match applyCommandPatches preSrc (p :: outsidePatches) with
                 | .error _ => pure ()
                 | .ok patched =>
-                  let res ← elaborateCandidate baseEnv fileName patched
+                  let res ← elaborateCandidate baseEnv fileName patched {} 5000
                   if verifyCandidateResult origElabEnv res protectedRoots then
                     return some (patched, res)
             return none
@@ -87,15 +87,23 @@ private def tryAliasFallbackTactics (baseEnv : Environment) (fileName : String)
 /-- Apply `Temper.Local` Cleanup 1 (`reexportWrapperTheorem` deletion) to a single Lean source
     buffer, rolling back on any elaboration, replay, axiom, or `Certificate` refusal. -/
 def applyReexportCleanup (baseEnv : Environment) (fileName : String) (src : SourceBytes)
-    (protectedRoots : List ProtectedRoot) :
+    (protectedRoots : List ProtectedRoot)
+    (preElab? : Option ElabCandidateResult := none)
+    (preCmds? : Option (List ParsedCommand) := none) :
     IO (Except String (SourceBytes × ReexportPlan × ElabCandidateResult)) := do
-  let baseElab ← elaborateCandidate baseEnv fileName src
+  let baseElab ←
+    match preElab? with
+    | some e => pure e
+    | none   => elaborateCandidate baseEnv fileName src
   if !baseElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr baseElab.errors}"
-  let (_, cmds) ←
-    match ← parseCommandsWithSpans baseEnv fileName src with
-    | .ok r    => pure r
-    | .error e => return .error e
+  let cmds ←
+    match preCmds? with
+    | some cs => pure cs
+    | none =>
+      match ← parseCommandsWithSpans baseEnv fileName src with
+      | .ok (_, cs) => pure cs
+      | .error e    => return .error e
   let plan ←
     match planReexportDeletion baseElab.postEnv src cmds protectedRoots with
     | .ok p    => pure p
@@ -126,15 +134,23 @@ def applyReexportCleanup (baseEnv : Environment) (fileName : String) (src : Sour
     closed untouched; locally broken subgoals probe `TacticFallbackStep.all` (`rfl`, `simp`,
     `omega`, `grind`, `aesop`) before rolling back. -/
 def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceBytes)
-    (protectedRoots : List ProtectedRoot) :
+    (protectedRoots : List ProtectedRoot)
+    (preElab? : Option ElabCandidateResult := none)
+    (preCmds? : Option (List ParsedCommand) := none) :
     IO (Except String (SourceBytes × List AliasPlanResult × ElabCandidateResult)) := do
-  let origElab ← elaborateCandidate baseEnv fileName src
+  let origElab ←
+    match preElab? with
+    | some e => pure e
+    | none   => elaborateCandidate baseEnv fileName src
   if !origElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr origElab.errors}"
-  let (_, initCmds) ←
-    match ← parseCommandsWithSpans baseEnv fileName src with
-    | .ok r    => pure r
-    | .error e => return .error e
+  let initCmds ←
+    match preCmds? with
+    | some cs => pure cs
+    | none =>
+      match ← parseCommandsWithSpans baseEnv fileName src with
+      | .ok (_, cs) => pure cs
+      | .error e    => return .error e
   let mut curSrc := src
   let mut curElab := origElab
   let mut curCmds := initCmds
@@ -160,42 +176,53 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
             else
               match applyDisjointPatchesSourceChecked curSrc plan.patches with
               | .error _ => pure ()
-              | .ok spliced =>
-                let candElab ← elaborateCandidate baseEnv fileName spliced
-                if verifyCandidateResult origElab.postEnv candElab protectedRoots then
-                  curSrc := spliced
-                  curElab := candElab
-                  results := plan :: results
-                  match ← parseCommandsWithSpans baseEnv fileName curSrc with
-                  | .ok (_, nextCmds) => curCmds := nextCmds
-                  | .error _          => pure ()
-                else
-                  match ← tryAliasFallbackTactics baseEnv fileName origElab.postEnv curSrc
-                      plan protectedRoots with
-                  | some (fixedSrc, fixedElab) =>
-                    curSrc := fixedSrc
-                    curElab := fixedElab
+                | .ok spliced =>
+                  let candElab ← elaborateCandidate baseEnv fileName spliced {} 5000
+                  if verifyCandidateResult origElab.postEnv candElab protectedRoots then
+                    curSrc := spliced
+                    curElab := candElab
                     results := plan :: results
                     match ← parseCommandsWithSpans baseEnv fileName curSrc with
                     | .ok (_, nextCmds) => curCmds := nextCmds
                     | .error _          => pure ()
-                  | none =>
-                    -- Roll back this alias candidate cleanly.
+                  else if candElab.errors.length ≤ 1 then
+                    match ← tryAliasFallbackTactics baseEnv fileName origElab.postEnv curSrc
+                        plan protectedRoots with
+                    | some (fixedSrc, fixedElab) =>
+                      curSrc := fixedSrc
+                      curElab := fixedElab
+                      results := plan :: results
+                      match ← parseCommandsWithSpans baseEnv fileName curSrc with
+                      | .ok (_, nextCmds) => curCmds := nextCmds
+                      | .error _          => pure ()
+                    | none =>
+                      -- Roll back this alias candidate cleanly.
+                      pure ()
+                  else
+                    -- Multiple errors (e.g. broken callers outside this command): roll back immediately.
                     pure ()
   return .ok (curSrc, results.reverse, curElab)
 
 /-- Apply `Temper.Local` Cleanup 3 (`rawScalarIfChain` → `match` lowering) to a Lean source
     buffer, rolling back on any elaboration, replay, axiom, or `Certificate` refusal. -/
 def applyScalarIfChainLowering (baseEnv : Environment) (fileName : String) (src : SourceBytes)
-    (protectedRoots : List ProtectedRoot) (minArms : Nat := 3) :
+    (protectedRoots : List ProtectedRoot) (minArms : Nat := 3)
+    (preElab? : Option ElabCandidateResult := none)
+    (preCmds? : Option (List ParsedCommand) := none) :
     IO (Except String (SourceBytes × List ScalarIfChainCandidate × ElabCandidateResult)) := do
-  let baseElab ← elaborateCandidate baseEnv fileName src
+  let baseElab ←
+    match preElab? with
+    | some e => pure e
+    | none   => elaborateCandidate baseEnv fileName src
   if !baseElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr baseElab.errors}"
-  let (_, cmds) ←
-    match ← parseCommandsWithSpans baseEnv fileName src with
-    | .ok r    => pure r
-    | .error e => return .error e
+  let cmds ←
+    match preCmds? with
+    | some cs => pure cs
+    | none =>
+      match ← parseCommandsWithSpans baseEnv fileName src with
+      | .ok (_, cs) => pure cs
+      | .error e    => return .error e
   let (cands, dp) ←
     match planScalarIfChainLowering src cmds minArms with
     | .ok r    => pure r
@@ -253,16 +280,29 @@ private def inferHoleTypeText (env : Environment) (paramBinders : List NonEmptyT
       syntax nodes, plus in-process elaboration, kernel replay, and `Certificate`. -/
 def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName : String)
     (src : SourceBytes) (protectedRoots : List ProtectedRoot)
-    (availableMods : List NonEmptyText := []) (extraExistingNames : List String := []) :
+    (availableMods : List NonEmptyText := []) (extraExistingNames : List String := [])
+    (preElab? : Option ElabCandidateResult := none)
+    (preCmds? : Option (List ParsedCommand) := none) :
     IO (Except String (SourceBytes × HoistSelectionReport × ElabCandidateResult)) := do
-  let baseElab ← elaborateCandidate baseEnv fileName src
+  let baseElab ←
+    match preElab? with
+    | some e => pure e
+    | none   => elaborateCandidate baseEnv fileName src
   if !baseElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr baseElab.errors}"
-  let (_, cmds) ←
-    match ← parseCommandsWithSpans baseEnv fileName src with
-    | .ok r    => pure r
-    | .error e => return .error e
+  let cmds ←
+    match preCmds? with
+    | some cs => pure cs
+    | none =>
+      match ← parseCommandsWithSpans baseEnv fileName src with
+      | .ok (_, cs) => pure cs
+      | .error e    => return .error e
   let targets := collectInMemoryDefTargets moduleName baseElab
+  if targets.length < 2 then
+    return .ok (src, {
+      accepted := [], skippedCollisions := [], skippedNoStem := FiniteCount.zero,
+      skippedNonShrinking := FiniteCount.zero, skippedOverlap := FiniteCount.zero
+    }, baseElab)
   let auReport := analyzeNearMissClones targets
   let srcClusters : List HoistSourceCluster := auReport.clusters.map .antiUnify
   let selectedClusters := (selectNonOverlappingClusters srcClusters).val
@@ -391,7 +431,8 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
                       match applyCommandPatches src trialPatches with
                       | .error _ => pure ()
                       | .ok trialSrc =>
-                        let trialElab ← elaborateCandidate baseEnv fileName trialSrc
+                        let trialHbCap := Nat.min 200000 (Nat.max 5000 ((baseElab.heartbeats.val * 150) / 100 + 5000))
+                        let trialElab ← elaborateCandidate baseEnv fileName trialSrc {} trialHbCap
                         if verifyCandidateResult baseElab.postEnv trialElab protectedRoots then
                           let afterCst :=
                             match ← parseCommandsWithSpans baseEnv fileName trialSrc with
@@ -463,45 +504,64 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
           return .ok (src, emptyRep, baseElab)
 
 /-- Run `Temper.Local` (`reexport` → `alias` → `scalarIfChain`) and `Temper.Hoist` to a bounded
-    deterministic fixpoint, stopping as soon as a pass produces byte-identical output. -/
+    deterministic fixpoint, reusing the already-elaborated `ElabCandidateResult` and parsed
+    commands across sub-passes and stopping as soon as a pass produces byte-identical output. -/
 def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyText)
     (fileName : String) (src : SourceBytes) (protectedRoots : List ProtectedRoot)
-    (availableMods : List NonEmptyText := []) :
-    IO (Except String (SourceBytes × FiniteCount × ElabCandidateResult)) := do
+    (availableMods : List NonEmptyText := [])
+    (runHoist : Bool := true)
+    (preElab? : Option ElabCandidateResult := none)
+    (preCmds? : Option (List ParsedCommand) := none) :
+    IO (Except String (SourceBytes × FiniteCount × ElabCandidateResult × List ParsedCommand)) := do
   let mut cur := src
-  let mut curElab ← elaborateCandidate baseEnv fileName src
+  let mut curElab ←
+    match preElab? with
+    | some e => pure e
+    | none   => elaborateCandidate baseEnv fileName src
   if !curElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr curElab.errors}"
+  let mut curCmds ←
+    match preCmds? with
+    | some cs => pure cs
+    | none =>
+      match ← parseCommandsWithSpans baseEnv fileName src with
+      | .ok (_, cs) => pure cs
+      | .error _    => pure []
   let mut edits : Nat := 0
-  let initCmdCount :=
-    match ← parseCommandsWithSpans baseEnv fileName src with
-    | .ok (_, cs) => cs.length
-    | .error _    => 0
+  let initCmdCount := curCmds.length
+  let reparse := fun (sb : SourceBytes) (fallback : List ParsedCommand) => do
+    match ← parseCommandsWithSpans baseEnv fileName sb with
+    | .ok (_, cs) => pure cs
+    | .error _    => pure fallback
   for _ in List.range (initCmdCount + 1) do
     let start := cur
-    match ← applyReexportCleanup baseEnv fileName cur protectedRoots with
+    match ← applyReexportCleanup baseEnv fileName cur protectedRoots (some curElab) (some curCmds) with
     | .ok (next, plan, elabRes) =>
       if next != cur then
-        cur := next; curElab := elabRes; edits := edits + plan.deleted.length
+        cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
+        edits := edits + plan.deleted.length
     | .error _ => pure ()
-    match ← applyAliasCleanup baseEnv fileName cur protectedRoots with
+    match ← applyAliasCleanup baseEnv fileName cur protectedRoots (some curElab) (some curCmds) with
     | .ok (next, resList, elabRes) =>
       if next != cur then
-        cur := next; curElab := elabRes
+        cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
         edits := edits + (resList.filter (fun r => r.outcome != .failClosedIndexedInduction)).length
     | .error _ => pure ()
-    match ← applyScalarIfChainLowering baseEnv fileName cur protectedRoots with
+    match ← applyScalarIfChainLowering baseEnv fileName cur protectedRoots 3 (some curElab) (some curCmds) with
     | .ok (next, cands, elabRes) =>
       if next != cur then
-        cur := next; curElab := elabRes; edits := edits + cands.length
+        cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
+        edits := edits + cands.length
     | .error _ => pure ()
-    match ← applyHoistPass baseEnv moduleName fileName cur protectedRoots availableMods with
-    | .ok (next, rep, elabRes) =>
-      if next != cur then
-        cur := next; curElab := elabRes; edits := edits + rep.accepted.length
-    | .error _ => pure ()
+    if runHoist then
+      match ← applyHoistPass baseEnv moduleName fileName cur protectedRoots availableMods [] (some curElab) (some curCmds) with
+      | .ok (next, rep, elabRes) =>
+        if next != cur then
+          cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
+          edits := edits + rep.accepted.length
+      | .error _ => pure ()
     if cur == start then
       break
-  return .ok (cur, FiniteCount.saturate edits, curElab)
+  return .ok (cur, FiniteCount.saturate edits, curElab, curCmds)
 
 end AspergillusV2Shell.TemperLocalHoistOps

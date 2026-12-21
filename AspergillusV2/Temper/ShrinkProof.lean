@@ -276,6 +276,44 @@ theorem selectClosedTacticSpans_all_closedContained (snaps : List TacticSnapshot
   exact dedupTacticSpans_all_imp (fun t => t.isClosedContained = true) _
     (fun t ht => (List.mem_filter.mp ht).2) s hmem
 
+/-- True iff `needle` occurs as a substring of `haystack`. -/
+def hasSubstr (haystack needle : String) : Bool :=
+  (haystack.splitOn needle).length > 1
+
+/-- True iff `rhs` (trimmed) is empty or already a single-token terminal tactic. -/
+def isTrivialLatticeTactic (rhs : String) : Bool :=
+  let t := rhs.trimAscii.toString
+  t.isEmpty || t == "rfl" || t == "decide" || t == "simp" ||
+    t == "omega" || t == "grind" || t == "aesop" ||
+    t == "trivial" || t == "assumption" || t == "contradiction"
+
+/-- True iff a tactic source slice is non-trivial enough to be worth probing in the shrink
+    lattice (skips empty slices, already-terminal single-token lattice tactics such as
+    `rfl`, `decide`, `simp`, `omega`, `grind`, `aesop`, and tiny single-step rewrites like
+    `rw [h]` that cannot meaningfully shrink without slowing compilation). -/
+def isShrinkableTacticSlice (slice : String) : Bool :=
+  let t := slice.trimAscii.toString
+  if isTrivialLatticeTactic t then false
+  else
+    hasSubstr t "\n" || hasSubstr t ";" || hasSubstr t "·" ||
+      hasSubstr t "have" || hasSubstr t "calc" || t.utf8ByteSize ≥ 20
+
+/-- Filter `selectClosedTacticSpans` down to multi-step / non-trivial proof spans that can
+    strictly shrink under the tactic lattice. -/
+def selectShrinkableTacticSpans (src : SourceBytes) (snaps : List TacticSnapshot) :
+    List TacticSnapshot :=
+  (selectClosedTacticSpans snaps).filter fun s =>
+    let sliceBytes := src.raw.extract s.span.startByte.val s.span.endByte.val
+    match String.fromUTF8? sliceBytes with
+    | some str => isShrinkableTacticSlice str
+    | none     => false
+
+theorem selectShrinkableTacticSpans_all_closedContained (src : SourceBytes)
+    (snaps : List TacticSnapshot) :
+    ∀ s ∈ selectShrinkableTacticSpans src snaps, s.isClosedContained = true := by
+  intro s hs
+  exact selectClosedTacticSpans_all_closedContained snaps s (List.mem_filter.mp hs).1
+
 /-! ### Section 4: Outer Fixpoint Termination (`INV-TEMP-07`) -/
 
 /-- Closed enumeration of the five ordered `Temper` passes. -/
