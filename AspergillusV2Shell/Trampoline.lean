@@ -132,16 +132,17 @@ private def readOptionalGlossary (repoRoot : System.FilePath) : IO String := do
     | .ok .absent | .ok .directory | .ok .other | .error _ => pure ()
   return ""
 
-private def runAutoBundlePass (baseEnv preEnv : Lean.Environment)
+private def runBundleSpecsByNamespace (baseEnv preEnv : Lean.Environment)
     (modName relPath : String) (modNe : NonEmptyText)
     (protectedClosureNames : List Lean.Name) (glossaryText : String)
+    (synth : Lean.Environment → List Lean.Name → List ParsedCommand → SourceBytes → List Lean.Name →
+      List AspergillusV2.Temper.Bundle.ConceptBundleSpec)
     (src : SourceBytes) : IO (SourceBytes × List Lean.Name) := do
   let initCmds ←
     match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath src with
     | .ok (_, cs) => pure cs
     | .error _ => return (src, [])
-  let initSpecs := AspergillusV2.Temper.Bundle.synthesizeStructBundleSpecs
-    preEnv [modName.toName] initCmds src protectedClosureNames
+  let initSpecs := synth preEnv [modName.toName] initCmds src protectedClosureNames
   if initSpecs.isEmpty then
     return (src, [])
   let namespaces := (initSpecs.map (·.targetNamespace)).eraseDups
@@ -156,8 +157,7 @@ private def runAutoBundlePass (baseEnv preEnv : Lean.Environment)
       else
         match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath cur with
         | .ok (_, cs) =>
-          pure (AspergillusV2.Temper.Bundle.synthesizeStructBundleSpecs
-            preEnv [modName.toName] cs cur protectedClosureNames)
+          pure (synth preEnv [modName.toName] cs cur protectedClosureNames)
         | .error _ => pure []
     let nsSpecs := specs.filter fun s => s.targetNamespace == ns
     if !nsSpecs.isEmpty then
@@ -172,6 +172,18 @@ private def runAutoBundlePass (baseEnv preEnv : Lean.Environment)
         -- caller uses incompatible positional constructors or an unsupported rewrite.
         pure ()
   return (cur, rewritten)
+
+private def runAutoBundlePass (baseEnv preEnv : Lean.Environment)
+    (modName relPath : String) (modNe : NonEmptyText)
+    (protectedClosureNames : List Lean.Name) (glossaryText : String)
+    (src : SourceBytes) : IO (SourceBytes × List Lean.Name) := do
+  let (afterStruct, rwStruct) ← runBundleSpecsByNamespace baseEnv preEnv modName relPath modNe
+    protectedClosureNames glossaryText
+    (fun e ms cs s ps => AspergillusV2.Temper.Bundle.synthesizeStructBundleSpecs e ms cs s ps) src
+  let (afterPremise, rwPremise) ← runBundleSpecsByNamespace baseEnv preEnv modName relPath modNe
+    protectedClosureNames glossaryText
+    (fun e ms cs s ps => AspergillusV2.Temper.Bundle.synthesizePremiseBundleSpecs e ms cs s ps) afterStruct
+  return (afterPremise, rwStruct ++ rwPremise)
 
 private def temperSingleFilePass (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
@@ -272,8 +284,12 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     deadEntries.foldl (fun s e => s.insert e.moduleName.raw) {}
   let hoistMods :=
     AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules preLoaded.env selectedMods
-  let bundleMods :=
+  let structBundleMods :=
     AspergillusV2.Temper.Bundle.detectBundleCandidateModules preLoaded.env selectedMods protectedClosureNames
+  let premiseBundleMods :=
+    AspergillusV2.Temper.Bundle.detectPremiseBundleCandidateModules preLoaded.env selectedMods protectedClosureNames
+  let bundleMods : Std.HashSet String :=
+    premiseBundleMods.fold (init := structBundleMods) fun s m => s.insert m
   let dedupeRep := analyzeDedupe preLoaded.env selectedMods
   let bloatHotspotNames : Std.HashSet String :=
     dedupeRep.proofBloatHotspots.foldl (init := {}) fun s h => s.insert h.declName.raw
@@ -373,8 +389,12 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
             let newDeadMods : Std.HashSet String := newDead.foldl (fun s e => s.insert e.moduleName.raw) {}
             let newHoistMods :=
               AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules postCross.env selectedMods
-            let newBundleMods :=
+            let newStructBundleMods :=
               AspergillusV2.Temper.Bundle.detectBundleCandidateModules postCross.env selectedMods protectedClosureNames
+            let newPremiseBundleMods :=
+              AspergillusV2.Temper.Bundle.detectPremiseBundleCandidateModules postCross.env selectedMods protectedClosureNames
+            let newBundleMods : Std.HashSet String :=
+              newPremiseBundleMods.fold (init := newStructBundleMods) fun s m => s.insert m
             let newDedupe := analyzeDedupe postCross.env selectedMods
             let newBloat : Std.HashSet String :=
               newDedupe.proofBloatHotspots.foldl (init := {}) fun s h => s.insert h.declName.raw
