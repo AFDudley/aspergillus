@@ -437,6 +437,53 @@ decreasing_by
   simp_wf
   omega
 
+/-- True iff `rhs` is a trivial identifier or single-function call with only ident/literal args
+    (i.e. already a 1-line delegation rather than a duplicated fixture builder body). -/
+def isTrivialCallRhs : Syntax → Bool
+  | .ident .. => true
+  | .node _ kind args =>
+    if kind == ``Lean.Parser.Term.app then
+      match (args[0]? : Option Syntax), (args[1]? : Option Syntax) with
+      | some (.ident ..), some (.node _ `null callArgs) =>
+        callArgs.all fun
+          | .ident .. => true
+          | .node _ ak _ => ak == numLitKind || ak == strLitKind || ak == charLitKind
+          | _ => false
+      | _, _ => false
+    else if kind == ``Lean.Parser.Term.paren then
+      match _h1 : (args[1]? : Option Syntax) with
+      | some inner => isTrivialCallRhs inner
+      | none       => false
+    else false
+  | _ => false
+termination_by stx => sizeOf stx
+decreasing_by
+  have hmem : inner ∈ args := Array.mem_of_getElem? _h1
+  have := Array.sizeOf_lt_of_mem hmem
+  simp_wf; omega
+
+/-- True iff `cmd` is a `def`/`abbrev` whose `declValSimple` RHS is already a trivial 1-line
+    delegation (`f` or `f arg1 arg2 ...`). -/
+private def isDelegationDeclaration (cmd : Syntax) : Bool :=
+  match cmd with
+  | .node _ kind args =>
+    if kind == ``Lean.Parser.Command.declaration then
+      args.any fun a =>
+        match a with
+        | .node _ ak defArgs =>
+          if ak == ``Lean.Parser.Command.definition || ak == ``Lean.Parser.Command.abbrev then
+            defArgs.any fun da =>
+              match da with
+              | .node _ `Lean.Parser.Command.declValSimple valArgs =>
+                match (valArgs[1]? : Option Syntax) with
+                | some rhs => isTrivialCallRhs rhs
+                | none     => false
+              | _ => false
+          else false
+        | _ => false
+    else false
+  | _ => false
+
 /-- Extract Type-2-hashed `tacticBlock` and `fixtureBuilder` `CstBlockEntry` records from one
     parsed top-level Lean command (`Lean.Parser.parseCommand` output). -/
 def extractCstBlocksFromCommand (filePath : NonEmptyText) (src : SourceBytes) (cmd : Syntax)
@@ -448,7 +495,8 @@ def extractCstBlocksFromCommand (filePath : NonEmptyText) (src : SourceBytes) (c
   let tacticEntries :=
     (harvestTacticBlocksGo filePath declName src minTacticNodes headerScope cmd []).reverse
   let fixtureEntries :=
-    if isDefLikeDeclaration cmd && isFixtureContext filePath.raw declStr cmd then
+    if isDefLikeDeclaration cmd && !isDelegationDeclaration cmd &&
+        isFixtureContext filePath.raw declStr cmd then
       let ownDecl := findDeclIdName cmd
       (buildBlockEntry? .fixtureBuilder filePath declName src minFixtureNodes (emptyScope ownDecl) cmd).toList
     else []

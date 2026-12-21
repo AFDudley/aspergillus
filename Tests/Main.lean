@@ -15,6 +15,7 @@ import AspergillusV2.Certificate
 import AspergillusV2.ProofQuality
 import AspergillusV2.Temper.Local
 import AspergillusV2.Temper.Hoist
+import AspergillusV2.Temper.CstContract
 import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.ShrinkProof
@@ -24,6 +25,7 @@ import AspergillusV2.CounterexampleGen
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperLocalHoistOps
+import AspergillusV2Shell.TemperCstOps
 import AspergillusV2Shell.TemperBundleShrinkOps
 import AspergillusV2Shell.TemperCacheOps
 import AspergillusV2Shell.CertificateOps
@@ -5086,6 +5088,175 @@ private def runTemperHoistE2E (searchPathMutex : Std.Mutex Unit)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperCstContractE2E (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dir := scratch / s!"temper-cst-contract-e2e-{nonce}"
+  IO.FS.createDirAll dir
+  try
+    let sysroot ← Lean.findSysroot
+    let env ← searchPathMutex.atomically do
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers
+          [sysroot / "lib" / "lean"] #[{ module := `Init }] with
+      | .ok e => pure e
+      | .error err => throw (IO.userError s!"preloadEnvWithParsers failed: {err}")
+
+    let countClones (fileName : String) (sb : SourceBytes) (minTac minFix : Nat) : IO (Except String (Nat × Nat)) := do
+      match ← AspergillusV2Shell.ContractionOps.harvestCstBlocksWithEnv env (System.FilePath.mk fileName) sb minTac minFix with
+      | .error e => return .error e
+      | .ok es =>
+        let rep := AspergillusV2.Dedupe.CstClones.analyzeCstClones 1 es
+        return .ok (rep.fixtureClones.length, rep.tacticClones.length)
+
+    -- Case 1: 3 sibling `fixtureBuilder` defs differing in local names & comments.
+    let fixFile := "CstFixtureBuilders.lean"
+    let fixSrc :=
+      "private def mkFixtureAlpha (seed : Nat) : String := Id.run do\n" ++
+      "  -- first comment\n" ++
+      "  let doubled := seed * 2 + 10\n" ++
+      "  let labeled := s!\"val={doubled}\"\n" ++
+      "  if doubled > 20 then\n" ++
+      "    return labeled\n" ++
+      "  else\n" ++
+      "    return \"fallback\"\n\n" ++
+      "private def mkFixtureBeta (input : Nat) : String := Id.run do\n" ++
+      "  let scaled := input * 2 + 10\n" ++
+      "  let formatted := s!\"val={scaled}\"\n" ++
+      "  if scaled > 20 then\n" ++
+      "    return formatted\n" ++
+      "  else\n" ++
+      "    return \"fallback\"\n\n" ++
+      "private def mkFixtureGamma (num : Nat) : String := Id.run do\n" ++
+      "  let tripled := num * 2 + 10\n" ++
+      "  let message := s!\"val={tripled}\"\n" ++
+      "  if tripled > 20 then\n" ++
+      "    return message\n" ++
+      "  else\n" ++
+      "    return \"fallback\"\n"
+    let fixBytes ← match SourceBytes.parse fixSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let (fixBeforeF, _) ← match ← countClones fixFile fixBytes 12 24 with
+      | .ok p => pure p
+      | .error e => return .error e
+    if fixBeforeF != 1 then
+      return .error s!"expected 1 fixtureBuilder clone group before contraction, got {fixBeforeF}"
+    let (fixOut, fixRep) ←
+      match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass env fixFile fixBytes {} [] with
+      | .ok r => pure r
+      | .error e => return .error s!"fixture applyCstCloneContractionPass failed: {e}"
+    let some fixOutStr := String.fromUTF8? fixOut.raw
+      | return .error "fixture output invalid UTF-8"
+    if fixRep.accepted.length != 1 then
+      return .error s!"expected 1 accepted fixture plan, got {fixRep.accepted.length} (skipped={repr fixRep.skipped})\n{fixOutStr}"
+    let some fixPlan := fixRep.accepted.head?
+      | return .error "missing fixture plan"
+    if fixPlan.kind != .fixtureHelperDef then
+      return .error s!"expected .fixtureHelperDef plan kind, got {repr fixPlan.kind}"
+    if AspergillusV2.Temper.Hoist.hasTrailingNumericSuffix fixPlan.helperName.raw then
+      return .error s!"fixture helper name has forbidden numeric suffix: '{fixPlan.helperName.raw}'"
+    if !hasSub fixOutStr s!"private def {fixPlan.helperName.raw}" then
+      return .error s!"missing extracted fixture helper:\n{fixOutStr}"
+    if !(fixRep.afterCstNodes.val < fixRep.beforeCstNodes.val) ||
+        !(fixRep.afterBytes.val < fixRep.beforeBytes.val) then
+      return .error s!"expected strict fixture shrink, got cst {fixRep.beforeCstNodes.val}->{fixRep.afterCstNodes.val}, bytes {fixRep.beforeBytes.val}->{fixRep.afterBytes.val}"
+    let fixElab ← AspergillusV2Shell.TemperOps.elaborateCandidate env fixFile fixOut {} 200000 false
+    if !fixElab.isAccepted then
+      return .error s!"contracted fixture output failed elab/replay: {repr fixElab.errors} replay={repr fixElab.replay}\n{fixOutStr}"
+    let (fixAfterF, _) ← match ← countClones fixFile fixOut 12 24 with
+      | .ok p => pure p
+      | .error e => return .error e
+    if fixAfterF != 0 then
+      return .error s!"expected 0 fixtureClone groups after contraction, got {fixAfterF}\n{fixOutStr}"
+    -- Fixpoint idempotence on fixture builders.
+    let (fixIdem, fixIdemRep) ←
+      match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass env fixFile fixOut {} [] with
+      | .ok r => pure r
+      | .error e => return .error s!"fixture idempotence run failed: {e}"
+    if fixIdem != fixOut || !fixIdemRep.accepted.isEmpty then
+      return .error s!"fixture contraction not idempotent (accepted={fixIdemRep.accepted.length})"
+    -- Collision refusal on fixture builders (must emit .collision, zero `_1` suffix).
+    let (fixColOut, fixColRep) ←
+      match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass env fixFile fixBytes {} [fixPlan.helperName.raw] with
+      | .ok r => pure r
+      | .error e => return .error s!"fixture collision run failed: {e}"
+    if !fixColRep.accepted.isEmpty || fixColOut != fixBytes then
+      return .error s!"fixture collision did not skip cleanly:\n{String.fromUTF8? fixColOut.raw}"
+    if !fixColRep.skipped.any (fun r => r == .collision) then
+      return .error s!"expected .collision in skipped, got {repr fixColRep.skipped}"
+
+    -- Case 2: 3 sibling theorems with identical multi-step `by ...` tactic blocks.
+    let tacFile := "CstTacticBlocks.lean"
+    let tacSrc :=
+      "theorem proveStepAlpha (a b : Nat) (h : a ≤ b) : a + 1 ≤ b + 1 := by\n" ++
+      "  have stepOne : a ≤ b := h\n" ++
+      "  have stepTwo : a + 1 ≤ b + 1 := Nat.add_le_add_right stepOne 1\n" ++
+      "  exact stepTwo\n\n" ++
+      "theorem proveStepBeta (x y : Nat) (hx : x ≤ y) : x + 1 ≤ y + 1 := by\n" ++
+      "  have first : x ≤ y := hx\n" ++
+      "  have second : x + 1 ≤ y + 1 := Nat.add_le_add_right first 1\n" ++
+      "  exact second\n\n" ++
+      "theorem proveStepGamma (m n : Nat) (hm : m ≤ n) : m + 1 ≤ n + 1 := by\n" ++
+      "  have lemOne : m ≤ n := hm\n" ++
+      "  have lemTwo : m + 1 ≤ n + 1 := Nat.add_le_add_right lemOne 1\n" ++
+      "  exact lemTwo\n"
+    let tacBytes ← match SourceBytes.parse tacSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let (_, tacBeforeT) ← match ← countClones tacFile tacBytes 12 24 with
+      | .ok p => pure p
+      | .error e => return .error e
+    if tacBeforeT < 1 then
+      return .error s!"expected ≥ 1 tacticBlock clone group before contraction, got {tacBeforeT}"
+    let (tacOut, tacRep) ←
+      match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass env tacFile tacBytes {} [] with
+      | .ok r => pure r
+      | .error e => return .error s!"tactic applyCstCloneContractionPass failed: {e}"
+    let some tacOutStr := String.fromUTF8? tacOut.raw
+      | return .error "tactic output invalid UTF-8"
+    if tacRep.accepted.isEmpty then
+      return .error s!"expected ≥ 1 accepted tactic plan, got 0 (skipped={repr tacRep.skipped})\n{tacOutStr}"
+    let some tacPlan := tacRep.accepted.head?
+      | return .error "missing tactic plan"
+    if tacPlan.kind != .sharedTacticLemma then
+      return .error s!"expected .sharedTacticLemma plan kind, got {repr tacPlan.kind}"
+    if AspergillusV2.Temper.Hoist.hasTrailingNumericSuffix tacPlan.helperName.raw then
+      return .error s!"tactic helper name has forbidden numeric suffix: '{tacPlan.helperName.raw}'"
+    if !hasSub tacOutStr s!"private theorem {tacPlan.helperName.raw}" then
+      return .error s!"missing extracted shared private theorem:\n{tacOutStr}"
+    if !(tacRep.afterCstNodes.val < tacRep.beforeCstNodes.val) ||
+        !(tacRep.afterBytes.val < tacRep.beforeBytes.val) then
+      return .error s!"expected strict tactic shrink, got cst {tacRep.beforeCstNodes.val}->{tacRep.afterCstNodes.val}, bytes {tacRep.beforeBytes.val}->{tacRep.afterBytes.val}"
+    let tacElab ← AspergillusV2Shell.TemperOps.elaborateCandidate env tacFile tacOut {} 200000 false
+    if !tacElab.isAccepted then
+      return .error s!"contracted tactic output failed elab/replay: {repr tacElab.errors} replay={repr tacElab.replay}\n{tacOutStr}"
+    let (_, tacAfterT) ← match ← countClones tacFile tacOut 12 24 with
+      | .ok p => pure p
+      | .error e => return .error e
+    if tacAfterT != 0 then
+      return .error s!"expected 0 tacticClone groups after contraction, got {tacAfterT}\n{tacOutStr}"
+    -- Fixpoint idempotence on tactic blocks.
+    let (tacIdem, tacIdemRep) ←
+      match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass env tacFile tacOut {} [] with
+      | .ok r => pure r
+      | .error e => return .error s!"tactic idempotence run failed: {e}"
+    if tacIdem != tacOut || !tacIdemRep.accepted.isEmpty then
+      return .error s!"tactic contraction not idempotent (accepted={tacIdemRep.accepted.length})"
+    -- Collision refusal on tactic blocks.
+    let (tacColOut, tacColRep) ←
+      match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass env tacFile tacBytes {} [tacPlan.helperName.raw] with
+      | .ok r => pure r
+      | .error e => return .error s!"tactic collision run failed: {e}"
+    if !tacColRep.accepted.isEmpty || tacColOut != tacBytes then
+      return .error s!"tactic collision did not skip cleanly:\n{String.fromUTF8? tacColOut.raw}"
+    if !tacColRep.skipped.any (fun r => r == .collision) then
+      return .error s!"expected .collision in tactic skipped, got {repr tacColRep.skipped}"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runTemperStitchHoistE2E (searchPathMutex : Std.Mutex Unit)
     (scratch : System.FilePath) : IO (Except String Unit) := do
   let nonce ← IO.monoNanosNow
@@ -6598,6 +6769,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperLocalE2E ops searchPathMutex scratch),
     ("temper-hoist / Channel A stem hoisting, @[simp] lemma, strict DAG+CST shrink, collision skip, determinism & idempotence",
       runTemperHoistE2E searchPathMutex scratch),
+    ("temper-cst-contract / fixtureBuilder private def & tacticBlock private theorem contraction, replay, collision skip & idempotence",
+      runTemperCstContractE2E searchPathMutex scratch),
     ("temper-stitch-hoist / Engine 3 Stitch-only subexpression hoisting, @[simp] lemma, strict DAG+CST shrink & idempotence",
       runTemperStitchHoistE2E searchPathMutex scratch),
     ("temper-ns-hoist-rca / namespaced match & dependent-if .parse hoisting, open scope probe, resilient @[simp] lemma & multi-cluster batch",
