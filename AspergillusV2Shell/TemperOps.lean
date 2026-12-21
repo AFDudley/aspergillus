@@ -220,11 +220,15 @@ def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : Source
       []
   let postEnv := st.commandState.env
   -- Fast path: `processCommands` inserts newly elaborated constants into `map₂`, leaving the
-  -- imported `map₁` untouched. Avoid scanning 100k+ imported constants on every probe.
+  -- imported `map₁` untouched. Handles both fresh `importModules` (`map₂ = ∅`) and chained
+  -- `postEnv_A.setMainModule B` (`map₂ = A`) in O(|new|) without scanning 100k+ imported constants.
   let newConsts : Std.HashMap Lean.Name Lean.ConstantInfo :=
-    if baseEnv.constants.map₂.isEmpty && postEnv.constants.map₁.size == baseEnv.constants.map₁.size then
-      postEnv.constants.map₂.foldl (init := {}) fun acc nm ci =>
-        if baseEnv.constants.map₁.contains nm then acc else acc.insert nm ci
+    if postEnv.constants.map₁.size == baseEnv.constants.map₁.size then
+      if baseEnv.constants.map₂.isEmpty then
+        postEnv.constants.map₂.foldl (init := {}) fun acc nm ci =>
+          if baseEnv.constants.map₁.contains nm then acc else acc.insert nm ci
+      else
+        collectMap2Delta baseEnv.constants.map₂ postEnv.constants.map₂
     else
       collectNewConstants (envConstMap baseEnv) (envConstMap postEnv)
   -- Replay all newly introduced constants independently through the Lean kernel.

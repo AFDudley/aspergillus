@@ -1,3 +1,4 @@
+import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
 
 /-!
@@ -12,6 +13,7 @@ import AspergillusV2.Types.Values
 
 namespace AspergillusV2.Cli
 
+open AspergillusV2.Types
 open AspergillusV2.Types.Values
 
 /-- Closed output rendering mode. -/
@@ -50,11 +52,21 @@ inductive TemperMode where
   | apply
   deriving Repr, BEq, DecidableEq
 
-/-- Optional single-module target for `temper`. -/
+/-- Optional single-module or comma-separated batch target for `temper`. -/
 inductive ModuleSelection where
   | allModules
   | single (moduleName : NonEmptyText)
+  | batch  (moduleNames : NonEmpty NonEmptyText)
   deriving Repr, BEq, DecidableEq
+
+namespace ModuleSelection
+
+def toList : ModuleSelection → List NonEmptyText
+  | .allModules => []
+  | .single m   => [m]
+  | .batch ms   => ms.toList
+
+end ModuleSelection
 
 /-- Whether mutating `temper` runs the final repo-wide `lake build` and `Certificate` check. -/
 inductive RebuildPolicy where
@@ -99,7 +111,7 @@ def token : TemperFlag → String
 
 def description : TemperFlag → String
   | .check     => "Read-only audit over Dedupe, contraction candidates, and Certificate (exit 1 if findings exist)"
-  | .module    => "Run temper on a single named module (isolated worker / targeted pass)"
+  | .module    => "Run temper on a single module or comma-separated batch (isolated worker / targeted pass)"
   | .noRebuild => "Skip repo-wide lake build and Certificate reload (used by parent-orchestrated workers)"
 
 end TemperFlag
@@ -232,7 +244,7 @@ def render : CliParseError → String
   | .unknownToken t          => s!"unrecognized argument '{t.raw}'"
   | .unexpectedExtraArgs t   => s!"unexpected extra argument '{t.raw}'"
   | .emptyRepoPath           => "repository path must not be empty"
-  | .missingModuleName       => "flag '--module' requires a non-empty module name"
+  | .missingModuleName       => "flag '--module' requires a non-empty module name or comma-separated batch"
   | .emptyToken              => "empty argument"
 
 end CliParseError
@@ -261,7 +273,16 @@ def parseCheckTail (mode : OutputMode) (repo : RepoSelection) :
         | .ok p    => parseCheckTail mode (.explicit p) rest
         | .error _ => .error .emptyRepoPath
 
-/-- Arguments after `temper`: optional `--check`, `--module <Name>`, `--no-rebuild`,
+/-- Parse a `--module` value into `.single m` or `.batch ms`, rejecting empty names or segments. -/
+def parseModuleSelection (raw : String) : Except CliParseError ModuleSelection :=
+  let parts := raw.splitOn ","
+  match parts.mapM (fun s => NonEmptyText.parse s.trimAscii.toString) with
+  | .error _      => .error .missingModuleName
+  | .ok []        => .error .missingModuleName
+  | .ok [m]       => .ok (.single m)
+  | .ok (m :: ms) => .ok (.batch ⟨m, ms⟩)
+
+/-- Arguments after `temper`: optional `--check`, `--module <Name[,Name...]>`, `--no-rebuild`,
     `--json` anywhere, at most one repository path. -/
 def parseTemperTail (mode : OutputMode) (tMode : TemperMode)
     (modSel : ModuleSelection) (rebuild : RebuildPolicy) (repo : RepoSelection) :
@@ -277,9 +298,9 @@ def parseTemperTail (mode : OutputMode) (tMode : TemperMode)
         match rest with
         | [] => .error .missingModuleName
         | m :: rest' =>
-          match NonEmptyText.parse m with
-          | .ok mne => parseTemperTail mode tMode (.single mne) rebuild repo rest'
-          | .error _ => .error .missingModuleName
+          match parseModuleSelection m with
+          | .ok ms => parseTemperTail mode tMode ms rebuild repo rest'
+          | .error e => .error e
       | none =>
         match repo with
         | .explicit _ => .error (refuseWith .unexpectedExtraArgs a)

@@ -544,7 +544,7 @@ decreasing_by
 /-- Structurally collect only targeted `have`/`let` anchors inside `cmd`: those binding an
     explicit identifier unused elsewhere in `cmd` (skipping commands that use implicit-hypothesis
     tactics where deleting a live `have` would trigger expensive broken-proof elaboration). -/
-private def collectTargetedNestedAnchors (src : SourceBytes) (cmd : Lean.Syntax)
+def collectTargetedNestedAnchors (src : SourceBytes) (cmd : Lean.Syntax)
     (_modifiedSpans : List ByteSpan) (stx : Lean.Syntax) : List SubtreeAnchor :=
   match stx with
   | .node _ kind args =>
@@ -568,14 +568,66 @@ decreasing_by
   simp_wf
   omega
 
+/-- Collect orphaned explicit `have`/`let` anchors inside a single parsed command `cmd`,
+    skipping commands that invoke implicit-hypothesis tactics (`omega`, `grind`, `simp_all`,
+    `aesop`, `assumption`, `contradiction`, `trivial`). -/
+def harvestOrphanedHaveLetAnchorsInCmd (src : SourceBytes) (cmd : Lean.Syntax) :
+    List SubtreeAnchor :=
+  if usesImplicitHypTactic cmd then []
+  else dedupAnchorsBySpan (collectTargetedNestedAnchors src cmd [] cmd)
+
+/-- Harvest strictly shrinking deletion `SpanEdit`s ONLY for orphaned explicit `have`/`let`
+    bindings inside a single parsed command (zero parsing, zero elaboration). -/
+def harvestHaveLetEditsInCmd (cmdSrc : SourceBytes) (cmd : Lean.Syntax) : List SpanEdit :=
+  match String.fromUTF8? cmdSrc.raw with
+  | none => []
+  | some s =>
+    if (s.splitOn "have ").length ≤ 1 && (s.splitOn "let ").length ≤ 1 then []
+    else
+      let anchors := harvestOrphanedHaveLetAnchorsInCmd cmdSrc cmd
+      let edits := anchors.filterMap fun anchor =>
+        if hPos : 0 < anchor.span.len then some (SpanEdit.delete anchor hPos) else none
+      sortCandidatesDescending edits
+
+/-- Apply a list of disjoint `SpanEdit` deletions in a single `DisjointPatches` pass without
+    invoking any elaboration oracle. Returns `none` if patches overlap or do not shrink. -/
+def applyBatchDeleteEditsUnchecked (curSrc : SourceBytes) (edits : List SpanEdit) :
+    Option SourceBytes :=
+  if edits.isEmpty then none
+  else
+    let patches : List RawSpanPatch := edits.map fun e =>
+      { anchor := e.anchor, replacement := SourceBytes.empty }
+    match DisjointPatches.fromList patches with
+    | .error _ => none
+    | .ok dp =>
+      match applyDisjointPatchesSourceChecked curSrc dp with
+      | .error _ => none
+      | .ok batchSrc =>
+        if batchSrc.size < curSrc.size then some batchSrc else none
+
+/-- Build a command-replacement `RawSpanPatch` anchored to `[lineStart, rawEnd)` inside a file
+    of size `totalBytes ≤ maxFileBytes`. -/
+def mkCmdReplacePatch? (totalBytes lineStart rawEnd : Nat) (fileValid : totalBytes ≤ maxFileBytes)
+    (replacement : SourceBytes) : Option RawSpanPatch :=
+  if hB : lineStart ≤ rawEnd ∧ rawEnd ≤ totalBytes then
+    let hEndMax : rawEnd ≤ maxFileBytes := Nat.le_trans hB.2 fileValid
+    let hStartMax : lineStart ≤ maxFileBytes := Nat.le_trans hB.1 hEndMax
+    let span := ByteSpan.ofProof
+      (ByteOffset.ofProof lineStart hStartMax)
+      (ByteOffset.ofProof rawEnd hEndMax) hB.1
+    some { anchor := { nodeKind := NonEmptyText.ofLiteral "command", span := span }
+           replacement := replacement }
+  else none
+
 /-- Targeted pure command-harvesting loop: emits ONLY
     (a) top-level `private` declarations whose name is in `deadPrivateNames`, and
-    (b) nested `have`/`let` statements inside `modifiedSpans` or whose explicit bound identifier
-        is unused elsewhere in the enclosing command.
+    (b) (when `includeNested = true`) nested `have`/`let` statements whose explicit bound
+        identifier is unused elsewhere in the enclosing command.
     Live public declarations and referenced private declarations are NEVER harvested. -/
 def harvestTargetedAnchorsPure (env : Lean.Environment) (inputCtx : Lean.Parser.InputContext)
     (src : SourceBytes) (initSt : Lean.Parser.ModuleParserState)
-    (deadPrivateNames : Std.HashSet String) (modifiedSpans : List ByteSpan) :
+    (deadPrivateNames : Std.HashSet String) (modifiedSpans : List ByteSpan)
+    (includeNested : Bool := true) :
     List SubtreeAnchor :=
   let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
   let totalBytes := src.raw.size
@@ -614,7 +666,7 @@ def harvestTargetedAnchorsPure (env : Lean.Environment) (inputCtx : Lean.Parser.
                 | none => []
               else []
             let nested :=
-              if usesImplicitHypTactic cmd then []
+              if !includeNested || usesImplicitHypTactic cmd then []
               else collectTargetedNestedAnchors src cmd modifiedSpans cmd
             top ++ nested
         let acc' := harvested.reverse ++ acc
@@ -1294,8 +1346,149 @@ def selectTemperTargetModules (snap : BuildGraphSnapshot) (checkedModules : List
       testLibName? != some l.name.raw && shellLibName? != some l.name.raw).flatMap (·.modules)
   if pureMods.isEmpty then checkedModules else pureMods
 
-/-- Deterministic bounded worker pool size for parallel isolated `temper` workers. -/
-def maxParallelTemperWorkers : Nat := 8
+/-- Deterministic bounded worker pool size for parallel isolated `temper` batch workers
+    (`4` batch workers × `4` intra-file probe threads = `16` bounded active threads). -/
+def maxParallelTemperWorkers : Nat := 4
+
+/-- Deterministic bounded thread pool size for intra-file parallel command probing. -/
+def maxIntraFileProbeThreads : Nat := 4
+
+/-- Canonical string key for a normalized import tuple. -/
+private def importTupleKey (k : List (Lean.Name × Bool)) : String :=
+  String.intercalate "\x00" (k.map fun (n, all) => if all then s!"+{n}" else s!"-{n}")
+
+/-- Remove the first occurrence of `target` from a normalized import list. -/
+private def dropFirstImport (target : String) (xs : List (Lean.Name × Bool)) :
+    Option (List (Lean.Name × Bool)) :=
+  match xs with
+  | [] => none
+  | (nm, all) :: rest =>
+    if nm.toString == target then some rest
+    else (dropFirstImport target rest).map ((nm, all) :: ·)
+
+/-- True iff `candMod`'s normalized import tuple equals `parentMod`'s tuple union `{parentMod}`
+    and `parentMod` is a direct local dependency of `candMod`. -/
+def isLinearImportChild
+    (importKeys : Std.HashMap String (List (Lean.Name × Bool)))
+    (localDeps : Std.HashMap String (List String))
+    (parentMod : String) (candMod : String) : Bool :=
+  let cDeps := match localDeps[candMod]? with | some ds => ds | none => []
+  if !cDeps.contains parentMod then false
+  else
+    let pKey := match importKeys[parentMod]? with | some k => k | none => []
+    let cKey := match importKeys[candMod]? with | some k => k | none => []
+    match dropFirstImport parentMod cKey with
+    | some stripped => stripped == pKey
+    | none          => false
+
+private def chainCandidateReady
+    (importKeys : Std.HashMap String (List (Lean.Name × Bool)))
+    (localDeps : Std.HashMap String (List String))
+    (emitted : Std.HashSet String)
+    (tailMod : String) (candMod : String) : Bool :=
+  isLinearImportChild importKeys localDeps tailMod candMod &&
+    let cDeps := match localDeps[candMod]? with | some ds => ds | none => []
+    cDeps.all fun d => d == tailMod || emitted.contains d
+
+/-- Greedily extend a linear topological chain `A → B → ...` by up to `remCap` modules. -/
+private def extendLinearChain
+    (importKeys : Std.HashMap String (List (Lean.Name × Bool)))
+    (localDeps : Std.HashMap String (List String))
+    (tailMod : String) (emitted : Std.HashSet String)
+    (remCap : Nat) (pool : List String) : List String × List String :=
+  match remCap with
+  | 0 => ([], pool)
+  | cap + 1 =>
+    match pool.find? (chainCandidateReady importKeys localDeps emitted tailMod) with
+    | none => ([], pool)
+    | some nxt =>
+      let pool' := pool.filter (· != nxt)
+      let (more, rest) := extendLinearChain importKeys localDeps nxt (emitted.insert nxt) cap pool'
+      (nxt :: more, rest)
+
+private theorem extendLinearChain_rest_length_le
+    (importKeys : Std.HashMap String (List (Lean.Name × Bool)))
+    (localDeps : Std.HashMap String (List String))
+    (tailMod : String) (emitted : Std.HashSet String)
+    (remCap : Nat) (pool : List String) :
+    (extendLinearChain importKeys localDeps tailMod emitted remCap pool).2.length ≤ pool.length := by
+  induction remCap generalizing tailMod emitted pool with
+  | zero => exact Nat.le_refl _
+  | succ cap ih =>
+    unfold extendLinearChain
+    cases hf : pool.find? (chainCandidateReady importKeys localDeps emitted tailMod) with
+    | none => exact Nat.le_refl _
+    | some nxt =>
+      dsimp only
+      exact Nat.le_trans (ih nxt (emitted.insert nxt) (pool.filter (· != nxt)))
+        (List.length_filter_le _ _)
+
+/-- Chunk `xs` into consecutive sublists of size at most `maxChunk` (clamped to `≥ 1`). -/
+private def chunkBounded (maxChunk : Nat) (xs : List String) : List (List String) :=
+  let rec go (cap : Nat) (rem : List String) (acc : List (List String)) : List (List String) :=
+    match cap, rem with
+    | _, [] => acc.reverse
+    | 0, h :: t => go 0 t ([h] :: acc)
+    | k + 1, h :: t => go (k + 1) (t.drop k) ((h :: t.take k) :: acc)
+  termination_by rem.length
+  decreasing_by
+    · simp
+    · simp only [List.length_drop, List.length_cons]
+      omega
+  go maxChunk xs []
+
+/-- Plan deterministic shared-`.olean`-base module batches for `temper`:
+    1. **Exact-import-tuple grouping:** Modules in `orderedMods` sharing the exact same
+       normalized import tuple (`importKeys`) are grouped into batches of up to `maxBatchSize`
+       so one worker calls `importModules (loadExts := true)` once and reuses the immutable
+       `baseEnv`.
+    2. **Linear topological chaining:** Remaining singleton modules are chained `A → B → ...`
+       (up to `maxBatchSize`) whenever `imports(B) = imports(A) ∪ {A}` so the worker passes
+       `postEnv_A.setMainModule B` directly into `B` without calling `importModules` again. -/
+def planSharedBaseBatches (orderedMods : List String)
+    (importKeys : Std.HashMap String (List (Lean.Name × Bool)))
+    (localDeps : Std.HashMap String (List String))
+    (maxBatchSize : Nat := 6) : List (List String) :=
+  let cap := Nat.max 1 maxBatchSize
+  let deduped := dedupList orderedMods
+  let keyOf (m : String) : String :=
+    importTupleKey (match importKeys[m]? with | some k => k | none => [])
+  let (groupKeysRev, groupMap) :=
+    deduped.foldl (init := (([] : List String), ({} : Std.HashMap String (List String))))
+      fun (keys, mp) m =>
+        let k := keyOf m
+        match mp[k]? with
+        | some ms => (keys, mp.insert k (m :: ms))
+        | none    => (k :: keys, mp.insert k [m])
+  let (siblingBatchesRev, singletonsRev) :=
+    groupKeysRev.reverse.foldl (init := (([] : List (List String)), ([] : List String)))
+      fun (batches, singles) k =>
+        let ms := match groupMap[k]? with | some xs => xs.reverse | none => []
+        match ms with
+        | []  => (batches, singles)
+        | [s] => (batches, s :: singles)
+        | _   =>
+          let chunks := chunkBounded cap ms
+          (chunks.reverse ++ batches, singles)
+  let singletonSet : Std.HashSet String :=
+    singletonsRev.foldl (init := {}) fun s m => s.insert m
+  let singletonsOrdered := deduped.filter singletonSet.contains
+  let preEmitted : Std.HashSet String :=
+    deduped.foldl (init := {}) fun s m => if singletonSet.contains m then s else s.insert m
+  let rec chainGo (rem : List String) (emitted : Std.HashSet String)
+      (acc : List (List String)) : List (List String) :=
+    match rem with
+    | [] => acc.reverse
+    | head :: tail =>
+      let res := extendLinearChain importKeys localDeps head (emitted.insert head) (cap - 1) tail
+      let emitted' := res.1.foldl (init := emitted.insert head) fun s m => s.insert m
+      chainGo res.2 emitted' ((head :: res.1) :: acc)
+  termination_by rem.length
+  decreasing_by
+    have hle := extendLinearChain_rest_length_le importKeys localDeps head (emitted.insert head) (cap - 1) tail
+    simp only [List.length_cons]
+    omega
+  siblingBatchesRev.reverse ++ chainGo singletonsOrdered preEmitted []
 
 /-- Deterministic topological sort of `(moduleName, localImports)` entries (dependencies first,
     ties broken lexicographically). Terminates strictly on `rem.length` (zero fuel, zero `partial`). -/

@@ -5871,6 +5871,182 @@ private def runTemperCacheKeyE2E (scratch : System.FilePath) : IO (Except String
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperParSharedE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (searchPathMutex : Std.Mutex Unit)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  -- 1. Pure `planSharedBaseBatches` unit assertions:
+  --    (a) Exact-import siblings grouped and bounded by `maxBatchSize`.
+  let initKey : List (Lean.Name × Bool) := [(`Init, false)]
+  let chainBKey : List (Lean.Name × Bool) := [(`ChainA, false), (`Init, false)]
+  let chainCKey : List (Lean.Name × Bool) := [(`ChainA, false), (`ChainB, false), (`Init, false)]
+  let forkDKey : List (Lean.Name × Bool) := [(`ChainA, false), (`Extra, false), (`Init, false)]
+  let sibKeys : Std.HashMap String (List (Lean.Name × Bool)) :=
+    ({} : Std.HashMap String (List (Lean.Name × Bool)))
+      |>.insert "Leaf1" initKey
+      |>.insert "Leaf2" initKey
+      |>.insert "Leaf3" initKey
+      |>.insert "Leaf4" initKey
+  let sibBatches := AspergillusV2.ShellSupport.planSharedBaseBatches
+    ["Leaf1", "Leaf2", "Leaf3", "Leaf4"] sibKeys {} 3
+  if sibBatches != [["Leaf1", "Leaf2", "Leaf3"], ["Leaf4"]] then
+    return .error s!"exact-import sibling batching mismatch: {repr sibBatches}"
+  --    (b) Linear topological chaining `ChainA -> ChainB -> ChainC`, rejecting non-linear `ForkD`.
+  let chainKeys : Std.HashMap String (List (Lean.Name × Bool)) :=
+    ({} : Std.HashMap String (List (Lean.Name × Bool)))
+      |>.insert "ChainA" initKey
+      |>.insert "ChainB" chainBKey
+      |>.insert "ChainC" chainCKey
+      |>.insert "ForkD" forkDKey
+  let chainDeps : Std.HashMap String (List String) :=
+    ({} : Std.HashMap String (List String))
+      |>.insert "ChainA" []
+      |>.insert "ChainB" ["ChainA"]
+      |>.insert "ChainC" ["ChainA", "ChainB"]
+      |>.insert "ForkD" ["ChainA"]
+  let chainedAll := AspergillusV2.ShellSupport.planSharedBaseBatches
+    ["ChainA", "ChainB", "ChainC", "ForkD"] chainKeys chainDeps 6
+  if chainedAll != [["ChainA", "ChainB", "ChainC"], ["ForkD"]] then
+    return .error s!"linear chain batching mismatch: {repr chainedAll}"
+  let chainedCap2 := AspergillusV2.ShellSupport.planSharedBaseBatches
+    ["ChainA", "ChainB", "ChainC", "ForkD"] chainKeys chainDeps 2
+  if chainedCap2 != [["ChainA", "ChainB"], ["ChainC"], ["ForkD"]] then
+    return .error s!"bounded linear chain batching mismatch: {repr chainedCap2}"
+
+  -- 2. CLI `--module` batch parsing assertions:
+  match AspergillusV2.Cli.parseArgs ["temper", "--module", "ModA,ModB", "."] with
+  | .ok ⟨_, .temper .apply (.batch ms) .rebuildAndVerify _⟩ =>
+    if ms.toList.map (·.raw) != ["ModA", "ModB"] then
+      return .error s!"unexpected --module batch list: {repr ms}"
+  | other => return .error s!"expected --module ModA,ModB batch parse, got {repr other}"
+  match AspergillusV2.Cli.parseArgs ["temper", "--module", "ModA", "."] with
+  | .ok ⟨_, .temper .apply (.single m) .rebuildAndVerify _⟩ =>
+    if m.raw != "ModA" then
+      return .error s!"unexpected --module single name: {m.raw}"
+  | other => return .error s!"expected --module ModA single parse, got {repr other}"
+  for bad in ["", "ModA,,ModB", ",ModA", "ModA,"] do
+    match AspergillusV2.Cli.parseArgs ["temper", "--module", bad, "."] with
+    | .error .missingModuleName => pure ()
+    | other => return .error s!"expected missingModuleName for '--module {bad}', got {repr other}"
+
+  -- 3. Intra-file parallel command probing determinism (4 threads vs 1 thread, repeat runs):
+  let env ←
+    searchPathMutex.atomically fun _ => do
+      let sp ← Lean.searchPathRef.get
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `Init }] with
+      | .ok e => pure e
+      | .error e => throw (IO.userError s!"preloadEnvWithParsers failed: {e}")
+  let multiBloatedStr :=
+    "private def deadParHelper (x : Nat) : Nat := x + 42\n\n" ++
+    "theorem parBloat1 (a b : Nat) : (a + 0) + b = b + a := by\n" ++
+    "  have h1 : a + 0 = a := Nat.add_zero a\n" ++
+    "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
+    "  rw [h1]\n" ++
+    "  exact h2\n\n" ++
+    "theorem parBloat2 (a : Nat) : a + 0 + 0 = a := by\n" ++
+    "  have h1 : a + 0 = a := Nat.add_zero a\n" ++
+    "  have h2 : a + 0 + 0 = a + 0 := Nat.add_zero (a + 0)\n" ++
+    "  rw [h2]\n" ++
+    "  exact h1\n\n" ++
+    "theorem parBloat3 (a b : Nat) : (0 + a) + b = b + a := by\n" ++
+    "  have h1 : 0 + a = a := Nat.zero_add a\n" ++
+    "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
+    "  rw [h1]\n" ++
+    "  exact h2\n\n" ++
+    "theorem parBloat4 (a b : Nat) : a + (b + 0) = b + a := by\n" ++
+    "  have h1 : b + 0 = b := Nat.add_zero b\n" ++
+    "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
+    "  rw [h1]\n" ++
+    "  exact h2\n"
+  let multiBytes ←
+    match AspergillusV2.Types.Values.SourceBytes.parse multiBloatedStr.toUTF8 with
+    | .ok sb => pure sb
+    | .error e => return .error e
+  let runPar1 ←
+    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
+        env "ParBloated.lean" multiBytes 200000 true {} {} true 4 with
+    | .ok r => pure r
+    | .error e => return .error s!"parallel shrink #1 failed: {e}"
+  let runPar2 ←
+    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
+        env "ParBloated.lean" multiBytes 200000 true {} {} true 4 with
+    | .ok r => pure r
+    | .error e => return .error s!"parallel shrink #2 failed: {e}"
+  let runSeq ←
+    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
+        env "ParBloated.lean" multiBytes 200000 true {} {} true 1 with
+    | .ok r => pure r
+    | .error e => return .error s!"sequential shrink failed: {e}"
+  if runPar1.afterSource.raw != runPar2.afterSource.raw then
+    return .error "intra-file parallel shrink is not byte-identical across repeated runs"
+  if runPar1.afterSource.raw != runSeq.afterSource.raw then
+    return .error "intra-file parallel shrink (4 threads) differs from sequential (1 thread)"
+  if runPar1.accepted.isEmpty || runPar1.afterMetrics.cstNodes.val ≥ runPar1.beforeMetrics.cstNodes.val then
+    return .error s!"expected parallel shrink to reduce CST nodes: accepted={runPar1.accepted.length}, before={runPar1.beforeMetrics.cstNodes.val}, after={runPar1.afterMetrics.cstNodes.val}"
+  let some parOutStr := String.fromUTF8? runPar1.afterSource.raw
+    | return .error "parallel shrink output is not valid UTF-8"
+  if hasSub parOutStr "deadParHelper" then
+    return .error s!"expected deadParHelper deleted in parallel shrink:\n{parOutStr}"
+  let runIdemp ←
+    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
+        env "ParBloated.lean" runPar1.afterSource 200000 true {} {} true 4 with
+    | .ok r => pure r
+    | .error e => return .error s!"parallel shrink idempotence failed: {e}"
+  if !runIdemp.accepted.isEmpty || runIdemp.afterSource.raw != runPar1.afterSource.raw then
+    return .error "parallel shrink is not idempotent"
+
+  -- 4. Multi-module `--module FixtureDomain,FixtureInspect` batch E2E (linear chain A -> B):
+  let dir := scratch / "temper-par-shared-batch"
+  try
+    freshCopy template dir
+    applyEdit dir (.append domainFile (
+      "\nprivate def unusedBatchDomainHelper (c : FixtureDomain.Color) : FixtureDomain.Color := c.next\n"))
+    applyEdit dir (.append inspectFile (
+      "\nprivate def unusedBatchInspectHelper (c : FixtureDomain.Color) : FixtureDomain.Color := c.next\n" ++
+      "\ntheorem batchBloatedThm (a b : Nat) : (a + 0) + b = b + a := by\n" ++
+      "  have h1 : a + 0 = a := Nat.add_zero a\n" ++
+      "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
+      "  rw [h1]\n" ++
+      "  exact h2\n"))
+    let built ← runIn ops dir "lake" #["build"] lakeEnv
+    if built.exitCode != 0 then
+      return .error (failureText "temper-par-shared-batch fixture build failed" built)
+    let domPath := dir / domainFile
+    let inspPath := dir / inspectFile
+    let bRun1 ← ops.runCmd bin #["--json", "temper", "--module", "FixtureDomain,FixtureInspect", dir.toString] "." lakeEnv
+    if bRun1.exitCode != 0 then
+      return .error (failureText "temper batch run1 exited non-zero" bRun1)
+    match Json.parse bRun1.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from batch run1 ({e})\n{bRun1.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? Nat "contractionCandidates" with
+      | .ok true, .ok 0 => pure ()
+      | _, _ => return .error s!"unexpected batch run1 JSON: {bRun1.stdout}"
+    let afterDom1 ← IO.FS.readBinFile domPath
+    let afterInsp1 ← IO.FS.readBinFile inspPath
+    let some dStr := String.fromUTF8? afterDom1 | return .error "batch domain output not UTF-8"
+    let some iStr := String.fromUTF8? afterInsp1 | return .error "batch inspect output not UTF-8"
+    if hasSub dStr "unusedBatchDomainHelper" then
+      return .error s!"expected batch to delete unusedBatchDomainHelper:\n{dStr}"
+    if hasSub iStr "unusedBatchInspectHelper" then
+      return .error s!"expected batch to delete unusedBatchInspectHelper:\n{iStr}"
+    let chkOut ← ops.runCmd bin #["--json", "check", dir.toString] "." lakeEnv
+    if chkOut.exitCode != 0 then
+      return .error (failureText "post-batch check failed" chkOut)
+    let chkBatch ← ops.runCmd bin #["--json", "temper", "--check", "--module", "FixtureDomain,FixtureInspect", dir.toString] "." lakeEnv
+    if chkBatch.exitCode != 0 then
+      return .error (failureText "post-batch temper --check --module failed" chkBatch)
+    let bRun2 ← ops.runCmd bin #["--json", "temper", "--module", "FixtureDomain,FixtureInspect", dir.toString] "." lakeEnv
+    if bRun2.exitCode != 0 then
+      return .error (failureText "temper batch run2 exited non-zero" bRun2)
+    let afterDom2 ← IO.FS.readBinFile domPath
+    let afterInsp2 ← IO.FS.readBinFile inspPath
+    if afterDom2 != afterDom1 || afterInsp2 != afterInsp1 then
+      return .error "temper batch run2 was NOT byte-identical!"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -5961,7 +6137,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("temper-premise-bundle-auto / automatic Fca.buildTheoremPremiseContext -> Prop structure bundling, shrink pass, protected/term/callsite skip & fixpoint idempotence",
       runTemperPremiseBundleAutoE2E ops searchPathMutex scratch),
     ("temper-cache-key / pure SHA-256 NIST vectors, self/toolchain/.olean digests, injective framing, stamp hit & 1-byte invalidation",
-      runTemperCacheKeyE2E scratch)]
+      runTemperCacheKeyE2E scratch),
+    ("temper-par-shared / planSharedBaseBatches, --module A,B shared-base batch worker, intra-file parallel probe determinism & idempotence",
+      runTemperParSharedE2E ops bin template scratch searchPathMutex lakeEnv)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

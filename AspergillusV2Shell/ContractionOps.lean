@@ -139,6 +139,26 @@ def harvestCandidateEdits (filePath : System.FilePath) (src : SourceBytes) :
   harvestCandidateEditsWithEnv env filePath src
 
 /-- Harvest strictly shrinking deletion `SpanEdit`s ONLY for statically identified dead private
+    declarations (zero nested `have`/`let` scanning; returns `[]` immediately when
+    `deadPrivateNames` is empty). -/
+def harvestDeadPrivateEditsWithEnv (env : Lean.Environment) (fileName : String)
+    (deadPrivateNames : Std.HashSet String) (src : SourceBytes) :
+    IO (Except String (List SpanEdit)) := do
+  if deadPrivateNames.isEmpty then
+    return .ok []
+  let some srcStr := String.fromUTF8? src.raw
+    | return .error s!"file '{fileName}' is not valid UTF-8"
+  let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+  let (_, initSt, _) ←
+    match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
+    | .ok r => pure r
+    | .error e => return .error s!"Lean.Parser.parseHeader failed on '{fileName}': {e}"
+  let anchors := harvestTargetedAnchorsPure env inputCtx src initSt deadPrivateNames [] false
+  let edits := anchors.filterMap fun anchor =>
+    if hPos : 0 < anchor.span.len then some (SpanEdit.delete anchor hPos) else none
+  return .ok (sortCandidatesDescending edits)
+
+/-- Harvest strictly shrinking deletion `SpanEdit`s ONLY for statically identified dead private
     declarations and orphaned/modified `have`/`let` bindings (zero live declarations probed). -/
 def harvestTargetedCandidateEditsWithEnv (env : Lean.Environment) (fileName : String)
     (deadPrivateNames : Std.HashSet String) (modifiedSpans : List ByteSpan)
@@ -208,22 +228,12 @@ decreasing_by
 /-- Attempt to apply and verify a batch of disjoint `SpanEdit`s in a single `verify` call. -/
 private def tryBatchDeleteEdits (curSrc : SourceBytes) (verify : SourceBytes → IO Bool)
     (edits : List SpanEdit) : IO (Option SourceBytes) := do
-  if edits.isEmpty then
-    return none
-  let patches : List AspergillusV2.SyntaxPatch.RawSpanPatch := edits.map fun e =>
-    { anchor := e.anchor, replacement := SourceBytes.empty }
-  match AspergillusV2.SyntaxPatch.DisjointPatches.fromList patches with
-  | .error _ => return none
-  | .ok dp =>
-    match AspergillusV2.SyntaxPatch.applyDisjointPatchesSourceChecked curSrc dp with
-    | .error _ => return none
-    | .ok batchSrc =>
-      if batchSrc.size < curSrc.size then
-        match ← (verify batchSrc).toBaseIO with
-        | .ok true => return some batchSrc
-        | _ => return none
-      else
-        return none
+  match applyBatchDeleteEditsUnchecked curSrc edits with
+  | none => return none
+  | some batchSrc =>
+    match ← (verify batchSrc).toBaseIO with
+    | .ok true => return some batchSrc
+    | _ => return none
 
 /-- Deterministically contract a Lean source buffer in memory using `env` directly, probing ONLY
     statically dead private declarations and orphaned/modified `have`/`let` statements. Performs
