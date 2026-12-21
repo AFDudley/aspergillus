@@ -2,6 +2,7 @@ import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Values.BitSet
+import AspergillusV2.Types.Values.Digest
 import AspergillusV2.Types.Domain
 import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
@@ -18,6 +19,7 @@ import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2.Temper.BundleShrinkSupport
+import AspergillusV2.Temper.CacheKey
 import AspergillusV2.ExprCompression
 import AspergillusV2.Dedupe.AntiUnify
 import AspergillusV2.Dedupe.Stitch

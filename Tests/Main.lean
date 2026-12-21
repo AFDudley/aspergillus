@@ -1,6 +1,7 @@
 import Lean
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
+import AspergillusV2.Types.Values.Digest
 import AspergillusV2.Types.Domain
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.SyntaxPatch
@@ -17,10 +18,12 @@ import AspergillusV2.Temper.Hoist
 import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.ShrinkProof
+import AspergillusV2.Temper.CacheKey
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperLocalHoistOps
 import AspergillusV2Shell.TemperBundleShrinkOps
+import AspergillusV2Shell.TemperCacheOps
 import AspergillusV2Shell.CertificateOps
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.TestHarness
@@ -5703,6 +5706,171 @@ private def runTemperApplyBundleCliE2E (ops : HarnessOps) (bin template scratch 
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperCacheKeyE2E (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "temper-cache-key-e2e"
+  let repoDir := dir / "repo"
+  let oleanDir := dir / "oleans"
+  let cacheDir := AspergillusV2Shell.TemperCacheOps.temperCacheDir (dir / "build")
+  try
+    IO.FS.createDirAll repoDir
+    IO.FS.createDirAll oleanDir
+    -- 1. NIST FIPS 180-4 SHA-256 test vectors (0-byte, 3-byte, 56-byte 2-block boundary).
+    let dEmpty := AspergillusV2.Temper.CacheKey.sha256 ByteArray.empty
+    let expEmpty := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    if dEmpty.raw != expEmpty then
+      return .error s!"sha256(\"\") mismatch: got {dEmpty.raw}, expected {expEmpty}"
+    let dAbc := AspergillusV2.Temper.CacheKey.sha256 "abc".toUTF8
+    let expAbc := "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    if dAbc.raw != expAbc then
+      return .error s!"sha256(\"abc\") mismatch: got {dAbc.raw}, expected {expAbc}"
+    let msg56 := "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    let d56 := AspergillusV2.Temper.CacheKey.sha256 msg56.toUTF8
+    let exp56 := "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    if d56.raw != exp56 then
+      return .error s!"sha256(56-byte NIST vector) mismatch: got {d56.raw}, expected {exp56}"
+
+    -- 2. Self binary digest succeeds and is deterministic (plus cached IO.Ref variant).
+    let binDig1 ←
+      match ← AspergillusV2Shell.TemperCacheOps.computeSelfBinaryDigest with
+      | .ok d => pure d
+      | .error e => return .error s!"computeSelfBinaryDigest (1) failed: {e}"
+    let binDig2 ←
+      match ← AspergillusV2Shell.TemperCacheOps.computeSelfBinaryDigest with
+      | .ok d => pure d
+      | .error e => return .error s!"computeSelfBinaryDigest (2) failed: {e}"
+    if binDig1 != binDig2 then
+      return .error s!"computeSelfBinaryDigest non-deterministic: {binDig1.raw} vs {binDig2.raw}"
+    let ref ← IO.mkRef (none : Option ContentDigest)
+    let binDigC1 ←
+      match ← AspergillusV2Shell.TemperCacheOps.computeSelfBinaryDigestCached ref with
+      | .ok d => pure d
+      | .error e => return .error s!"computeSelfBinaryDigestCached (1) failed: {e}"
+    let binDigC2 ←
+      match ← AspergillusV2Shell.TemperCacheOps.computeSelfBinaryDigestCached ref with
+      | .ok d => pure d
+      | .error e => return .error s!"computeSelfBinaryDigestCached (2) failed: {e}"
+    if binDigC1 != binDig1 || binDigC2 != binDig1 then
+      return .error s!"computeSelfBinaryDigestCached mismatch: {binDigC1.raw} / {binDigC2.raw} vs {binDig1.raw}"
+
+    -- 3. Toolchain & upstream .olean digests.
+    IO.FS.writeFile (repoDir / "lean-toolchain") "leanprover/lean4:v4.35.0\n"
+    let tcDig1 ←
+      match ← AspergillusV2Shell.TemperCacheOps.computeLeanToolchainDigest repoDir with
+      | .ok d => pure d
+      | .error e => return .error s!"computeLeanToolchainDigest (1) failed: {e}"
+    let oleanA := oleanDir / "DepA.olean"
+    let oleanB := oleanDir / "DepB.olean"
+    IO.FS.writeBinFile oleanA "olean-a-bytes-v1".toUTF8
+    IO.FS.writeBinFile oleanB "olean-b-bytes-v1".toUTF8
+    let depsAB ← AspergillusV2Shell.TemperCacheOps.computeImportsOleanDigests [oleanDir]
+      #[{ module := `DepA }, { module := `DepB }]
+    let depsBA ← AspergillusV2Shell.TemperCacheOps.computeImportsOleanDigests [oleanDir]
+      #[{ module := `DepB }, { module := `DepA }]
+    if depsAB.length != 2 || depsBA != depsAB then
+      return .error s!"computeImportsOleanDigests order/count mismatch: {depsAB.length} vs {depsBA.length}"
+
+    -- 4. Module cache key recording, hit, permutation invariance, and single-byte invalidation.
+    let modSrcPath := repoDir / "Mod.lean"
+    IO.FS.writeFile modSrcPath "def hello : Nat := 1\n"
+    let srcDig1 ←
+      match ← AspergillusV2Shell.TemperCacheOps.hashFileBytes modSrcPath with
+      | .ok d => pure d
+      | .error e => return .error s!"hashFileBytes (Mod.lean) failed: {e}"
+    let protDig1 := AspergillusV2.Temper.CacheKey.sha256 "rootA\n".toUTF8
+    let rewDig1 := AspergillusV2.Temper.CacheKey.sha256 "rewA\n".toUTF8
+    let glossDig1 := AspergillusV2.Temper.CacheKey.sha256 "glossA\n".toUTF8
+    let baseInp : AspergillusV2.Temper.CacheKey.ModuleCacheInputs := {
+      aspergillusBinDigest     := binDig1
+      leanToolchainDigest      := tcDig1
+      depDigests               := depsAB
+      moduleSourceDigest       := srcDig1
+      protectedRootsDigest     := protDig1
+      rewrittenOrBloatedDigest := rewDig1
+      glossaryDigest           := glossDig1
+    }
+    let keyBase := AspergillusV2.Temper.CacheKey.computeModuleCacheKey baseInp
+    let keyRevDeps := AspergillusV2.Temper.CacheKey.computeModuleCacheKey
+      { baseInp with depDigests := depsAB.reverse }
+    if keyRevDeps != keyBase then
+      return .error s!"module cache key not invariant to depDigests ordering: {keyRevDeps.raw} vs {keyBase.raw}"
+    if ← AspergillusV2Shell.TemperCacheOps.isModuleFixpointCached cacheDir keyBase then
+      return .error "expected module cache miss before recording stamp"
+    AspergillusV2Shell.TemperCacheOps.recordModuleFixpointClean cacheDir keyBase
+    if !(← AspergillusV2Shell.TemperCacheOps.isModuleFixpointCached cacheDir keyBase) then
+      return .error "expected module cache hit immediately after recording stamp"
+
+    -- Mutate module source by 1 byte.
+    IO.FS.writeFile modSrcPath "def hello : Nat := 2\n"
+    let srcDig2 ←
+      match ← AspergillusV2Shell.TemperCacheOps.hashFileBytes modSrcPath with
+      | .ok d => pure d
+      | .error e => return .error s!"hashFileBytes (Mod.lean v2) failed: {e}"
+    let keyModSrc := AspergillusV2.Temper.CacheKey.computeModuleCacheKey
+      { baseInp with moduleSourceDigest := srcDig2 }
+    if keyModSrc == keyBase || (← AspergillusV2Shell.TemperCacheOps.isModuleFixpointCached cacheDir keyModSrc) then
+      return .error "1-byte module source mutation failed to invalidate module cache key"
+
+    -- Mutate upstream .olean by 1 byte.
+    IO.FS.writeBinFile oleanA "olean-a-bytes-v2".toUTF8
+    let depsMut ← AspergillusV2Shell.TemperCacheOps.computeImportsOleanDigests [oleanDir]
+      #[{ module := `DepA }, { module := `DepB }]
+    let keyModDep := AspergillusV2.Temper.CacheKey.computeModuleCacheKey
+      { baseInp with depDigests := depsMut }
+    if keyModDep == keyBase || (← AspergillusV2Shell.TemperCacheOps.isModuleFixpointCached cacheDir keyModDep) then
+      return .error "1-byte upstream .olean mutation failed to invalidate module cache key"
+
+    -- Mutate lean-toolchain by 1 byte.
+    IO.FS.writeFile (repoDir / "lean-toolchain") "leanprover/lean4:v4.35.1\n"
+    let tcDig2 ←
+      match ← AspergillusV2Shell.TemperCacheOps.computeLeanToolchainDigest repoDir with
+      | .ok d => pure d
+      | .error e => return .error s!"computeLeanToolchainDigest (2) failed: {e}"
+    let keyModTc := AspergillusV2.Temper.CacheKey.computeModuleCacheKey
+      { baseInp with leanToolchainDigest := tcDig2 }
+    if keyModTc == keyBase || (← AspergillusV2Shell.TemperCacheOps.isModuleFixpointCached cacheDir keyModTc) then
+      return .error "1-byte lean-toolchain mutation failed to invalidate module cache key"
+
+    -- Mutate protectedRoots, binary digest, rewrittenOrBloated, and glossary.
+    let keyModProt := AspergillusV2.Temper.CacheKey.computeModuleCacheKey
+      { baseInp with protectedRootsDigest := AspergillusV2.Temper.CacheKey.sha256 "rootB\n".toUTF8 }
+    let keyModBin := AspergillusV2.Temper.CacheKey.computeModuleCacheKey
+      { baseInp with aspergillusBinDigest := AspergillusV2.Temper.CacheKey.sha256 "other-bin".toUTF8 }
+    let keyModRew := AspergillusV2.Temper.CacheKey.computeModuleCacheKey
+      { baseInp with rewrittenOrBloatedDigest := AspergillusV2.Temper.CacheKey.sha256 "rewB\n".toUTF8 }
+    let keyModGloss := AspergillusV2.Temper.CacheKey.computeModuleCacheKey
+      { baseInp with glossaryDigest := AspergillusV2.Temper.CacheKey.sha256 "glossB\n".toUTF8 }
+    for (lbl, k) in [("protectedRoots", keyModProt), ("binaryDigest", keyModBin),
+                     ("rewrittenOrBloated", keyModRew), ("glossary", keyModGloss)] do
+      if k == keyBase || (← AspergillusV2Shell.TemperCacheOps.isModuleFixpointCached cacheDir k) then
+        return .error s!"mutating {lbl} failed to invalidate module cache key"
+
+    -- 5. Declaration cache key recording, hit, and mutation invalidation.
+    let declBase : AspergillusV2.Temper.CacheKey.DeclCacheInputs := {
+      moduleEnvDigest  := keyBase
+      declName         := NonEmptyText.ofLiteral "Mod.theoremA"
+      declSourceDigest := srcDig1
+      declRole         := .regular
+    }
+    let declKeyBase := AspergillusV2.Temper.CacheKey.computeDeclCacheKey declBase
+    if ← AspergillusV2Shell.TemperCacheOps.isDeclFixpointCached cacheDir declKeyBase then
+      return .error "expected decl cache miss before recording stamp"
+    AspergillusV2Shell.TemperCacheOps.recordDeclFixpointClean cacheDir declKeyBase
+    if !(← AspergillusV2Shell.TemperCacheOps.isDeclFixpointCached cacheDir declKeyBase) then
+      return .error "expected decl cache hit immediately after recording stamp"
+    for (lbl, k) in [
+        ("moduleEnvDigest", AspergillusV2.Temper.CacheKey.computeDeclCacheKey { declBase with moduleEnvDigest := keyModSrc }),
+        ("declName", AspergillusV2.Temper.CacheKey.computeDeclCacheKey { declBase with declName := NonEmptyText.ofLiteral "Mod.theoremB" }),
+        ("declSourceDigest", AspergillusV2.Temper.CacheKey.computeDeclCacheKey { declBase with declSourceDigest := srcDig2 }),
+        ("declRole.protectedDecl", AspergillusV2.Temper.CacheKey.computeDeclCacheKey { declBase with declRole := .protectedDecl }),
+        ("declRole.rewrittenOrBloated", AspergillusV2.Temper.CacheKey.computeDeclCacheKey { declBase with declRole := .rewrittenOrBloated })] do
+      if k == declKeyBase || (← AspergillusV2Shell.TemperCacheOps.isDeclFixpointCached cacheDir k) then
+        return .error s!"mutating {lbl} failed to invalidate decl cache key"
+    return .ok ()
+  catch e =>
+    return .error s!"IO error in runTemperCacheKeyE2E: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -5791,7 +5959,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("temper-bundle-auto / automatic Fca -> ConceptBundleSpec synthesis, extends rewrite, deriving, glossary, protected skip & fixpoint idempotence",
       runTemperBundleAutoE2E ops searchPathMutex scratch),
     ("temper-premise-bundle-auto / automatic Fca.buildTheoremPremiseContext -> Prop structure bundling, shrink pass, protected/term/callsite skip & fixpoint idempotence",
-      runTemperPremiseBundleAutoE2E ops searchPathMutex scratch)]
+      runTemperPremiseBundleAutoE2E ops searchPathMutex scratch),
+    ("temper-cache-key / pure SHA-256 NIST vectors, self/toolchain/.olean digests, injective framing, stamp hit & 1-byte invalidation",
+      runTemperCacheKeyE2E scratch)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

@@ -5,6 +5,7 @@ import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperLocalHoistOps
 import AspergillusV2Shell.TemperBundleShrinkOps
+import AspergillusV2Shell.TemperCacheOps
 import AspergillusV2Shell.CertificateOps
 import AspergillusV2Shell.Doctrine
 import AspergillusV2Shell.Trampoline
