@@ -5,6 +5,7 @@ import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.ProofQuality
 import AspergillusV2.Certificate
+import AspergillusV2.Dedupe
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
 
@@ -44,6 +45,7 @@ open AspergillusV2.KernelEnv
 open AspergillusV2.TypeDoctrine
 open AspergillusV2.ProofQuality
 open AspergillusV2.Certificate
+open AspergillusV2.Dedupe
 open AspergillusV2.SyntaxPatch
 open AspergillusV2.ShellSupport
 
@@ -198,6 +200,24 @@ structure AliasPlanResult where
   outcome         : AliasPlanOutcome
   patches         : DisjointPatches
   strippedTactics : List NoopTacticKind
+
+/-- Non-protected exact α-equal duplicate theorem scheduled for deletion and caller redirection. -/
+structure DupTheoremDeletion where
+  dupMember    : CloneMember
+  dupKernel    : Name
+  canonMember  : CloneMember
+  canonKernel  : Name
+  canonCallTxt : NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
+/-- Proof-carrying plan for deleting non-protected exact α-equal duplicate theorems while
+    preserving every `Certificate` `ProtectedRoot`. -/
+structure DupTheoremPlan where
+  protectedRoots      : List ProtectedRoot
+  deletions           : List DupTheoremDeletion
+  skippedProtected    : List Name
+  skippedIncompatible : FiniteCount
+  protectedPreserved  : ∀ r ∈ protectedRoots, ∀ d ∈ deletions, d.dupKernel ≠ r.name
 
 /-- Summary of a pure local rewrite planning run. -/
 structure LocalRewriteReport where
@@ -596,6 +616,209 @@ def planReexportDeletion
       patches            := dp
       protectedPreserved := hDelPres
     }
+
+/-! ### Section 3b: Exact Duplicate Theorem Statement Deduplication (`INV-TEMP-06`) -/
+
+/-- Resolve the kernel constant name of a theorem inside module `modName` from its `Dedupe`
+    user-facing name (`CloneMember.declName`). -/
+def findTheoremKernelName? (env : Environment) (modName : String) (userDeclName : String) :
+    Option Name :=
+  match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
+  | none => none
+  | some idx =>
+    if h : idx < env.header.moduleData.size then
+      let md := env.header.moduleData[idx]
+      (md.constNames.zip md.constants).findSome? fun (nm, ci) =>
+        match ci with
+        | .thmInfo _ =>
+          if (userName nm).toString == userDeclName then some nm else none
+        | _ => none
+    else none
+
+/-- True iff `nm` is protected by either `protectedRoots` or `protectedExtraNames`. -/
+def isProtectedTheoremName (protectedRoots : List ProtectedRoot) (protectedExtraNames : List Name)
+    (nm : Name) : Bool :=
+  isProtectedName protectedRoots nm ||
+  let u := userName nm
+  protectedExtraNames.any fun p => p == nm || p == u || userName p == u
+
+/-- Return all modules in `checkedModules` whose declarations mention `target` in their
+    elaborated type or value (excluding `target` itself). -/
+def findReferencingModules (env : Environment) (checkedModules : List NonEmptyText)
+    (target : Name) : List String :=
+  checkedModules.filterMap fun modNe =>
+    match env.header.moduleNames.findIdx? (fun mn => mn.toString == modNe.raw) with
+    | none => none
+    | some idx =>
+      if h : idx < env.header.moduleData.size then
+        let md := env.header.moduleData[idx]
+        let hits := (md.constNames.zip md.constants).any fun (nm, ci) =>
+          nm != target &&
+          (ci.type.getUsedConstants.contains target ||
+            match ci.value? with
+            | some v => v.getUsedConstants.contains target
+            | none   => false)
+        if hits then some modNe.raw else none
+      else none
+
+private theorem isProtectedTheoremName_false_not_root
+    (protectedRoots : List ProtectedRoot) (protectedExtraNames : List Name) (nm : Name)
+    (h : isProtectedTheoremName protectedRoots protectedExtraNames nm = false) :
+    ∀ r ∈ protectedRoots, nm ≠ r.name := by
+  unfold isProtectedTheoremName at h
+  have hLeft := (Bool.or_eq_false_iff.mp h).1
+  intro r hr heq
+  exact ((isProtectedName_false_iff protectedRoots nm).mp hLeft r hr).1 heq.symm
+
+/-- Resolved duplicate-theorem candidate entry `(member, kernelName, thmVal)`. -/
+private abbrev ResolvedThm := CloneMember × Name × TheoremVal
+
+private def renderCanonTheoremCall (canonKernel : Name) (sameModule : Bool) : NonEmptyText :=
+  let u := userName canonKernel
+  let s :=
+    if sameModule && isPrivateName canonKernel then
+      lastNameComponent u
+    else if u.getPrefix.isAnonymous then
+      u.toString
+    else
+      "_root_." ++ u.toString
+  NonEmptyText.ofOr "thm" s
+
+private def canRedirectThmTo
+    (transImportsOf : String → List String)
+    (sameModOrder : Std.HashMap String (List Name))
+    (dup canon : ResolvedThm) : Bool :=
+  let (dMem, dNm, dTv) := dup
+  let (cMem, cNm, cTv) := canon
+  if dNm == cNm then false
+  else if !(cTv.levelParams == dTv.levelParams && alphaEqExpr cTv.type dTv.type) then false
+  else if cMem.moduleName == dMem.moduleName then
+    match sameModOrder[dMem.moduleName.raw]? with
+    | none => false
+    | some ord =>
+      let cIdx? := ord.findIdx? (fun n => n == cNm || userName n == userName cNm)
+      let dIdx? := ord.findIdx? (fun n => n == dNm || userName n == userName dNm)
+      match cIdx?, dIdx? with
+      | some ci, some di => ci < di
+      | _, _             => false
+  else
+    !isPrivateName cNm &&
+    (transImportsOf dMem.moduleName.raw).contains cMem.moduleName.raw
+
+/-- Pick a canonical theorem to preserve for a non-protected duplicate `dup` from `allEntries`,
+    preferring protected non-private theorems, then non-private theorems, then protected
+    same-module theorems, and never picking an already-scheduled deletion. -/
+private def selectCanonForDup
+    (protectedRoots : List ProtectedRoot) (protectedExtraNames : List Name)
+    (transImportsOf : String → List String)
+    (sameModOrder : Std.HashMap String (List Name))
+    (scheduledDels : List Name)
+    (allEntries : List ResolvedThm)
+    (dup : ResolvedThm) : Option ResolvedThm :=
+  let compatible := allEntries.filter fun c =>
+    !scheduledDels.contains c.2.1 &&
+    canRedirectThmTo transImportsOf sameModOrder dup c
+  let tierOf (c : ResolvedThm) : Nat :=
+    let prot := isProtectedTheoremName protectedRoots protectedExtraNames c.2.1
+    let pub  := !isPrivateName c.2.1
+    if prot && pub then 0
+    else if pub then 1
+    else if prot then 2
+    else 3
+  let rankLe (a b : ResolvedThm) : Bool :=
+    let ta := tierOf a
+    let tb := tierOf b
+    if ta < tb then true
+    else if ta > tb then false
+    else
+      let aSame := a.1.moduleName == dup.1.moduleName
+      let bSame := b.1.moduleName == dup.1.moduleName
+      if aSame && !bSame then true
+      else if !aSame && bSame then false
+      else cloneMemberLe a.1 b.1
+  (compatible.mergeSort rankLe).head?
+
+/-- Plan deletions of non-protected exact α-equal duplicate theorems across `groups`:
+    - Never deletes any theorem in `protectedRoots` or `protectedExtraNames`.
+    - Requires exact `levelParams` equality and `alphaEqExpr` on elaborated types (fails closed on
+      Di Cosmo type-order permutations that would need argument reordering).
+    - Requires `T_canon` to be either earlier in the same module or non-`private` in a strictly
+      transitively imported module (via `transImportsOf`, supplied from `Hoist.transitiveImports`). -/
+def planDupTheoremDeletions
+    (env : Environment)
+    (groups : List ExactTheoremCloneGroup)
+    (protectedRoots : List ProtectedRoot)
+    (protectedExtraNames : List Name)
+    (transImportsOf : String → List String)
+    (sameModOrder : Std.HashMap String (List Name)) : DupTheoremPlan :=
+  let resolvedPerGroup : List (List ResolvedThm) :=
+    groups.map fun g =>
+      g.members.filterMap fun m =>
+        match findTheoremKernelName? env m.moduleName.raw m.declName.raw with
+        | none => none
+        | some kn =>
+          match env.find? kn with
+          | some (.thmInfo tv) => some (m, kn, tv)
+          | _                  => none
+  let rec goGroup (remaining : List ResolvedThm) (allEntries : List ResolvedThm)
+      (scheduledDels : List Name) :
+      { out : List DupTheoremDeletion × List Name × Nat //
+        ∀ r ∈ protectedRoots, ∀ d ∈ out.1, d.dupKernel ≠ r.name } :=
+    match remaining with
+    | [] => ⟨([], [], 0), by intro _ _ _ h; cases h⟩
+    | entry :: rest =>
+      let (dupMem, dupNm, _) := entry
+      if hProt : isProtectedTheoremName protectedRoots protectedExtraNames dupNm = true then
+        let ⟨(dels, skips, nIncomp), hPres⟩ := goGroup rest allEntries scheduledDels
+        ⟨(dels, dupNm :: skips, nIncomp), hPres⟩
+      else
+        have hFalse : isProtectedTheoremName protectedRoots protectedExtraNames dupNm = false := by
+          cases hb : isProtectedTheoremName protectedRoots protectedExtraNames dupNm with
+          | false => rfl
+          | true  => exact absurd hb hProt
+        have hNe : ∀ r ∈ protectedRoots, dupNm ≠ r.name :=
+          isProtectedTheoremName_false_not_root protectedRoots protectedExtraNames dupNm hFalse
+        match selectCanonForDup protectedRoots protectedExtraNames transImportsOf sameModOrder
+            scheduledDels allEntries entry with
+        | none =>
+          let ⟨(dels, skips, nIncomp), hPres⟩ := goGroup rest allEntries scheduledDels
+          ⟨(dels, skips, nIncomp + 1), hPres⟩
+        | some (canonMem, canonNm, _) =>
+          let sameMod := canonMem.moduleName == dupMem.moduleName
+          let del : DupTheoremDeletion := {
+            dupMember    := dupMem
+            dupKernel    := dupNm
+            canonMember  := canonMem
+            canonKernel  := canonNm
+            canonCallTxt := renderCanonTheoremCall canonNm sameMod
+          }
+          let ⟨(dels, skips, nIncomp), hPres⟩ :=
+            goGroup rest allEntries (dupNm :: scheduledDels)
+          ⟨(del :: dels, skips, nIncomp), by
+            intro r hr d hMem
+            rcases List.mem_cons.mp hMem with rfl | hTail
+            · exact hNe r hr
+            · exact hPres r hr d hTail⟩
+  let rec goAll (gs : List (List ResolvedThm)) (scheduledDels : List Name) :
+      { out : List DupTheoremDeletion × List Name × Nat //
+        ∀ r ∈ protectedRoots, ∀ d ∈ out.1, d.dupKernel ≠ r.name } :=
+    match gs with
+    | [] => ⟨([], [], 0), by intro _ _ _ h; cases h⟩
+    | g :: rest =>
+      let ⟨(d1, s1, n1), h1⟩ := goGroup g g scheduledDels
+      let nextSched := d1.map (·.dupKernel) ++ scheduledDels
+      let ⟨(d2, s2, n2), h2⟩ := goAll rest nextSched
+      ⟨(d1 ++ d2, s1 ++ s2, n1 + n2), by
+        intro r hr d hMem
+        cases List.mem_append.mp hMem with
+        | inl hm1 => exact h1 r hr d hm1
+        | inr hm2 => exact h2 r hr d hm2⟩
+  let ⟨(dels, skips, nIncomp), hPres⟩ := goAll resolvedPerGroup []
+  { protectedRoots      := protectedRoots
+    deletions           := dels
+    skippedProtected    := skips
+    skippedIncompatible := FiniteCount.saturate nIncomp
+    protectedPreserved  := hPres }
 
 /-! ### Section 4: Cleanup 2 — `aliasHypothesis` Elimination (Zero `Eq.ndrec` Adapters) -/
 
@@ -1243,6 +1466,14 @@ theorem reexportPlan_preserves_protected (plan : ReexportPlan)
     (c : ReexportCandidate) (hc : c ∈ plan.deleted) :
     c.wrapperName ≠ r.name :=
   plan.protectedPreserved r hr c hc
+
+/-- No protected root from `Certificate` is ever included in `DupTheoremPlan.deletions`.
+    Enforces: INV-TEMP-06 -/
+theorem dupTheoremPlan_preserves_protected (plan : DupTheoremPlan)
+    (r : ProtectedRoot) (hr : r ∈ plan.protectedRoots)
+    (d : DupTheoremDeletion) (hd : d ∈ plan.deletions) :
+    d.dupKernel ≠ r.name :=
+  plan.protectedPreserved r hr d hd
 
 /-- Every `ReexportPlan` carries pairwise non-overlapping sorted patches.
     Enforces: INV-TEMP-06 -/

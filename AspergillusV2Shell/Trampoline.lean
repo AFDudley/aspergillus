@@ -313,7 +313,85 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         rawEntries := (m.raw, localDeps) :: rawEntries
         metaMap := metaMap.insert m.raw (relPath, fp, imports, origBytes)
   let orderedNames := topoSortModuleNames rawEntries.reverse
-  let activeOrdered := orderedNames.filter activeMods.contains
+  -- Repo-level cross-module pass BEFORE per-module workers (only when `modSel == .allModules`).
+  let (curLoaded, curMetaMap, curDeadPrivMods, curHoistMods, curBundleMods, curBloatHotspots) ←
+    match modSel with
+    | .single _ =>
+      pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames)
+    | .allModules =>
+      let hasCrossWork :=
+        !dedupeRep.exactTheoremClones.isEmpty ||
+        !dedupeRep.exactDefClones.isEmpty ||
+        !dedupeRep.nearMissClusters.isEmpty ||
+        !dedupeRep.stitchAbstractions.isEmpty
+      if !hasCrossWork then
+        pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames)
+      else
+        let importDag : Std.HashMap String (List String) :=
+          rawEntries.foldl (init := {}) fun m (k, ds) => m.insert k ds
+        let crossWrites ←
+          AspergillusV2Shell.TemperLocalHoistOps.applyCrossModuleDedupeAndHoistPass
+            preLoaded.searchPath preLoaded.env preLoaded.disc.checkedModules
+            importDag metaMap roots protectedClosureNames dedupeRep
+        if crossWrites.isEmpty then
+          pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames)
+        else
+          let mut writeOk := true
+          for (fp, newBytes) in crossWrites do
+            match ← (IO.FS.writeBinFile fp newBytes).toBaseIO with
+            | .ok () => pure ()
+            | .error _ => writeOk := false
+          let mut verifiedLoaded? : Option LoadedRepoEnv := none
+          if writeOk then
+            match ← AspergillusV2Shell.ExternalTool.runTool .lake #["build"] .probeExitStatus (some repoRoot) with
+            | .ok (.exitedZero _ _) =>
+              match ← (loadRepoLeanEnv repoRoot preLoaded.disc).run with
+              | .ok postCross =>
+                let cv := verifyProtectedClosure preLoaded.env postCross.env preClosure
+                match cv with
+                | .unchangedExact | .entailedByBridge _ =>
+                  verifiedLoaded? := some postCross
+                | .refused _ => pure ()
+              | .error _ => pure ()
+            | _ => pure ()
+          match verifiedLoaded? with
+          | none =>
+            -- Roll back cross-module edits cleanly so per-module workers still proceed.
+            rollbackFileSnapshots snapshots
+            pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames)
+          | some postCross =>
+            -- Refresh per-module metadata & candidate sets against the verified post-cross-module env.
+            let mut updatedMeta := metaMap
+            for m in selectedMods do
+              match updatedMeta[m.raw]? with
+              | none => pure ()
+              | some (relPath, fp, imports, _) =>
+                match ← (IO.FS.readBinFile fp).toBaseIO with
+                | .ok newRaw => updatedMeta := updatedMeta.insert m.raw (relPath, fp, imports, newRaw)
+                | .error _   => pure ()
+            let newDead := findDeadPrivateDeclEntries postCross.env selectedMods postCross.disc.checkedModules
+            let newDeadMods : Std.HashSet String := newDead.foldl (fun s e => s.insert e.moduleName.raw) {}
+            let newHoistMods :=
+              AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules postCross.env selectedMods
+            let newBundleMods :=
+              AspergillusV2.Temper.Bundle.detectBundleCandidateModules postCross.env selectedMods protectedClosureNames
+            let newDedupe := analyzeDedupe postCross.env selectedMods
+            let newBloat : Std.HashSet String :=
+              newDedupe.proofBloatHotspots.foldl (init := {}) fun s h => s.insert h.declName.raw
+            pure (postCross, updatedMeta, newDeadMods, newHoistMods, newBundleMods, newBloat)
+  let mut activeMods2 : Std.HashSet String := {}
+  for m in selectedMods do
+    match curMetaMap[m.raw]? with
+    | none => pure ()
+    | some (_, _, _, curBytes) =>
+      match SourceBytes.parse curBytes with
+      | .error _ => pure ()
+      | .ok sb =>
+        if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
+            curLoaded.env m.raw sb curDeadPrivMods curHoistMods curBundleMods roots then
+          activeMods2 := activeMods2.insert m.raw
+  let _ := activeMods
+  let activeOrdered := orderedNames.filter activeMods2.contains
   -- Execute pass:
   -- - 0 active modules: zero `preloadEnvWithParsers` calls, zero worker spawns.
   -- - 1 active module (or explicit `--module`): single in-process pass (<= 1 compacted region).
@@ -321,17 +399,17 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   --   disjoint staging files under `<buildDir>/aspergillus-temper-stage/` so zero `.lean` files
   --   or `.trace` hashes are mutated concurrently, and 100% of compacted `.olean` memory is
   --   reclaimed by the OS on every worker exit.
-  let stageDir := workerStageDir preLoaded.disc.buildDir
+  let stageDir := workerStageDir curLoaded.disc.buildDir
   let mut pendingWrites : List (System.FilePath × ByteArray) := []
   match activeOrdered with
   | [] => pure ()
   | [singleMod] =>
-    match metaMap[singleMod]? with
+    match curMetaMap[singleMod]? with
     | none => pure ()
     | some (relPath, fp, imports, origBytes) =>
-      match ← temperSingleFilePass preLoaded.searchPath preLoaded.env roots protectedClosureNames
-          bloatHotspotNames glossaryText singleMod relPath imports
-          (hoistMods.contains singleMod) (bundleMods.contains singleMod) origBytes with
+      match ← temperSingleFilePass curLoaded.searchPath curLoaded.env roots protectedClosureNames
+          curBloatHotspots glossaryText singleMod relPath imports
+          (curHoistMods.contains singleMod) (curBundleMods.contains singleMod) origBytes with
       | .error e =>
         return .temperRefused (mkRefusal "temper: " e
           (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
@@ -397,10 +475,10 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
     | none =>
       for modName in manyMods do
-        match metaMap[modName]? with
+        match curMetaMap[modName]? with
         | none => pure ()
         | some (_, fp, _, origBytes) =>
-          let sf := workerStageFile preLoaded.disc.buildDir modName
+          let sf := workerStageFile curLoaded.disc.buildDir modName
           match ← (IO.FS.readBinFile sf).toBaseIO with
           | .error _ => pure ()
           | .ok afterBytes =>
@@ -415,23 +493,23 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     | [] => pure ()
     | (_, newBytes) :: _ =>
       let _ ← (IO.FS.createDirAll stageDir).toBaseIO
-      let sf := workerStageFile preLoaded.disc.buildDir modNe.raw
+      let sf := workerStageFile curLoaded.disc.buildDir modNe.raw
       match ← (IO.FS.writeBinFile sf newBytes).toBaseIO with
       | .ok () => pure ()
       | .error e =>
         return .temperRefused (mkRefusal "temper: " s!"failed writing worker stage '{sf}': {e}"
           (NonEmptyText.ofLiteral "check filesystem permissions and rerun"))
-    return .temperClean { TemperSummary.empty preLoaded.disc.snapshot.packageName with
+    return .temperClean { TemperSummary.empty curLoaded.disc.snapshot.packageName with
       protectedRoots := FiniteCount.saturate roots.length }
   | _, _ =>
     if pendingWrites.isEmpty then
       match rebuild with
       | .skipRebuild =>
-        return .temperClean { TemperSummary.empty preLoaded.disc.snapshot.packageName with
+        return .temperClean { TemperSummary.empty curLoaded.disc.snapshot.packageName with
           protectedRoots := FiniteCount.saturate roots.length }
       | .rebuildAndVerify =>
-        let certVerdict := verifyProtectedClosure preLoaded.env preLoaded.env preClosure
-        return ← buildTemperAuditEvent repoRoot preLoaded targetMods roots.length certVerdict
+        let certVerdict := verifyProtectedClosure preLoaded.env curLoaded.env preClosure
+        return ← buildTemperAuditEvent repoRoot curLoaded targetMods roots.length certVerdict
     -- Atomically write all modified buffers to disk, tracking `snapshots` for full rollback on error.
     for (fp, newBytes) in pendingWrites do
       match ← (IO.FS.writeBinFile fp newBytes).toBaseIO with

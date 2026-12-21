@@ -4982,6 +4982,255 @@ private def runTemperHoistE2E (searchPathMutex : Std.Mutex Unit)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperStitchHoistE2E (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dir := scratch / s!"temper-stitch-hoist-e2e-{nonce}"
+  IO.FS.createDirAll dir
+  try
+    let sysroot ← Lean.findSysroot
+    let env ← searchPathMutex.atomically do
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers
+          [sysroot / "lib" / "lean"] #[{ module := `Init }] with
+      | .ok e => pure e
+      | .error err => throw (IO.userError s!"preloadEnvWithParsers failed: {err}")
+    -- Differing top-level shapes (`100 + X` vs `X * 7`) ensure `AntiUnify` produces NO cluster
+    -- while Engine 3 `Stitch` uniquely detects the shared compound subexpression `X`.
+    let srcStr :=
+      "def pipeSpineAlpha (n : Nat) : Nat :=\n" ++
+      "  100 + (((n + 1) * 2 + (n + 3)) * 4 + (n + 5))\n\n" ++
+      "def pipeSpineBeta (n : Nat) : Nat :=\n" ++
+      "  (((n + 1) * 2 + (n + 3)) * 4 + (n + 5)) * 7\n"
+    let srcBytes ←
+      match SourceBytes.parse srcStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let modNm := NonEmptyText.ofLiteral "StitchHoistFixture"
+    let baseElab ← AspergillusV2Shell.TemperOps.elaborateCandidate env "StitchHoistFixture.lean" srcBytes {} 200000 false
+    if !baseElab.isAccepted then
+      return .error s!"baseline StitchHoistFixture elaboration failed: {repr baseElab.errors}"
+    let targets := AspergillusV2.Temper.Hoist.collectInMemoryDefTargets modNm baseElab
+    let auRep := AspergillusV2.Dedupe.analyzeNearMissClones targets
+    let stitchRep := AspergillusV2.Dedupe.Stitch.analyzeStitchAbstractions
+      (AspergillusV2.Temper.Hoist.collectStitchItemsFromTargets targets)
+    if stitchRep.abstractions.isEmpty then
+      return .error s!"expected non-empty Stitch abstractions, got 0 (auClusters={auRep.clusters.length})"
+    let protRoots : List AspergillusV2.Certificate.ProtectedRoot :=
+      [{ name := `pipeSpineAlpha, reason := .exportedTargetApi },
+       { name := `pipeSpineBeta, reason := .exportedTargetApi }]
+    let (out1, rep1, elab1) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env modNm
+          "StitchHoistFixture.lean" srcBytes protRoots [] [] (some baseElab) with
+      | .ok r => pure r
+      | .error e => return .error s!"applyHoistPass (Stitch) failed: {e}"
+    let some outStr1 := String.fromUTF8? out1.raw
+      | return .error "Stitch hoist output invalid UTF-8"
+    if !elab1.isAccepted || elab1.replay != AspergillusV2.ShellSupport.ReplayStatus.clean || !elab1.nonStandardAxioms.isEmpty then
+      return .error s!"Stitch hoist output failed elaboration/replay: errors={repr elab1.errors} replay={repr elab1.replay}\n{outStr1}"
+    let some plan := rep1.accepted.head?
+      | return .error s!"expected accepted Stitch hoist plan, got none (collisions={repr rep1.skippedCollisions}, noStem={rep1.skippedNoStem.val}, nonShrink={rep1.skippedNonShrinking.val}, overlap={rep1.skippedOverlap.val})"
+    if AspergillusV2.Temper.Hoist.hasTrailingNumericSuffix plan.hoistedName.raw || hasSub outStr1 "_1" then
+      return .error s!"Stitch hoisted name carries forbidden numeric suffix '{plan.hoistedName.raw}':\n{outStr1}"
+    if !hasSub outStr1 s!"private def {plan.hoistedName.raw}" then
+      return .error s!"missing hoisted private def '{plan.hoistedName.raw}':\n{outStr1}"
+    if !hasSub outStr1 s!"@[simp] private theorem {plan.hoistedName.raw}_eq" then
+      return .error s!"missing @[simp] unfolding lemma for '{plan.hoistedName.raw}':\n{outStr1}"
+    if !(plan.after.dagNodes.val < plan.before.dagNodes.val) ||
+        !(plan.after.cstNodes.val < plan.before.cstNodes.val) then
+      return .error s!"expected strict DAG & CST shrink, got before=({plan.before.dagNodes.val},{plan.before.cstNodes.val}) after=({plan.after.dagNodes.val},{plan.after.cstNodes.val})"
+    -- Fixpoint idempotence.
+    let (out2, rep2, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env modNm
+          "StitchHoistFixture.lean" out1 protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"Stitch hoist idempotence run failed: {e}"
+    if out2 != out1 || !rep2.accepted.isEmpty then
+      return .error s!"Stitch hoist was not idempotent on Run 2 (accepted={rep2.accepted.length})\n{String.fromUTF8? out2.raw}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+private def runTemperCrossModuleDefE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dirCase2 := scratch / s!"temper-cross-def-case2-{nonce}"
+  let dirCase1 := scratch / s!"temper-cross-def-case1-{nonce}"
+  try
+    -- Case 2: 3-module shared ancestor (`FixtureCommon`, `FixtureModA`, `FixtureModB`).
+    freshCopy template dirCase2
+    let case2Lake := mkStrictLakefile "fixture"
+      ["FixtureDomain", "FixtureModA", "FixtureModB", "FixtureInspect", "FixtureShell", "fixture_app", "fixture_tests"]
+      "fixture_tests"
+      [("inspectionLib", "\"FixtureInspect\""), ("shellLib", "\"FixtureShell\"")]
+      ["FixtureDomain", "FixtureModA", "FixtureModB", "FixtureInspect", "FixtureShell"]
+      [("fixture_app", "FixtureMain"), ("fixture_tests", "Tests.Main")]
+    applyEdit dirCase2 (.write lakefile case2Lake)
+    applyEdit dirCase2 (.write "FixtureModA.lean" (
+      "import FixtureDomain\n\n" ++
+      "namespace FixtureModA\n\n" ++
+      "def padBlockA (n : Nat) : Nat :=\n" ++
+      "  (((n + 1) * 2 + (n + 3)) * 4 + (n + 5)) + 7\n\n" ++
+      "end FixtureModA\n"))
+    applyEdit dirCase2 (.write "FixtureModB.lean" (
+      "import FixtureDomain\n\n" ++
+      "namespace FixtureModB\n\n" ++
+      "def padBlockB (n : Nat) : Nat :=\n" ++
+      "  (((n + 1) * 2 + (n + 3)) * 4 + (n + 5)) + 7\n\n" ++
+      "end FixtureModB\n"))
+    let built2 ← runIn ops dirCase2 "lake" #["build"] lakeEnv
+    if built2.exitCode != 0 then
+      return .error (failureText "cross-module Case 2 fixture build failed" built2)
+    let pre2 ← ops.runCmd bin #["--json", "temper", "--check", dirCase2.toString] "." lakeEnv
+    match Json.parse pre2.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from Case 2 pre-check ({e})\n{pre2.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Nat "dedupeDefClones" with
+      | .ok 1 => pure ()
+      | _ => return .error s!"expected dedupeDefClones=1 before Case 2 temper, got: {pre2.stdout}"
+    let run2a ← ops.runCmd bin #["--json", "temper", dirCase2.toString] "." lakeEnv
+    if run2a.exitCode != 0 then
+      return .error (failureText "cross-module Case 2 temper run1 failed" run2a)
+    match Json.parse run2a.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from Case 2 temper run1 ({e})\n{run2a.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? Nat "dedupeDefClones",
+            j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok 0, .ok "unchangedExact" => pure ()
+      | _, _, _ => return .error s!"unexpected Case 2 temper run1 JSON: {run2a.stdout}"
+    let dom2Str ← IO.FS.readFile (dirCase2 / domainFile)
+    let modA2Str ← IO.FS.readFile (dirCase2 / "FixtureModA.lean")
+    let modB2Str ← IO.FS.readFile (dirCase2 / "FixtureModB.lean")
+    if !hasSub dom2Str "def padBlock" || !hasSub dom2Str "@[simp] theorem padBlock_eq" then
+      return .error s!"expected hoisted padBlock + @[simp] theorem padBlock_eq in FixtureDomain:\n{dom2Str}"
+    if hasSub dom2Str "_1" then
+      return .error s!"unexpected _1 suffix in hoisted FixtureDomain:\n{dom2Str}"
+    if !hasSub modA2Str "_root_.padBlock" || !hasSub modB2Str "_root_.padBlock" then
+      return .error s!"expected ModA & ModB to delegate to _root_.padBlock:\nA:\n{modA2Str}\nB:\n{modB2Str}"
+    let chk2 ← ops.runCmd bin #["--json", "check", dirCase2.toString] "." lakeEnv
+    if chk2.exitCode != 0 then
+      return .error (failureText "Case 2 post-temper check failed" chk2)
+    let run2b ← ops.runCmd bin #["--json", "temper", dirCase2.toString] "." lakeEnv
+    if run2b.exitCode != 0 then
+      return .error (failureText "Case 2 temper run2 failed" run2b)
+    if (← IO.FS.readFile (dirCase2 / domainFile)) != dom2Str ||
+       (← IO.FS.readFile (dirCase2 / "FixtureModA.lean")) != modA2Str ||
+       (← IO.FS.readFile (dirCase2 / "FixtureModB.lean")) != modB2Str then
+      return .error "Case 2 cross-module temper was NOT byte-identical on Run 2!"
+
+    -- Case 1: direct upstream (`FixtureInspect` imports `FixtureDomain`).
+    freshCopy template dirCase1
+    applyEdit dirCase1 (.append domainFile (
+      "\nprivate def shiftBlockUp (n : Nat) : Nat :=\n" ++
+      "  (((n + 2) * 3 + (n + 4)) * 5 + (n + 6)) + 9\n\n" ++
+      "def callShiftUp (n : Nat) : Nat := shiftBlockUp n + 1\n"))
+    applyEdit dirCase1 (.append inspectFile (
+      "\nprivate def shiftBlockDown (n : Nat) : Nat :=\n" ++
+      "  (((n + 2) * 3 + (n + 4)) * 5 + (n + 6)) + 9\n\n" ++
+      "def callShiftDown (n : Nat) : Nat := shiftBlockDown n + 2\n"))
+    let built1 ← runIn ops dirCase1 "lake" #["build"] lakeEnv
+    if built1.exitCode != 0 then
+      return .error (failureText "cross-module Case 1 fixture build failed" built1)
+    let pre1 ← ops.runCmd bin #["--json", "temper", "--check", dirCase1.toString] "." lakeEnv
+    match Json.parse pre1.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from Case 1 pre-check ({e})\n{pre1.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Nat "dedupeDefClones" with
+      | .ok 1 => pure ()
+      | _ => return .error s!"expected dedupeDefClones=1 before Case 1 temper, got: {pre1.stdout}"
+    let run1a ← ops.runCmd bin #["--json", "temper", dirCase1.toString] "." lakeEnv
+    if run1a.exitCode != 0 then
+      return .error (failureText "cross-module Case 1 temper run1 failed" run1a)
+    match Json.parse run1a.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from Case 1 temper run1 ({e})\n{run1a.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? Nat "dedupeDefClones",
+            j.getObjValAs? Nat "contractionCandidates", j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok 0, .ok 0, .ok "unchangedExact" => pure ()
+      | _, _, _, _ => return .error s!"unexpected Case 1 temper run1 JSON: {run1a.stdout}"
+    let dom1Str ← IO.FS.readFile (dirCase1 / domainFile)
+    let insp1Str ← IO.FS.readFile (dirCase1 / inspectFile)
+    if hasSub dom1Str "private def shiftBlockUp" || !hasSub dom1Str "def shiftBlockUp" then
+      return .error s!"expected shiftBlockUp promoted to non-private in FixtureDomain:\n{dom1Str}"
+    if hasSub insp1Str "private def shiftBlockDown" || !hasSub insp1Str "shiftBlockUp" then
+      return .error s!"expected shiftBlockDown deleted & caller redirected in FixtureInspect:\n{insp1Str}"
+    let chk1 ← ops.runCmd bin #["--json", "check", dirCase1.toString] "." lakeEnv
+    if chk1.exitCode != 0 then
+      return .error (failureText "Case 1 post-temper check failed" chk1)
+    let run1b ← ops.runCmd bin #["--json", "temper", dirCase1.toString] "." lakeEnv
+    if run1b.exitCode != 0 then
+      return .error (failureText "Case 1 temper run2 failed" run1b)
+    if (← IO.FS.readFile (dirCase1 / domainFile)) != dom1Str ||
+       (← IO.FS.readFile (dirCase1 / inspectFile)) != insp1Str then
+      return .error "Case 1 cross-module temper was NOT byte-identical on Run 2!"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dirCase2).toBaseIO
+    let _ ← (IO.FS.removeDirAll dirCase1).toBaseIO
+
+private def runTemperDupTheoremE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dir := scratch / s!"temper-dup-thm-{nonce}"
+  try
+    freshCopy template dir
+    applyEdit dir (.write "docs/invariants.md"
+      "# Invariants\n\n- **INV-FIX-01** (`machine-clause`, rung: `Proof`): protected triple-next theorem.\n")
+    applyEdit dir (.append domainFile (
+      "\n/-- Protected canonical theorem.\n    Enforces: INV-FIX-01 -/\n" ++
+      "theorem protectedTriple (c : FixtureDomain.Color) : c.next.next.next = c.next := by\n" ++
+      "  cases c <;> simp [FixtureDomain.Color.next]\n"))
+    applyEdit dir (.append inspectFile (
+      "\nprivate theorem dupTriple (c : FixtureDomain.Color) : c.next.next.next = c.next := by\n" ++
+      "  cases c <;> simp [FixtureDomain.Color.next]\n\n" ++
+      "theorem useDupTriple (c : FixtureDomain.Color) :\n" ++
+      "    c.next.next.next = c.next ∧ c.next = c.next :=\n" ++
+      "  ⟨dupTriple c, rfl⟩\n"))
+    let built ← runIn ops dir "lake" #["build"] lakeEnv
+    if built.exitCode != 0 then
+      return .error (failureText "dup-theorem fixture build failed" built)
+    let pre ← ops.runCmd bin #["--json", "temper", "--check", dir.toString] "." lakeEnv
+    match Json.parse pre.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from dup-theorem pre-check ({e})\n{pre.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Nat "dedupeTheoremClones" with
+      | .ok 1 => pure ()
+      | _ => return .error s!"expected dedupeTheoremClones=1 before temper, got: {pre.stdout}"
+    let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run1.exitCode != 0 then
+      return .error (failureText "dup-theorem temper run1 failed" run1)
+    match Json.parse run1.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from dup-theorem run1 ({e})\n{run1.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? Nat "dedupeTheoremClones",
+            j.getObjValAs? Nat "protectedRoots", j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok 0, .ok pr, .ok "unchangedExact" =>
+        if pr == 0 then
+          return .error s!"expected protectedRoots ≥ 1 (non-vacuous protection), got 0: {run1.stdout}"
+      | _, _, _, _ => return .error s!"unexpected dup-theorem run1 JSON: {run1.stdout}"
+    let domStr ← IO.FS.readFile (dir / domainFile)
+    let inspStr ← IO.FS.readFile (dir / inspectFile)
+    if !hasSub domStr "theorem protectedTriple" then
+      return .error s!"protected theorem protectedTriple was deleted!\n{domStr}"
+    if hasSub inspStr "private theorem dupTriple" then
+      return .error s!"non-protected duplicate dupTriple was not deleted!\n{inspStr}"
+    if !hasSub inspStr "protectedTriple" then
+      return .error s!"caller useDupTriple was not redirected to protectedTriple!\n{inspStr}"
+    let chk ← ops.runCmd bin #["--json", "check", dir.toString] "." lakeEnv
+    if chk.exitCode != 0 then
+      return .error (failureText "dup-theorem post-temper check failed" chk)
+    let run2 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run2.exitCode != 0 then
+      return .error (failureText "dup-theorem temper run2 failed" run2)
+    if (← IO.FS.readFile (dir / domainFile)) != domStr ||
+       (← IO.FS.readFile (dir / inspectFile)) != inspStr then
+      return .error "dup-theorem temper was NOT byte-identical on Run 2!"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runTemperBundleAutoE2E (ops : HarnessOps)
     (searchPathMutex : Std.Mutex Unit) (scratch : System.FilePath) :
     IO (Except String Unit) := do
@@ -5531,6 +5780,12 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperLocalE2E ops searchPathMutex scratch),
     ("temper-hoist / Channel A stem hoisting, @[simp] lemma, strict DAG+CST shrink, collision skip, determinism & idempotence",
       runTemperHoistE2E searchPathMutex scratch),
+    ("temper-stitch-hoist / Engine 3 Stitch-only subexpression hoisting, @[simp] lemma, strict DAG+CST shrink & idempotence",
+      runTemperStitchHoistE2E searchPathMutex scratch),
+    ("temper-cross-def / cross-module exact duplicateDefinition hoisting (Case 2 shared ancestor & Case 1 upstream), check, cert & idempotence",
+      runTemperCrossModuleDefE2E ops bin template scratch lakeEnv),
+    ("temper-dup-thm / non-protected exact duplicateTheoremStatement deletion, caller redirect, protected preserved, check, cert & idempotence",
+      runTemperDupTheoremE2E ops bin template scratch lakeEnv),
     ("temper-bundle-shrink / Temper.Naming, Temper.Bundle, Temper.ShrinkProof, negative controls (DAG/heartbeat/axiom), determinism & idempotence",
       runTemperBundleShrinkE2E ops searchPathMutex scratch),
     ("temper-bundle-auto / automatic Fca -> ConceptBundleSpec synthesis, extends rewrite, deriving, glossary, protected skip & fixpoint idempotence",

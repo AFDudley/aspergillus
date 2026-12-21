@@ -6,6 +6,7 @@ import AspergillusV2.TypeDoctrine
 import AspergillusV2.Dedupe
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
+import AspergillusV2.Certificate
 import AspergillusV2.Temper.Local
 
 /-!
@@ -40,6 +41,7 @@ open AspergillusV2.TypeDoctrine
 open AspergillusV2.Dedupe
 open AspergillusV2.SyntaxPatch
 open AspergillusV2.ShellSupport
+open AspergillusV2.Certificate
 open AspergillusV2.Temper.Local
 
 /-! ### Section 1: Closed Domain Types (Zero Raw Primitives) -/
@@ -60,6 +62,10 @@ def memberModules : HoistSourceCluster → List NonEmptyText
   | .antiUnify c => (c.instances.map (·.member.moduleName)).eraseDups
   | .stitch a    => (a.sites.map (·.member.moduleName)).eraseDups
 
+def members : HoistSourceCluster → List CloneMember
+  | .antiUnify c => c.instances.map (·.member)
+  | .stitch a    => (a.sites.map (·.member)).eraseDups
+
 def skeleton : HoistSourceCluster → LggSkeleton
   | .antiUnify c => c.skeleton
   | .stitch a    => a.skeleton
@@ -79,6 +85,23 @@ def firstMemberKey : HoistSourceCluster → String
     | []     => ""
 
 end HoistSourceCluster
+
+/-- Convert an Engine 3 `StitchAbstraction` into the unified `HoistSourceCluster` wrapper. -/
+def stitchAbstractionToSourceCluster (abs : StitchAbstraction) : HoistSourceCluster :=
+  .stitch abs
+
+/-- Collect Channel A `parametric` `(CloneMember × DedupeIR)` items for `Stitch` from a target list. -/
+def collectStitchItemsFromTargets (targets : List AntiUnifyTarget) :
+    List (CloneMember × DedupeIR) :=
+  targets.filterMap fun t =>
+    match t.targetKind with
+    | .compDef => some (t.member, t.ir)
+    | _        => none
+
+/-- Unified `HoistSourceCluster` list combining Engine 2 `MdlCluster`s and Engine 3 `StitchAbstraction`s. -/
+def collectHoistSourceClusters (auClusters : List MdlCluster)
+    (stitchAbs : List StitchAbstraction) : List HoistSourceCluster :=
+  auClusters.map .antiUnify ++ stitchAbs.map stitchAbstractionToSourceCluster
 
 /-- Closed deterministic identifier-resolution outcome for a hoisted helper.
     Collision refusal is a first-class variant; no numbered-suffix variant exists. -/
@@ -348,6 +371,351 @@ def lowestCommonAncestorModule (modNames : List NonEmptyText)
   have h : [m].eraseDups = [m] := rfl
   rw [h]
 
+/-! ### Section 3b: Import-DAG-Verified Cross-Module Hoist Placement (Zero Import Cycles) -/
+
+/-- One-step import edge in `importDag` restricted to local module keys. -/
+def DirectImport (importDag : Std.HashMap String (List String)) (src dst : String) : Prop :=
+  ∃ deps, importDag[src]? = some deps ∧ dst ∈ deps ∧ dst ∈ importDag
+
+/-- Non-empty transitive import reachability: `src` strictly transitively imports `dst`. -/
+inductive StrictTransImport (importDag : Std.HashMap String (List String)) :
+    String → String → Prop where
+  | single {a b : String} (h : DirectImport importDag a b) : StrictTransImport importDag a b
+  | trans {a b c : String} (h1 : StrictTransImport importDag a b)
+      (h2 : DirectImport importDag b c) : StrictTransImport importDag a c
+
+private theorem mem_importDag_keys (importDag : Std.HashMap String (List String)) (k : String) :
+    k ∈ (importDag.toList.map (·.1)).eraseDups ↔ k ∈ importDag := by
+  rw [List.mem_eraseDups, List.mem_map]
+  constructor
+  · rintro ⟨⟨a, b⟩, hMem, rfl⟩
+    have hg := Std.HashMap.mem_toList_iff_getElem?_eq_some.mp hMem
+    exact (Std.HashMap.getElem?_eq_some_iff.mp hg).1
+  · intro hIn
+    cases hg : importDag[k]? with
+    | none =>
+      have := Std.HashMap.mem_iff_isSome_getElem?.mp hIn
+      simp [hg] at this
+    | some v =>
+      exact ⟨(k, v), Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr hg, rfl⟩
+
+/-- Well-founded DFS collecting all local modules strictly transitively imported from `root`.
+    Terminates lexicographically on `(keys.length - visited.length, stack.length)` (zero fuel). -/
+private def transImportsDfs
+    (importDag : Std.HashMap String (List String))
+    (keys : List String)
+    (visited : List String)
+    (hnd : visited.Nodup)
+    (hsub : ∀ x ∈ visited, x ∈ keys)
+    (stack : List String) : List String :=
+  match stack with
+  | [] => visited
+  | cur :: rest =>
+    if hmem : cur ∈ keys then
+      if hvis : cur ∈ visited then
+        transImportsDfs importDag keys visited hnd hsub rest
+      else
+        have hnd' : (cur :: visited).Nodup := List.nodup_cons.mpr ⟨hvis, hnd⟩
+        have hsub' : ∀ x ∈ cur :: visited, x ∈ keys := fun x hx =>
+          match List.mem_cons.mp hx with
+          | .inl rfl => hmem
+          | .inr htl => hsub x htl
+        let deps := match importDag[cur]? with | some ds => ds | none => []
+        transImportsDfs importDag keys (cur :: visited) hnd' hsub' (deps ++ rest)
+    else
+      transImportsDfs importDag keys visited hnd hsub rest
+termination_by (keys.length - visited.length, stack.length)
+decreasing_by
+  all_goals simp_wf
+  · exact Prod.Lex.right _ (by omega)
+  · have hlt : visited.length < keys.length := by
+      have hle := nodup_subset_length_le (cur :: visited) keys hnd' hsub'
+      simp only [List.length_cons] at hle
+      omega
+    exact Prod.Lex.left _ _ (by omega)
+  · exact Prod.Lex.right _ (by omega)
+
+private theorem transImportsDfs_sound
+    (importDag : Std.HashMap String (List String))
+    (root : String)
+    (keys : List String)
+    (hKeys : ∀ k, k ∈ keys ↔ k ∈ importDag)
+    (visited : List String)
+    (hnd : visited.Nodup)
+    (hsub : ∀ x ∈ visited, x ∈ keys)
+    (stack : List String)
+    (hVis : ∀ v ∈ visited, StrictTransImport importDag root v)
+    (hStk : ∀ s ∈ stack, s ∈ keys → StrictTransImport importDag root s) :
+    ∀ x ∈ transImportsDfs importDag keys visited hnd hsub stack,
+      StrictTransImport importDag root x := by
+  unfold transImportsDfs
+  match hStkEq : stack with
+  | [] => exact hVis
+  | cur :: rest =>
+    subst hStkEq
+    dsimp only
+    by_cases hmem : cur ∈ keys
+    · simp only [hmem, ↓reduceDIte]
+      by_cases hvis : cur ∈ visited
+      · simp only [hvis, ↓reduceDIte]
+        exact transImportsDfs_sound importDag root keys hKeys visited hnd hsub rest hVis
+          (fun s hs hsk => hStk s (List.mem_cons_of_mem cur hs) hsk)
+      · simp only [hvis, ↓reduceDIte]
+        have hCurTrans : StrictTransImport importDag root cur :=
+          hStk cur (List.mem_cons_self ..) hmem
+        apply transImportsDfs_sound importDag root keys hKeys (cur :: visited)
+          (List.nodup_cons.mpr ⟨hvis, hnd⟩)
+          (fun x hx => match List.mem_cons.mp hx with | .inl rfl => hmem | .inr htl => hsub x htl)
+          ((match importDag[cur]? with | some ds => ds | none => []) ++ rest)
+        · intro v hv
+          rcases List.mem_cons.mp hv with rfl | htl
+          · exact hCurTrans
+          · exact hVis v htl
+        · intro s hs hsk
+          cases List.mem_append.mp hs with
+          | inl hd =>
+            cases hg : importDag[cur]? with
+            | none => simp [hg] at hd
+            | some ds =>
+              simp only [hg] at hd
+              exact StrictTransImport.trans hCurTrans ⟨ds, hg, hd, (hKeys s).mp hsk⟩
+          | inr hr =>
+            exact hStk s (List.mem_cons_of_mem cur hr) hsk
+    · simp only [hmem, ↓reduceDIte]
+      exact transImportsDfs_sound importDag root keys hKeys visited hnd hsub rest hVis
+        (fun s hs hsk => hStk s (List.mem_cons_of_mem cur hs) hsk)
+termination_by (keys.length - visited.length, stack.length)
+decreasing_by
+  all_goals simp_wf
+  · exact Prod.Lex.right _ (by omega)
+  · have hnd' : (cur :: visited).Nodup := List.nodup_cons.mpr ⟨hvis, hnd⟩
+    have hsub' : ∀ x ∈ cur :: visited, x ∈ keys := fun x hx =>
+      match List.mem_cons.mp hx with | .inl rfl => hmem | .inr htl => hsub x htl
+    have hle := nodup_subset_length_le (cur :: visited) keys hnd' hsub'
+    simp only [List.length_cons] at hle
+    exact Prod.Lex.left _ _ (by omega)
+  · exact Prod.Lex.right _ (by omega)
+
+/-- Compute all local modules strictly transitively imported by `start` in `importDag`. -/
+def transitiveImports (importDag : Std.HashMap String (List String)) (start : String) :
+    List String :=
+  let keys := (importDag.toList.map (·.1)).eraseDups
+  let deps := match importDag[start]? with | some ds => ds | none => []
+  (transImportsDfs importDag keys [] List.nodup_nil (by intro _ h; cases h) deps).eraseDups
+
+/-- Kernel soundness: every module returned by `transitiveImports importDag start` is strictly
+    transitively imported by `start` in `importDag`. -/
+theorem mem_transitiveImports_strict
+    (importDag : Std.HashMap String (List String)) (start target : String)
+    (h : target ∈ transitiveImports importDag start) :
+    StrictTransImport importDag start target := by
+  unfold transitiveImports at h
+  rw [List.mem_eraseDups] at h
+  exact transImportsDfs_sound importDag start
+    (importDag.toList.map (·.1)).eraseDups
+    (mem_importDag_keys importDag)
+    [] List.nodup_nil (by intro _ hm; cases hm)
+    (match importDag[start]? with | some ds => ds | none => [])
+    (by intro _ hm; cases hm)
+    (fun s hs hsk => by
+      cases hg : importDag[start]? with
+      | none => simp [hg] at hs
+      | some ds =>
+        simp only [hg] at hs
+        exact StrictTransImport.single ⟨ds, hg, hs, (mem_importDag_keys importDag s).mp hsk⟩)
+    target h
+
+/-- Resolve a cycle-free cross-module hoist host module from `importDag`:
+    - Case 1 (direct upstream): if one member module `M_up` is strictly transitively imported by
+      ALL other member modules, return `some M_up`.
+    - Case 2 (shared imported local ancestor): otherwise, if there is a non-empty intersection of
+      local modules strictly transitively imported by ALL member modules, pick the deepest /
+      most-specific deterministic common ancestor (breaking ties via `lowestCommonAncestorModule`
+      and lexicographic order).
+    - Case 3 (no common imported local module): return `none` (fail closed cleanly). -/
+def resolveCrossModuleHoistTarget (memberMods : List NonEmptyText)
+    (importDag : Std.HashMap String (List String)) : Option NonEmptyText :=
+  let uniq := memberMods.eraseDups
+  match uniq with
+  | []  => none
+  | [m] => some m
+  | first :: rest =>
+    let allUniq := first :: rest
+    let keys := (importDag.toList.map (·.1)).eraseDups
+    -- Precompute transitive imports for each member module once.
+    let transMap : List (String × List String) :=
+      allUniq.map fun m => (m.raw, transitiveImports importDag m.raw)
+    let importsTarget (src dst : String) : Bool :=
+      match transMap.find? (fun p => p.1 == src) with
+      | some (_, ts) => ts.contains dst
+      | none         => false
+    -- Case 1: direct upstream member module already imported by every other member module.
+    let directUp := allUniq.filter fun cand =>
+      importDag.contains cand.raw &&
+      allUniq.all (fun other => other == cand || importsTarget other.raw cand.raw)
+    match directUp.mergeSort (fun a b => a.raw ≤ b.raw) with
+    | up :: _ => some up
+    | [] =>
+      -- Case 2: shared imported local ancestor strictly imported by every member module.
+      let common := keys.filter fun cand =>
+        allUniq.all (fun m => importsTarget m.raw cand)
+      match common with
+      | [] => none
+      | _ :: _ =>
+        let lcaHint := (lowestCommonAncestorModule allUniq (keys.filterMap fun k =>
+          match NonEmptyText.parse k with | .ok ne => some ne | .error _ => none)).map (·.raw)
+        let depthOf (k : String) : Nat := (transitiveImports importDag k).length
+        let rankLe (a b : String) : Bool :=
+          let da := depthOf a
+          let db := depthOf b
+          if da > db then true
+          else if da < db then false
+          else
+            let aHint := lcaHint == some a
+            let bHint := lcaHint == some b
+            if aHint && !bHint then true
+            else if !aHint && bHint then false
+            else a ≤ b
+        match common.mergeSort rankLe with
+        | [] => none
+        | best :: _ =>
+          match NonEmptyText.parse best with
+          | .ok ne   => some ne
+          | .error _ => none
+
+private theorem mem_transMap_imports_strict
+    (importDag : Std.HashMap String (List String))
+    (allUniq : List NonEmptyText) (src dst : String)
+    (hFind : (let transMap := allUniq.map fun m => (m.raw, transitiveImports importDag m.raw)
+      match transMap.find? (fun p => p.1 == src) with
+      | some (_, ts) => ts.contains dst
+      | none         => false) = true) :
+    StrictTransImport importDag src dst := by
+  dsimp only at hFind
+  cases hf : (allUniq.map fun m => (m.raw, transitiveImports importDag m.raw)).find?
+      (fun p => p.1 == src) with
+  | none => simp [hf] at hFind
+  | some p =>
+    simp only [hf] at hFind
+    have hPred := List.find?_some hf
+    simp only [beq_iff_eq] at hPred
+    have hMem := List.mem_of_find?_eq_some hf
+    rcases List.mem_map.mp hMem with ⟨m, _, hEq⟩
+    have hmRaw : m.raw = src := by rw [← hPred, ← hEq]
+    have hpSnd : p.2 = transitiveImports importDag src := by rw [← hEq, hmRaw]
+    rw [hpSnd] at hFind
+    exact mem_transitiveImports_strict importDag src dst (List.contains_iff_mem.mp hFind)
+
+private theorem lawfulBEq_nonEmpty : LawfulBEq NonEmptyText where
+  rfl := fun {a} => by
+    change (a.raw == a.raw) = true
+    exact beq_self_eq_true a.raw
+  eq_of_beq := fun {a b} h => by
+    have hr : a.raw = b.raw := beq_iff_eq.mp (show (a.raw == b.raw) = true from h)
+    cases a; cases b
+    dsimp only at hr
+    subst hr
+    rfl
+
+private theorem mem_eraseDups_nonEmpty (xs : List NonEmptyText) (x : NonEmptyText) :
+    x ∈ xs.eraseDups ↔ x ∈ xs := by
+  haveI : LawfulBEq NonEmptyText := lawfulBEq_nonEmpty
+  exact List.mem_eraseDups
+
+/-- Kernel theorem: `resolveCrossModuleHoistTarget` is cycle-free by construction — every chosen
+    host module `target` is already strictly transitively imported by every non-target member
+    module in `memberMods` (zero new import edges are ever introduced).
+    Enforces: INV-TEMP-06 -/
+theorem resolveCrossModuleHoistTarget_cycle_free
+    (memberMods : List NonEmptyText)
+    (importDag : Std.HashMap String (List String))
+    (target : NonEmptyText)
+    (h : resolveCrossModuleHoistTarget memberMods importDag = some target) :
+    ∀ m ∈ memberMods, m ≠ target → StrictTransImport importDag m.raw target.raw := by
+  unfold resolveCrossModuleHoistTarget at h
+  dsimp only at h
+  cases hUniq : memberMods.eraseDups with
+  | nil => simp [hUniq] at h
+  | cons first rest =>
+    cases rest with
+    | nil =>
+      simp only [hUniq, Option.some.injEq] at h
+      subst h
+      intro m hm hNe
+      have hmIn : m ∈ memberMods.eraseDups := (mem_eraseDups_nonEmpty memberMods m).mpr hm
+      rw [hUniq] at hmIn
+      exact absurd (List.mem_singleton.mp hmIn) hNe
+    | cons second tail =>
+      simp only [hUniq] at h
+      let allUniq := first :: second :: tail
+      let keys := (importDag.toList.map (·.1)).eraseDups
+      let transMap := allUniq.map fun m => (m.raw, transitiveImports importDag m.raw)
+      let importsTarget : String → String → Bool := fun src dst =>
+        match transMap.find? (fun p => p.1 == src) with
+        | some (_, ts) => ts.contains dst
+        | none         => false
+      let directUp := allUniq.filter fun cand =>
+        importDag.contains cand.raw &&
+        allUniq.all (fun other => other == cand || importsTarget other.raw cand.raw)
+      change (match directUp.mergeSort (fun a b => decide (a.raw ≤ b.raw)) with
+        | up :: _ => some up
+        | [] => _) = some target at h
+      cases hDir : directUp.mergeSort (fun a b => decide (a.raw ≤ b.raw)) with
+      | cons up _ =>
+        rw [hDir] at h
+        injection h with hEq
+        subst hEq
+        have hMemSorted : up ∈ directUp.mergeSort (fun a b => decide (a.raw ≤ b.raw)) := by
+          rw [hDir]; exact List.mem_cons_self ..
+        have hMemDir : up ∈ directUp :=
+          (List.mem_mergeSort (le := fun a b => decide (a.raw ≤ b.raw))).mp hMemSorted
+        have hCond := (List.mem_filter.mp hMemDir).2
+        have hAll := (Bool.and_eq_true _ _ |>.mp hCond).2
+        intro m hm hNe
+        have hmUniq : m ∈ allUniq := by
+          have hm' := (mem_eraseDups_nonEmpty memberMods m).mpr hm
+          simpa [allUniq, hUniq] using hm'
+        have hEntry := List.all_eq_true.mp hAll m hmUniq
+        haveI : LawfulBEq NonEmptyText := lawfulBEq_nonEmpty
+        have hNeBool : (m == up) = false := beq_false_of_ne hNe
+        simp only [hNeBool, Bool.false_or] at hEntry
+        exact mem_transMap_imports_strict importDag allUniq m.raw up.raw hEntry
+      | nil =>
+        rw [hDir] at h
+        dsimp only at h
+        let common := keys.filter fun cand =>
+          allUniq.all (fun m => importsTarget m.raw cand)
+        change (match common with | [] => none | _ :: _ => _) = some target at h
+        cases hCom : common with
+        | nil => rw [hCom] at h; cases h
+        | cons _ _ =>
+          rw [hCom] at h
+          dsimp only at h
+          split at h
+          · cases h
+          · rename_i best _ hSort
+            cases hParse : NonEmptyText.parse best with
+            | error _ => simp [hParse] at h
+            | ok ne =>
+              simp only [hParse, Option.some.injEq] at h
+              subst h
+              have hBestRaw : best = ne.raw := by
+                unfold NonEmptyText.parse at hParse
+                split at hParse
+                · simp only [Except.ok.injEq] at hParse; exact congrArg NonEmptyText.raw hParse
+                · cases hParse
+              have hMemCom : best ∈ common := by
+                have hPerm := List.mergeSort_perm common
+                exact (hPerm _).subset (by rw [hSort]; exact List.mem_cons_self ..)
+              have hAll := (List.mem_filter.mp hMemCom).2
+              intro m hm _
+              have hmUniq : m ∈ allUniq := by
+                have hm' := (mem_eraseDups_nonEmpty memberMods m).mpr hm
+                simpa [allUniq, hUniq] using hm'
+              have hEntry := List.all_eq_true.mp hAll m hmUniq
+              rw [hBestRaw] at hEntry
+              exact mem_transMap_imports_strict importDag allUniq m.raw ne.raw hEntry
+
 /-! ### Section 4: Non-Overlapping Cluster Selection -/
 
 private def clusterRankOrder (a b : HoistSourceCluster) : Bool :=
@@ -423,26 +791,37 @@ def selectNonOverlappingClusters (clusters : List HoistSourceCluster) :
 
 /-! ### Section 5: Pure Helper & `@[simp]` Lemma Rendering -/
 
+/-- Render a hoisted helper definition and its companion `@[simp]` unfolding lemma.
+    Use `isPrivate := true` for intra-module hoisting and `isPrivate := false` for cross-module
+    shared-ancestor hoisting. -/
+def renderHoistedHelperAndLemmaWithVis
+    (isPrivate : Bool)
+    (hoistedName : NonEmptyText) (paramBinders : List NonEmptyText)
+    (paramNames : List NonEmptyText) (retTy : NonEmptyText) (bodyText : NonEmptyText) :
+    NonEmptyText × NonEmptyText :=
+  let visPrefix := if isPrivate then "private " else ""
+  let bindersStr := String.intercalate " " (paramBinders.map (·.raw))
+  let namesStr := String.intercalate " " (paramNames.map (·.raw))
+  let defSig :=
+    if bindersStr.isEmpty then s!"{visPrefix}def {hoistedName.raw} : {retTy.raw}"
+    else s!"{visPrefix}def {hoistedName.raw} {bindersStr} : {retTy.raw}"
+  let defSrc := s!"{defSig} :=\n  {bodyText.raw}\n"
+  let lhsApp :=
+    if namesStr.isEmpty then hoistedName.raw
+    else s!"{hoistedName.raw} {namesStr}"
+  let lemSig :=
+    if bindersStr.isEmpty then s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq"
+    else s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq {bindersStr}"
+  let lemSrc := s!"{lemSig} :\n    {lhsApp} = {bodyText.raw} := rfl\n"
+  (NonEmptyText.ofOr "def" defSrc, NonEmptyText.ofOr "@[simp] theorem" lemSrc)
+
 /-- Render a hoisted `private def <name> ...` and its companion `@[simp] private theorem <name>_eq`
     unfolding lemma. -/
 def renderHoistedHelperAndLemma
     (hoistedName : NonEmptyText) (paramBinders : List NonEmptyText)
     (paramNames : List NonEmptyText) (retTy : NonEmptyText) (bodyText : NonEmptyText) :
     NonEmptyText × NonEmptyText :=
-  let bindersStr := String.intercalate " " (paramBinders.map (·.raw))
-  let namesStr := String.intercalate " " (paramNames.map (·.raw))
-  let defSig :=
-    if bindersStr.isEmpty then s!"private def {hoistedName.raw} : {retTy.raw}"
-    else s!"private def {hoistedName.raw} {bindersStr} : {retTy.raw}"
-  let defSrc := s!"{defSig} :=\n  {bodyText.raw}\n"
-  let lhsApp :=
-    if namesStr.isEmpty then hoistedName.raw
-    else s!"{hoistedName.raw} {namesStr}"
-  let lemSig :=
-    if bindersStr.isEmpty then s!"@[simp] private theorem {hoistedName.raw}_eq"
-    else s!"@[simp] private theorem {hoistedName.raw}_eq {bindersStr}"
-  let lemSrc := s!"{lemSig} :\n    {lhsApp} = {bodyText.raw} := rfl\n"
-  (NonEmptyText.ofOr "private def" defSrc, NonEmptyText.ofOr "@[simp] private theorem" lemSrc)
+  renderHoistedHelperAndLemmaWithVis true hoistedName paramBinders paramNames retTy bodyText
 
 /-- Render a delegating clone body calling `<hoistedName> <args...>`. -/
 def renderDelegationCall (hoistedName : NonEmptyText) (argTexts : List NonEmptyText) :
@@ -540,22 +919,21 @@ private def extractNodeChildSliceLt (idx : Nat) (ss : List Lean.Syntax) (hne : s
   | none    => none
   | some cs => some ⟨cs, sizeOf_extractNodeChildSlice_lt idx ss cs hne h⟩
 
-/-- Pure lockstep CST anti-unification of two or more body expressions, replacing differing
-    subexpressions with fresh parameter names `p0`, `p1`, ... up to `maxHoleArity` (`5`).
-    Reuses identical syntax text verbatim when all members agree. -/
-private def cstAntiUnifyGo (src : SourceBytes) (stxs : List Lean.Syntax)
+/-- Pure lockstep CST anti-unification across two or more source/syntax lists
+    (supports both intra-module and cross-module clone members), replacing differing
+    subexpressions with fresh parameter names `p0`, `p1`, ... up to `maxHoleArity` (`5`). -/
+private def cstAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Syntax)
     (holes : List CstHole) : Option (String × List CstHole) :=
   match stxs with
   | [] => none
   | first :: rest =>
-    let texts := stxs.map (syntaxText src)
+    let texts := (srcs.zip stxs).map fun (s, stx) => syntaxText s stx
     match texts with
     | [] => none
     | t0 :: tRest =>
       if !t0.isEmpty && tRest.all (· == t0) then
         some (t0, holes)
       else
-        -- Try recursing structurally when every member is a `.node` with matching kind & arity.
         let allSameNode :=
           match first with
           | .node _ k0 a0 =>
@@ -568,7 +946,6 @@ private def cstAntiUnifyGo (src : SourceBytes) (stxs : List Lean.Syntax)
           else
             match first with
             | .node info k0 a0 =>
-              -- Skip splitting atomic numeric/char/string literal nodes or binder-bearing nodes.
               if k0 == numLitKind || k0 == strLitKind || k0 == charLitKind ||
                   k0 == ``Lean.Parser.Term.fun || k0 == ``Lean.Parser.Term.let ||
                   k0 == ``Lean.Parser.Term.match || k0 == ``Lean.Parser.Term.byTactic then
@@ -595,7 +972,7 @@ private def cstAntiUnifyGo (src : SourceBytes) (stxs : List Lean.Syntax)
                       match atomMatch? with
                       | some av => some (av :: partsRev, hs)
                       | none =>
-                        match cstAntiUnifyGo src colStxs hs with
+                        match cstAntiUnifyGoMulti srcs colStxs hs with
                         | some (subTxt, hs') => some (subTxt :: partsRev, hs')
                         | none               => none
                 match folded with
@@ -613,7 +990,6 @@ private def cstAntiUnifyGo (src : SourceBytes) (stxs : List Lean.Syntax)
         match childAttempt? with
         | some r => some r
         | none =>
-          -- Only abstract genuine differing leaf/subterm expressions; respect `maxHoleArity`.
           if holes.length ≥ maxHoleArity then none
           else if texts.any (·.isEmpty) then none
           else
@@ -627,21 +1003,292 @@ termination_by sizeOf stxs
 decreasing_by
   exact _hColLt
 
-/-- Run lockstep CST anti-unification across two or more member RHS syntax trees, requiring
-    at least 1 shared node and at most `maxHoleArity` (`5`) extracted parameter holes. -/
-def antiUnifyCstBodies (src : SourceBytes) (bodies : List Lean.Syntax) :
+/-- Run lockstep CST anti-unification across two or more `(SourceBytes, Syntax)` pairs
+    (supporting cross-module members from distinct source buffers). -/
+def antiUnifyCstBodiesMulti (pairs : List (SourceBytes × Lean.Syntax)) :
     Option CstAntiUnifyResult :=
-  if bodies.length < 2 then none
+  if pairs.length < 2 then none
   else
-    match cstAntiUnifyGo src bodies [] with
+    match cstAntiUnifyGoMulti (pairs.map (·.1)) (pairs.map (·.2)) [] with
     | none => none
     | some (tmpl, holes) =>
-      -- Refuse degenerate all-hole abstraction (e.g. template is just "p0").
       if holes.any (fun h => h.paramName.raw == tmpl.trimAscii.toString) then none
       else
         match NonEmptyText.parse tmpl with
         | .ok ne   => some { templateText := ne, holes := holes }
         | .error _ => none
+
+/-- Run lockstep CST anti-unification across two or more member RHS syntax trees, requiring
+    at least 1 shared node and at most `maxHoleArity` (`5`) extracted parameter holes. -/
+def antiUnifyCstBodies (src : SourceBytes) (bodies : List Lean.Syntax) :
+    Option CstAntiUnifyResult :=
+  antiUnifyCstBodiesMulti (bodies.map (src, ·))
+
+/-! ### Section 6b: Common Compound CST Subexpression Finder (for Stitch-Only Clusters) -/
+
+private def isSafeHoistSubexprNode (k : Lean.SyntaxNodeKind) : Bool :=
+  k == `«term_+_» || k == `«term_*_» || k == `«term_-_» ||
+  k == `«term_/_» || k == `«term_++_» || k == ``Lean.Parser.Term.app
+
+private def containsBinderLikeNode (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ kind args =>
+    let bad :=
+      kind == ``Lean.Parser.Term.fun ||
+      kind == ``Lean.Parser.Term.let ||
+      kind == ``Lean.Parser.Term.match ||
+      kind == ``Lean.Parser.Term.byTactic
+    bad || args.attach.any (fun ⟨a, _⟩ => containsBinderLikeNode a)
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Collect all safe compound CST subexpressions with `countCstNodes ≥ minNodes` inside `stx`,
+    paired with their trimmed source text and exact anchor. -/
+def collectCompoundSubexprs (src : SourceBytes) (stx : Lean.Syntax) (minNodes : Nat) :
+    List (String × Nat × SubtreeAnchor) :=
+  match stx with
+  | .node _ kind args =>
+    let here :=
+      if isSafeHoistSubexprNode kind && !containsBinderLikeNode stx then
+        let cnt := countCstNodes stx
+        let txt := syntaxText src stx
+        if cnt ≥ minNodes && !txt.isEmpty then
+          match mkExactAnchor? src stx with
+          | some anc => [(txt, cnt, anc)]
+          | none     => []
+        else []
+      else []
+    let kids := (args.attach.toList.map fun ⟨a, _⟩ => collectCompoundSubexprs src a minNodes).flatten
+    here ++ kids
+  | _ => []
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Find the first sub-syntax inside `stx` whose trimmed source text equals `want`. -/
+def findSubexprByText? (src : SourceBytes) (stx : Lean.Syntax) (want : String) :
+    Option Lean.Syntax :=
+  if syntaxText src stx == want then some stx
+  else
+    match stx with
+    | .node _ _ args => args.attach.findSome? fun ⟨a, _⟩ => findSubexprByText? src a want
+    | _              => none
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Find the largest exact compound CST subexpression occurring in ALL member RHSs (for Stitch
+    abstractions where outer expression shapes differ). Returns `(subexprText, memberAnchors)`. -/
+def findCommonCstSubexpr? (src : SourceBytes) (rhss : List Lean.Syntax) (minNodes : Nat := 5) :
+    Option (NonEmptyText × List SubtreeAnchor) :=
+  match rhss with
+  | [] | [_] => none
+  | first :: rest =>
+    let candsFirst := collectCompoundSubexprs src first minNodes
+    let restLists := rest.map (fun r => collectCompoundSubexprs src r minNodes)
+    let matched := candsFirst.filterMap fun (txt, cnt, firstAnc) =>
+      let restAncs? := restLists.mapM fun rs =>
+        (rs.find? (fun (t, _, _) => t == txt)).map (·.2.2)
+      match restAncs? with
+      | some restAncs => some (txt, cnt, firstAnc :: restAncs)
+      | none          => none
+    let sorted := matched.mergeSort fun a b =>
+      a.2.1 > b.2.1 || (a.2.1 == b.2.1 && a.1 ≤ b.1)
+    match sorted with
+    | [] => none
+    | (txt, _, ancs) :: _ =>
+      match NonEmptyText.parse txt with
+      | .ok ne   => some (ne, ancs)
+      | .error _ => none
+
+/-- Track namespace prefix stack across parsed commands so declarations inside `namespace Foo`
+    match their full `Dedupe` user names (`Foo.bar`). -/
+def collectCommandsWithNamespace (cmds : List ParsedCommand) : List (ParsedCommand × Name × Name) :=
+  let rec go (remaining : List ParsedCommand) (nsStack : List Name)
+      (acc : List (ParsedCommand × Name × Name)) : List (ParsedCommand × Name × Name) :=
+    match remaining with
+    | [] => acc.reverse
+    | cmd :: rest =>
+      let curNs := match nsStack with | h :: _ => h | [] => .anonymous
+      let k := cmd.stx.getKind
+      let nextNsStack :=
+        if k == ``Lean.Parser.Command.namespace then
+          match (cmd.stx.getArgs[1]? : Option Lean.Syntax) with
+          | some (Lean.Syntax.ident _ _ nm _) => (curNs ++ nm) :: nsStack
+          | _                                 => nsStack
+        else if k == ``Lean.Parser.Command.section then
+          curNs :: nsStack
+        else if k == ``Lean.Parser.Command.end then
+          nsStack.drop 1
+        else nsStack
+      let acc' :=
+        match commandDeclName? cmd.stx with
+        | some rawNm => (cmd, curNs, curNs ++ rawNm) :: acc
+        | none       => acc
+      go rest nextNsStack acc'
+  go cmds [] []
+
+/-- Find a declaration command in `cmds` matching a `Dedupe` `userName` (either exact qualified
+    `curNs ++ rawNm` or matching `rawNm` when in the root namespace). -/
+def findDeclCommandByUserName? (cmds : List ParsedCommand) (want : String) :
+    Option (ParsedCommand × Name × Name) :=
+  let withNs := collectCommandsWithNamespace cmds
+  withNs.find? (fun (_, _, fullNm) => fullNm.toString == want) <|>
+  withNs.find? (fun (_, _, fullNm) => lastNameComponent fullNm == want)
+
+/-- Build a deletion patch stripping the `private ` modifier from a declaration command so
+    downstream modules can call it directly. -/
+def stripPrivateModifierPatch? (src : SourceBytes) (cmd : ParsedCommand) : Option RawSpanPatch :=
+  let rec findPriv (stx : Lean.Syntax) : Option SubtreeAnchor :=
+    match stx with
+    | .node _ kind args =>
+      if kind == ``Lean.Parser.Command.private then
+        match mkExactAnchor? src stx with
+        | none => none
+        | some anc =>
+          let s := anc.span.startByte.val
+          let e := anc.span.endByte.val
+          let e' := if e < src.raw.size && src.raw[e]? == some ' '.toUInt8 then e + 1 else e
+          mkRangeAnchor? src anc.nodeKind s e'
+      else
+        args.attach.findSome? fun ⟨a, _⟩ => findPriv a
+    | _ => none
+  termination_by sizeOf stx
+  decreasing_by
+    have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf
+    omega
+  (findPriv cmd.stx).map RawSpanPatch.delete
+
+/-- Extract the return type string from a `declSig`/`optDeclSig` `typeSpec` node. -/
+def extractTypeSpecText (src : SourceBytes) (sig : Lean.Syntax) : String :=
+  match sigTypeSpec? sig with
+  | some (.node _ `Lean.Parser.Term.typeSpec args) =>
+    match args[1]? with
+    | some tyStx => syntaxText src tyStx
+    | none       => ""
+  | _ => ""
+
+/-- Resolve the kernel constant name of a computational `def` inside `modName` from its `Dedupe`
+    user-facing name (`CloneMember.declName`). -/
+def findDefKernelName? (env : Environment) (modName : String) (userDeclName : String) :
+    Option Name :=
+  match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
+  | none => none
+  | some idx =>
+    if h : idx < env.header.moduleData.size then
+      let md := env.header.moduleData[idx]
+      (md.constNames.zip md.constants).findSome? fun (nm, ci) =>
+        match ci with
+        | .defnInfo _ =>
+          if (userName nm).toString == userDeclName then some nm else none
+        | _ => none
+    else none
+
+/-- Collect all user-facing declaration names owned by `modName` in `env`. -/
+def collectModuleDeclNames (env : Environment) (modName : String) : List String :=
+  match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
+  | none => []
+  | some idx =>
+    if h : idx < env.header.moduleData.size then
+      let md := env.header.moduleData[idx]
+      md.constNames.toList.filterMap fun nm =>
+        if isStructuralAuxDecl env nm then none else some (userName nm).toString
+    else []
+
+/-- True iff `m` matches any entry in `protectedRoots` or `protectedExtraNames`. -/
+def isMemberProtected (protectedRoots : List ProtectedRoot) (protectedExtraNames : List Name)
+    (m : CloneMember) : Bool :=
+  let want := m.declName.raw
+  let wantLeaf := leafIdentOfString want
+  protectedRoots.any (fun r =>
+    let u := (userName r.name).toString
+    u == want || leafIdentOfString u == wantLeaf && u == m.moduleName.raw ++ "." ++ wantLeaf ||
+      r.name.toString == want) ||
+  protectedExtraNames.any (fun pn =>
+    let u := (userName pn).toString
+    u == want || pn.toString == want)
+
+/-- Render a globally unambiguous public reference to `fullName`. -/
+def renderQualifiedPublicCall (fullName : Name) : String :=
+  let u := userName fullName
+  if u.isAnonymous then fullName.toString
+  else "_root_." ++ u.toString
+
+/-- Rename occurrences of `oldName` inside `bodyStx` (for hoisting self-recursive defs) and
+    return the updated body text. -/
+def renameSelfIdentInBody (src : SourceBytes) (bodyStx : Lean.Syntax)
+    (oldName : Name) (newName : String) : String :=
+  let spans := collectIdentSpansMatching src bodyStx oldName
+  if spans.isEmpty then syntaxText src bodyStx
+  else
+    let baseStart := match bodyStx.getPos? with | some p => p.byteIdx | none => 0
+    let baseEnd := match bodyStx.getTailPos? with | some q => q.byteIdx | none => src.raw.size
+    let patches := spans.filterMap fun anc => mkTextPatch? anc newName
+    match DisjointPatches.fromList patches with
+    | .error _ => syntaxText src bodyStx
+    | .ok dp =>
+      match applyDisjointPatchesSourceChecked src dp with
+      | .error _ => syntaxText src bodyStx
+      | .ok patched =>
+        let delta : Int := (patched.raw.size : Int) - (src.raw.size : Int)
+        let adjEnd := Int.toNat (max 0 ((baseEnd : Int) + delta))
+        (sliceSourceUtf8 patched baseStart adjEnd).trimAscii.toString
+
+/-- Extract parameter binder pairs `(binderText, nameText)` whose parameter name occurs as an
+    identifier inside `subexprStx`. -/
+def filterBindersUsedInSubexpr (baseBinders baseNames : List NonEmptyText)
+    (subexprStx : Lean.Syntax) : List NonEmptyText × List NonEmptyText :=
+  let idents := (collectAllIdentNames subexprStx).map (·.toString)
+  let pairs := baseBinders.zip baseNames
+  let kept := pairs.filter fun (_, nm) => idents.contains nm.raw
+  (kept.map (·.1), kept.map (·.2))
+
+/-- Collect exact identifier replacement patches redirecting references to `targetKernel`
+    (and unqualified `userName targetKernel` when `matchUnqual := true`) inside `cmds`,
+    strictly skipping any command whose declaration name is in `skipDeclNames`. -/
+def collectRedirectIdentPatches (src : SourceBytes) (cmds : List ParsedCommand)
+    (targetKernel : Name) (canonCallTxt : String) (matchUnqual : Bool)
+    (skipDeclNames : List Name) : List RawSpanPatch :=
+  let uTarget := userName targetKernel
+  let leafTarget := lastNameComponent uTarget
+  let withNs := collectCommandsWithNamespace cmds
+  withNs.flatMap fun (cmd, _, fullNm) =>
+    if skipDeclNames.any (fun sn => sn == fullNm || userName sn == fullNm || lastNameComponent (userName sn) == lastNameComponent fullNm && sn == targetKernel) then
+      []
+    else
+      let spans := collectIdentSpansMatching src cmd.stx targetKernel
+      let extraSpans :=
+        if matchUnqual && uTarget != targetKernel then
+          collectIdentSpansMatching src cmd.stx uTarget
+        else []
+      let leafSpans :=
+        if matchUnqual && leafTarget != uTarget.toString && !leafTarget.isEmpty then
+          collectIdentSpansMatching src cmd.stx (Name.mkSimple leafTarget)
+        else []
+      let allSpans := (spans ++ extraSpans ++ leafSpans).foldl (init := ([] : List SubtreeAnchor)) fun acc a =>
+        if acc.any (fun b => b.span.startByte == a.span.startByte && b.span.endByte == a.span.endByte) then
+          acc
+        else a :: acc
+      allSpans.filterMap fun anc => mkTextPatch? anc canonCallTxt
+
+/-- Expand a command anchor to consume its full standalone line (leading spaces + trailing `\n`)
+    for clean deletion patches. -/
+def expandCommandDeletePatch (src : SourceBytes) (cmd : ParsedCommand) : RawSpanPatch :=
+  let (ls, le) := expandToFullLineIfAlone src cmd.anchor.span.startByte.val cmd.anchor.span.endByte.val
+  let delAnc :=
+    match mkRangeAnchor? src cmd.anchor.nodeKind ls le with
+    | some a => a
+    | none   => cmd.anchor
+  RawSpanPatch.delete delAnc
 
 /-! ### Section 7: Batch Hoist Planning & Patch Assembly -/
 

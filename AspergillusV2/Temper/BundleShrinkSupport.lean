@@ -192,8 +192,11 @@ def detectHoistCandidateModules (env : Environment) (targetMods : List NonEmptyT
         else []
     if targets.length < 2 then acc
     else
-      let rep := analyzeNearMissClones targets
-      if rep.clusters.isEmpty then acc else acc.insert modStr
+      let auRep := analyzeNearMissClones targets
+      if !auRep.clusters.isEmpty then acc.insert modStr
+      else
+        let stitchRep := Stitch.analyzeStitchAbstractions (collectStitchItemsFromTargets targets)
+        if stitchRep.abstractions.isEmpty then acc else acc.insert modStr
 
 /-- Pure fast-path predicate for `Temper.Local` only: true iff module `modName` has a
     `reexportWrapperTheorem`, `aliasHypothesis`, or `else if` scalar-chain candidate. -/
