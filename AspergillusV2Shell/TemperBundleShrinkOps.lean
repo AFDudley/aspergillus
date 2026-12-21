@@ -1,6 +1,7 @@
 import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
+import AspergillusV2.Types.Values.Digest
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.Dedupe
 import AspergillusV2.Certificate
@@ -10,8 +11,10 @@ import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2.Temper.BundleShrinkSupport
+import AspergillusV2.Temper.CacheKey
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.ContractionOps
+import AspergillusV2Shell.TemperCacheOps
 
 /-!
   Thin shell runner for `Temper.Naming`, `Temper.Bundle`, and `Temper.ShrinkProof`
@@ -666,10 +669,49 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
 termination_by src.raw.size - parserState.pos.byteIdx
 decreasing_by omega
 
-/-- Run one `DirtyCmdSnapshot` probe inside a Phase B worker thread. -/
+/-- Run one `DirtyCmdSnapshot` probe inside a Phase B worker thread, consulting and recording
+    content-addressed declaration-level fixpoint stamps when `declCacheCtx?` is supplied. -/
 private def runDirtyCmdProbe (fileName : String) (totalBytes : Nat) (fileValid : totalBytes ≤ maxFileBytes)
-    (maxHeartbeatsPerProbe : Nat) (runPostContraction : Bool) (snap : DirtyCmdSnapshot) :
+    (maxHeartbeatsPerProbe : Nat) (runPostContraction : Bool)
+    (declCacheCtx? : Option (System.FilePath × ContentDigest)) (snap : DirtyCmdSnapshot) :
     IO CmdProbeOutcome := do
+  let declKeyInfo? : Option (System.FilePath × ContentDigest × NonEmptyText × AspergillusV2.Temper.CacheKey.DeclCacheRole) :=
+    declCacheCtx?.map fun (cacheDir, moduleEnvDigest) =>
+      let declNameStr :=
+        match snap.declIdent? with
+        | some nm => nm.toString
+        | none    => s!"cmd@{snap.lineStart}"
+      let declRole : AspergillusV2.Temper.CacheKey.DeclCacheRole :=
+        if snap.declRewrittenOrBloated then .rewrittenOrBloated else .regular
+      (cacheDir, moduleEnvDigest, NonEmptyText.ofOr "<decl>" declNameStr, declRole)
+  let mkDeclKey (cacheDir : System.FilePath) (moduleEnvDigest : ContentDigest)
+      (declNameNe : NonEmptyText) (declRole : AspergillusV2.Temper.CacheKey.DeclCacheRole)
+      (cmdBytes : ByteArray) : System.FilePath × ContentDigest :=
+    (cacheDir, AspergillusV2.Temper.CacheKey.computeDeclCacheKey {
+      moduleEnvDigest  := moduleEnvDigest
+      declName         := declNameNe
+      declSourceDigest := AspergillusV2.Temper.CacheKey.sha256 cmdBytes
+      declRole         := declRole
+    })
+  match declKeyInfo? with
+  | some (cacheDir, envDig, declNameNe, declRole) =>
+    let (_, declKey) := mkDeclKey cacheDir envDig declNameNe declRole snap.cmdSrc.raw
+    if ← AspergillusV2Shell.TemperCacheOps.isDeclFixpointCached cacheDir declKey then
+      return {
+        cmdIdx       := snap.cmdIdx
+        patch?       := none
+        declIdent?   := snap.declIdent?
+        accepted     := []
+        rejected     := []
+        origCst      := snap.origCst
+        finalCst     := snap.origCst
+        origDag      := snap.origDag
+        finalDag     := snap.origDag
+        origHb       := snap.origHb.val
+        finalHb      := snap.origHb.val
+        haveLetSaved := 0
+      }
+  | none => pure ()
   let cmdStartMs ← IO.monoMsNow
   let origMetrics : ProofMetrics := {
     cstNodes   := FiniteCount.saturate snap.origCst
@@ -687,6 +729,11 @@ private def runDirtyCmdProbe (fileName : String) (totalBytes : Nat) (fileValid :
         maxHeartbeatsPerProbe shrunkSrc
     else
       pure shrunkSrc
+  match declKeyInfo? with
+  | some (cacheDir, envDig, declNameNe, declRole) =>
+    let (_, stampKey) := mkDeclKey cacheDir envDig declNameNe declRole finalCmdSrc.raw
+    AspergillusV2Shell.TemperCacheOps.recordDeclFixpointClean cacheDir stampKey
+  | none => pure ()
   let haveLetSaved :=
     if finalCmdSrc.size < shrunkSrc.size then shrunkSrc.size - finalCmdSrc.size else 0
   let changed := finalCmdSrc.raw != snap.cmdSrc.raw
@@ -756,7 +803,8 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
     (protectedNames : Std.HashSet String := {})
     (rewrittenOrBloatedNames : Std.HashSet String := {})
     (verifyDeadPrivatesWithElab : Bool := true)
-    (maxIntraFileThreads : Nat := maxIntraFileProbeThreads) :
+    (maxIntraFileThreads : Nat := maxIntraFileProbeThreads)
+    (declCacheCtx? : Option (System.FilePath × ContentDigest) := none) :
     IO (Except String (ShrinkPassReport × Option Environment)) := do
   let some srcStr := String.fromUTF8? src.raw
     | return .error s!"file '{fileName}' is not valid UTF-8"
@@ -779,7 +827,7 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
   }
   let dirtyOutcomesArr ←
     mapBoundedParallel maxIntraFileThreads dirtyCmds.toArray emptyOutcome
-      (runDirtyCmdProbe fileName src.size src.valid maxHeartbeatsPerProbe runPostContraction)
+      (runDirtyCmdProbe fileName src.size src.valid maxHeartbeatsPerProbe runPostContraction declCacheCtx?)
   let haveLetOutcomesArr ←
     if runPostContraction then
       mapBoundedParallel maxIntraFileThreads haveLetOnlyCmds.toArray (none : Option (Nat × RawSpanPatch × Nat))

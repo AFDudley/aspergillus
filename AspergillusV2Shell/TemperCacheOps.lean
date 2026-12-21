@@ -76,6 +76,26 @@ def computeImportsOleanDigests (searchPath : Lean.SearchPath) (imports : Array L
           entries := { moduleName := modNe, oleanDigest := dig } :: entries
   return sortDepDigests entries
 
+/-- Same as `computeImportsOleanDigests`, memoizing each `.olean` file's SHA-256 digest in
+    `memoRef` for the duration of a single phase (never reuse across a `lake build`). -/
+def computeImportsOleanDigestsMemo (memoRef : IO.Ref (Std.HashMap String ContentDigest))
+    (searchPath : Lean.SearchPath) (imports : Array Lean.Import) :
+    IO (List DepDigestEntry) := do
+  let mut entries : List DepDigestEntry := []
+  for imp in imports do
+    if let .ok modNe := NonEmptyText.parse imp.module.toString then
+      if let some oleanPath ← searchPath.findModuleWithExt "olean" imp.module then
+        let key := oleanPath.toString
+        let memo ← memoRef.get
+        match memo[key]? with
+        | some dig =>
+          entries := { moduleName := modNe, oleanDigest := dig } :: entries
+        | none =>
+          if let .ok dig ← hashFileBytes oleanPath then
+            memoRef.set (memo.insert key dig)
+            entries := { moduleName := modNe, oleanDigest := dig } :: entries
+  return sortDepDigests entries
+
 private def isStampPresent (stampPath : System.FilePath) : IO Bool := do
   match ← probePath stampPath with
   | .ok .regularFile => return true

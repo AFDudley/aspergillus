@@ -6047,6 +6047,115 @@ private def runTemperParSharedE2E (ops : HarnessOps) (bin template scratch : Sys
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperCacheCliE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "temper-cache-cli"
+  try
+    freshCopy template dir
+    applyEdit dir (.append domainFile (
+      "\nprivate def unusedCacheDomainHelper (c : FixtureDomain.Color) : FixtureDomain.Color := c.next\n"))
+    applyEdit dir (.append inspectFile (
+      "\nprivate def unusedCacheInspectHelper (c : FixtureDomain.Color) : FixtureDomain.Color := c.next\n" ++
+      "\ntheorem cacheBloatedThm (a b : Nat) : (a + 0) + b = b + a := by\n" ++
+      "  have h1 : a + 0 = a := Nat.add_zero a\n" ++
+      "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
+      "  rw [h1]\n" ++
+      "  exact h2\n"))
+    let built1 ← runIn ops dir "lake" #["build"] lakeEnv
+    if built1.exitCode != 0 then
+      return .error (failureText "temper-cache-cli fixture build #1 failed" built1)
+    let domPath := dir / domainFile
+    let inspPath := dir / inspectFile
+    let cacheDir := dir / ".lake" / "build" / AspergillusV2.Temper.CacheKey.temperCacheSubdirName
+    -- Run 1 (COLD): shrinks, deletes dead privates, rebuilds, verifies Certificate, writes stamps.
+    let t1a ← IO.monoMsNow
+    let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    let t1b ← IO.monoMsNow
+    let run1Ms := t1b - t1a
+    if run1.exitCode != 0 then
+      return .error (failureText "temper-cache-cli run1 exited non-zero" run1)
+    match Json.parse run1.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from temper-cache-cli run1 ({e})\n{run1.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? Nat "contractionCandidates" with
+      | .ok true, .ok 0 => pure ()
+      | _, _ => return .error s!"unexpected temper-cache-cli run1 JSON: {run1.stdout}"
+    let afterDom1 ← IO.FS.readBinFile domPath
+    let afterInsp1 ← IO.FS.readBinFile inspPath
+    let some dStr1 := String.fromUTF8? afterDom1 | return .error "run1 domain not UTF-8"
+    let some iStr1 := String.fromUTF8? afterInsp1 | return .error "run1 inspect not UTF-8"
+    if hasSub dStr1 "unusedCacheDomainHelper" then
+      return .error s!"run1 did not delete unusedCacheDomainHelper:\n{dStr1}"
+    if hasSub iStr1 "unusedCacheInspectHelper" then
+      return .error s!"run1 did not delete unusedCacheInspectHelper:\n{iStr1}"
+    if hasSub iStr1 "have h1 : a + 0 = a" then
+      return .error s!"run1 did not shrink cacheBloatedThm:\n{iStr1}"
+    -- Verify stamps exist strictly under <buildDir>/aspergillus-temper-cache/.
+    let entries1 ← cacheDir.readDir
+    let modStamps1 := entries1.toList.filter fun e =>
+      e.fileName.startsWith "mod-" && e.fileName.endsWith ".stamp"
+    let declStamps1 := entries1.toList.filter fun e =>
+      e.fileName.startsWith "decl-" && e.fileName.endsWith ".stamp"
+    if modStamps1.isEmpty then
+      return .error s!"expected mod-*.stamp files under {cacheDir}, found: {entries1.toList.map (·.fileName)}"
+    if declStamps1.isEmpty then
+      return .error s!"expected decl-*.stamp files under {cacheDir}, found: {entries1.toList.map (·.fileName)}"
+    -- Run 2 (CACHED): zero edits, byte-identical, faster cache hit.
+    let t2a ← IO.monoMsNow
+    let run2 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    let t2b ← IO.monoMsNow
+    let run2Ms := t2b - t2a
+    if run2.exitCode != 0 then
+      return .error (failureText "temper-cache-cli run2 exited non-zero" run2)
+    match Json.parse run2.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from temper-cache-cli run2 ({e})\n{run2.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? Nat "contractionCandidates" with
+      | .ok true, .ok 0 => pure ()
+      | _, _ => return .error s!"unexpected temper-cache-cli run2 JSON: {run2.stdout}"
+    let afterDom2 ← IO.FS.readBinFile domPath
+    let afterInsp2 ← IO.FS.readBinFile inspPath
+    if afterDom2 != afterDom1 || afterInsp2 != afterInsp1 then
+      return .error "temper-cache-cli run2 was NOT byte-identical!"
+    if !(run2Ms < run1Ms) then
+      return .error s!"expected cached run2 ({run2Ms}ms) to be faster than cold run1 ({run1Ms}ms)"
+    -- Run 3 (INVALIDATION): mutate inspectFile by adding a new dead private helper & bloated proof.
+    applyEdit dir (.append inspectFile (
+      "\nprivate def unusedCacheInspectHelper2 (c : FixtureDomain.Color) : FixtureDomain.Color := c.next\n" ++
+      "\ntheorem cacheBloatedThm2 (a b : Nat) : (0 + a) + b = b + a := by\n" ++
+      "  have h1 : 0 + a = a := Nat.zero_add a\n" ++
+      "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
+      "  rw [h1]\n" ++
+      "  exact h2\n"))
+    let built3 ← runIn ops dir "lake" #["build"] lakeEnv
+    if built3.exitCode != 0 then
+      return .error (failureText "temper-cache-cli fixture build #3 failed" built3)
+    let run3 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run3.exitCode != 0 then
+      return .error (failureText "temper-cache-cli run3 exited non-zero" run3)
+    match Json.parse run3.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid JSON from temper-cache-cli run3 ({e})\n{run3.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok", j.getObjValAs? Nat "contractionCandidates" with
+      | .ok true, .ok 0 => pure ()
+      | _, _ => return .error s!"unexpected temper-cache-cli run3 JSON: {run3.stdout}"
+    let afterInsp3 ← IO.FS.readBinFile inspPath
+    let some iStr3 := String.fromUTF8? afterInsp3 | return .error "run3 inspect not UTF-8"
+    if hasSub iStr3 "unusedCacheInspectHelper2" then
+      return .error s!"cache failed to invalidate on run3 (unusedCacheInspectHelper2 still present):\n{iStr3}"
+    if hasSub iStr3 "have h1 : 0 + a = a" then
+      return .error s!"cache failed to invalidate on run3 (cacheBloatedThm2 not shrunk):\n{iStr3}"
+    let chkOut ← ops.runCmd bin #["--json", "check", dir.toString] "." lakeEnv
+    if chkOut.exitCode != 0 then
+      return .error (failureText "temper-cache-cli post-run3 check failed" chkOut)
+    let chkT ← ops.runCmd bin #["--json", "temper", "--check", dir.toString] "." lakeEnv
+    if chkT.exitCode != 0 then
+      return .error (failureText "temper-cache-cli post-run3 temper --check failed" chkT)
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -6139,7 +6248,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("temper-cache-key / pure SHA-256 NIST vectors, self/toolchain/.olean digests, injective framing, stamp hit & 1-byte invalidation",
       runTemperCacheKeyE2E scratch),
     ("temper-par-shared / planSharedBaseBatches, --module A,B shared-base batch worker, intra-file parallel probe determinism & idempotence",
-      runTemperParSharedE2E ops bin template scratch searchPathMutex lakeEnv)]
+      runTemperParSharedE2E ops bin template scratch searchPathMutex lakeEnv),
+    ("temper-cache-cli / module + decl content-addressed cache stamps, cold/cached speedup, byte-identity & 1-byte invalidation",
+      runTemperCacheCliE2E ops bin template scratch lakeEnv)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

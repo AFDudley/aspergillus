@@ -522,6 +522,37 @@ def computeModuleCacheKey (inp : ModuleCacheInputs) : ContentDigest :=
 def computeDeclCacheKey (inp : DeclCacheInputs) : ContentDigest :=
   sha256 (encodeDeclCachePreimage inp)
 
+/-- Hash a canonically sorted list of strings using injective length-prefixed framing. -/
+def digestSortedStrings (xs : List String) : ContentDigest :=
+  let sorted := xs.mergeSort (· ≤ ·)
+  sha256 (encodeFramedFields (sorted.map strToBytes)).toByteArray
+
+/-- Hash sorted protected closure declaration names into a canonical `ContentDigest`. -/
+def computeProtectedRootsDigest (protectedNames : List String) : ContentDigest :=
+  digestSortedStrings protectedNames
+
+/-- Hash per-module hoist/bundle flags together with sorted bloat hotspot names. -/
+def computeRewrittenOrBloatedDigest (hasHoist hasBundle : Bool)
+    (bloatHotspots : List String) : ContentDigest :=
+  let flags := [
+    if hasHoist then "hoist=1" else "hoist=0",
+    if hasBundle then "bundle=1" else "bundle=0"
+  ]
+  digestSortedStrings (flags ++ bloatHotspots)
+
+/-- Hash the module-level environment inputs shared by all declaration-level cache keys. -/
+def computeModuleEnvDigest (binDigest tcDigest glossaryDigest : ContentDigest)
+    (depDigests : List DepDigestEntry) : ContentDigest :=
+  let sortedDeps := sortDepDigests depDigests
+  let depFields := sortedDeps.flatMap fun d =>
+    [strToBytes d.moduleName.raw, strToBytes d.oleanDigest.raw]
+  let allFields :=
+    [strToBytes "aspergillus-temper-modenv-v1",
+     strToBytes binDigest.raw,
+     strToBytes tcDigest.raw,
+     strToBytes glossaryDigest.raw] ++ depFields
+  sha256 (encodeFramedFields allFields).toByteArray
+
 /-- Subdirectory under Lake's decoded `buildDir` holding temper cache stamps. -/
 def temperCacheSubdirName : String := "aspergillus-temper-cache"
 

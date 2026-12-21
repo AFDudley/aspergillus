@@ -190,7 +190,9 @@ def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : Source
         hdrErrs := (← msg.toString) :: hdrErrs
     return failClosed s!"header parse error in '{fileName}': {String.intercalate "; " hdrErrs.reverse}"
   let cmdState0 := Elab.Command.mkState baseEnv {} effOpts
-  let cmdState := { cmdState0 with infoState := { cmdState0.infoState with enabled := collectInfoTrees } }
+  -- Keep `infoState.enabled := true`: Lean 4.35 `Language.Lean.process.parseCmd` unconditionally
+  -- indexes `infoSt.trees[0]!` and panics when disabled. `collectInfoTrees` still gates walking.
+  let cmdState := cmdState0
   let hb0 ← IO.getNumHeartbeats
   let st ←
     match ← (Elab.IO.processCommands inputCtx initParserSt cmdState).toBaseIO with
