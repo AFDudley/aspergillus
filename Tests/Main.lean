@@ -5176,6 +5176,198 @@ private def runTemperBundleAutoE2E (ops : HarnessOps)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperPremiseBundleAutoE2E (ops : HarnessOps)
+    (searchPathMutex : Std.Mutex Unit) (scratch : System.FilePath) :
+    IO (Except String Unit) := do
+  let dir := scratch / "temper-premise-bundle-auto-e2e"
+  let beforeDir := dir / "before"
+  let afterDir := dir / "after"
+  let srcStr :=
+    "namespace BundlePremise\n\n" ++
+    "theorem protectedThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n < 11 := by\n" ++
+    "  omega\n\n" ++
+    "theorem thmA (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≠ 0 := by\n" ++
+    "  exact Nat.ne_of_gt hPos\n\n" ++
+    "theorem thmB (n : Nat) (hPos : 0 < n) (hBound : n < 10) : 0 < n ∧ n ≤ 9 := by\n" ++
+    "  constructor\n" ++
+    "  · exact hPos\n" ++
+    "  · omega\n\n" ++
+    "theorem termThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≠ 0 :=\n" ++
+    "  Nat.ne_of_gt hPos\n\n" ++
+    "theorem calledThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≤ 10 := by\n" ++
+    "  omega\n\n" ++
+    "theorem callerOfCalled : 5 ≤ 10 :=\n" ++
+    "  calledThm 5 (by decide) (by decide)\n\n" ++
+    "end BundlePremise\n"
+  try
+    IO.FS.createDirAll beforeDir
+    IO.FS.createDirAll afterDir
+    let sysroot ←
+      match ← compileLeanFiles ops beforeDir [("BundlePremiseFixture", srcStr)] with
+      | .ok sr => pure sr
+      | .error e => return .error s!"compiling BundlePremiseFixture failed: {e}"
+    let spBefore : Lean.SearchPath := [beforeDir, sysroot / "lib" / "lean"]
+    let loadedPair : Except String (Lean.Environment × Lean.Environment) ←
+      searchPathMutex.atomically do
+        let prevSp ← Lean.searchPathRef.get
+        let ea ←
+          try
+            Lean.searchPathRef.set spBefore
+            let e ← Lean.importModules #[{ module := `BundlePremiseFixture }] {} (loadExts := false)
+            pure (Except.ok e)
+          catch err =>
+            pure (Except.error s!"import BundlePremiseFixture (before) failed: {err}")
+          finally
+            Lean.searchPathRef.set prevSp
+        let eb ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers [sysroot / "lib" / "lean"]
+          #[{ module := `Init }]
+        match ea, eb with
+        | .ok a, .ok b => return Except.ok (a, b)
+        | .error e, _ => return Except.error e
+        | _, .error e => return Except.error s!"preload Init failed: {e}"
+    let (envPrem, baseEnv) ←
+      match loadedPair with
+      | .ok pair => pure pair
+      | .error e => return .error e
+    let srcBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse srcStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let cmds ←
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv "BundlePremiseFixture.lean" srcBytes with
+      | .ok (_, cs) => pure cs
+      | .error e => return .error s!"parse BundlePremiseFixture failed: {e}"
+
+    let modNe := AspergillusV2.Types.Values.NonEmptyText.ofLiteral "BundlePremiseFixture"
+    let candModsBefore := AspergillusV2.Temper.Bundle.detectPremiseBundleCandidateModules
+      envPrem [modNe] [`BundlePremise.protectedThm]
+    if !candModsBefore.contains "BundlePremiseFixture" then
+      return .error "detectPremiseBundleCandidateModules failed to detect BundlePremiseFixture"
+
+    -- 1. Automatic Fca.buildTheoremPremiseContext -> ConceptBundleSpec synthesis.
+    let specs := AspergillusV2.Temper.Bundle.synthesizePremiseBundleSpecs
+      envPrem [`BundlePremiseFixture] cmds srcBytes [`BundlePremise.protectedThm]
+    if specs.length != 1 then
+      return .error s!"expected exactly 1 synthesized premise bundle spec, got {specs.length}: {repr specs}"
+    let some spec := specs.head?
+      | return .error "missing synthesized premise bundle spec"
+    if spec.fields.length != 2 then
+      return .error s!"expected 2 shared Prop premises (hPos, hBound), got {spec.fields.length}"
+    let memberNames := spec.members.map (fun (m : AspergillusV2.Temper.Bundle.ConceptMemberSpec) => m.declName)
+    if memberNames.contains `BundlePremise.protectedThm then
+      return .error s!"protected theorem was included in premise bundle: {repr memberNames}"
+    if memberNames.contains `BundlePremise.termThm then
+      return .error s!"term-mode theorem was included in premise bundle: {repr memberNames}"
+    if memberNames.contains `BundlePremise.calledThm then
+      return .error s!"referenced theorem with call site was included in premise bundle: {repr memberNames}"
+    if memberNames != [`BundlePremise.thmA, `BundlePremise.thmB] then
+      return .error s!"unexpected premise bundle members: {repr memberNames}"
+
+    -- Protecting thmA as well leaves only one eligible theorem -> [].
+    let specsBlocked := AspergillusV2.Temper.Bundle.synthesizePremiseBundleSpecs
+      envPrem [`BundlePremiseFixture] cmds srcBytes
+      [`BundlePremise.protectedThm, `BundlePremise.thmA]
+    if !specsBlocked.isEmpty then
+      return .error s!"expected [] when only 1 eligible sibling remains, got {specsBlocked.length}"
+
+    -- 2. Run TemperBundleShrinkOps.runBundlePass (PascalCase synthesis, zero _1 gensym).
+    let repPascal ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runBundlePass
+          baseEnv "BundlePremiseFixture.lean" srcBytes specs "" `BundlePremise [modNe] with
+      | .ok r => pure r
+      | .error e => return .error s!"runBundlePass (premise PascalCase) failed: {e}"
+    let some outPascal := String.fromUTF8? repPascal.afterSource.raw
+      | return .error "premise-bundled PascalCase output is not valid UTF-8"
+    if !hasSub outPascal "structure PosBound (n : Nat) : Prop where" then
+      return .error s!"missing synthesized Prop structure PosBound:\n{outPascal}"
+    if !hasSub outPascal "@[simp] theorem PosBound.hPos_mk" ||
+       !hasSub outPascal "@[simp] theorem PosBound.hBound_mk" then
+      return .error s!"missing @[simp] projection lemmas on PosBound:\n{outPascal}"
+    if !hasSub outPascal "theorem thmA (n : Nat) (hBundle : PosBound n) : n ≠ 0 := by" then
+      return .error s!"thmA signature not rewritten to bundled Prop structure:\n{outPascal}"
+    if !hasSub outPascal "theorem thmB (n : Nat) (hBundle : PosBound n) : 0 < n ∧ n ≤ 9 := by" then
+      return .error s!"thmB signature not rewritten to bundled Prop structure:\n{outPascal}"
+    if !hasSub outPascal "theorem protectedThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n < 11 := by\n  omega" then
+      return .error s!"protectedThm was modified:\n{outPascal}"
+    if !hasSub outPascal "theorem termThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≠ 0 :=\n  Nat.ne_of_gt hPos" then
+      return .error s!"termThm was modified:\n{outPascal}"
+    if !hasSub outPascal "theorem calledThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≤ 10 := by\n  omega" then
+      return .error s!"calledThm was modified:\n{outPascal}"
+    if hasSub outPascal "_1" then
+      return .error s!"unexpected gensym _1 suffix in premise-bundled output:\n{outPascal}"
+
+    -- Confirm the bundled output elaborates cleanly and kernel-replays with standard axioms only.
+    let elabAfter ← AspergillusV2Shell.TemperOps.elaborateCandidate
+      baseEnv "BundlePremiseFixture.lean" repPascal.afterSource
+    if !elabAfter.isAccepted ||
+       elabAfter.replay != AspergillusV2.ShellSupport.ReplayStatus.clean ||
+       !elabAfter.nonStandardAxioms.isEmpty then
+      return .error s!"post-premise-bundle elaboration/replay invalid: errors={repr elabAfter.errors} axioms={repr elabAfter.nonStandardAxioms} replay={repr elabAfter.replay}"
+
+    -- 3. Run downstream ShrinkProof pass on the bundled buffer.
+    let protSet : Std.HashSet String := ({} : Std.HashSet String).insert "BundlePremise.protectedThm"
+    let rewrittenSet : Std.HashSet String :=
+      repPascal.rewrittenDecls.foldl (fun s n => s.insert n.toString) {}
+    let shrinkRep ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass
+          baseEnv "BundlePremiseFixture.lean" repPascal.afterSource 200000 true protSet rewrittenSet with
+      | .ok r => pure r
+      | .error e => return .error s!"runShrinkProofPass after premise bundle failed: {e}"
+    let elabShrunk ← AspergillusV2Shell.TemperOps.elaborateCandidate
+      baseEnv "BundlePremiseFixture.lean" shrinkRep.afterSource
+    if !elabShrunk.isAccepted ||
+       elabShrunk.replay != AspergillusV2.ShellSupport.ReplayStatus.clean ||
+       !elabShrunk.nonStandardAxioms.isEmpty then
+      return .error s!"post-shrink premise-bundle elaboration/replay invalid: errors={repr elabShrunk.errors} axioms={repr elabShrunk.nonStandardAxioms} replay={repr elabShrunk.replay}"
+
+    -- 4. Glossary-guided naming path also compiles & replays cleanly with zero gensym.
+    let glossaryMd := "- **BoundedRange**: shared pos bound numeric range invariant\n"
+    let repGloss ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runBundlePass
+          baseEnv "BundlePremiseFixture.lean" srcBytes specs glossaryMd `BundlePremise [modNe] with
+      | .ok r => pure r
+      | .error e => return .error s!"runBundlePass (premise glossary) failed: {e}"
+    let some outGloss := String.fromUTF8? repGloss.afterSource.raw
+      | return .error "premise-bundled glossary output is not valid UTF-8"
+    if !hasSub outGloss "structure BoundedRange (n : Nat) : Prop where" ||
+       !hasSub outGloss "theorem thmA (n : Nat) (hBundle : BoundedRange n) : n ≠ 0 := by" ||
+       !hasSub outGloss "theorem thmB (n : Nat) (hBundle : BoundedRange n) : 0 < n ∧ n ≤ 9 := by" then
+      return .error s!"glossary premise bundle did not emit BoundedRange:\n{outGloss}"
+
+    -- 5. Fixpoint idempotence: compile bundled output to .olean and verify
+    -- synthesizePremiseBundleSpecs returns [].
+    let _ ←
+      match ← compileLeanFiles ops afterDir [("BundlePremiseFixture", outPascal)] with
+      | .ok sr => pure sr
+      | .error e => return .error s!"compiling premise-bundled output failed: {e}"
+    let spAfter : Lean.SearchPath := [afterDir, sysroot / "lib" / "lean"]
+    let envAfterRes : Except String Lean.Environment ←
+      searchPathMutex.atomically do
+        let prevSp ← Lean.searchPathRef.get
+        try
+          Lean.searchPathRef.set spAfter
+          let e ← Lean.importModules #[{ module := `BundlePremiseFixture }] {} (loadExts := false)
+          return Except.ok e
+        catch err =>
+          return Except.error s!"import bundled BundlePremiseFixture failed: {err}"
+        finally
+          Lean.searchPathRef.set prevSp
+    let envAfter ←
+      match envAfterRes with
+      | .ok e => pure e
+      | .error e => return .error e
+    let cmdsAfter ←
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv "BundlePremiseFixture.lean" repPascal.afterSource with
+      | .ok (_, cs) => pure cs
+      | .error e => return .error s!"parse post-premise-bundle output failed: {e}"
+    let specsAfter := AspergillusV2.Temper.Bundle.synthesizePremiseBundleSpecs
+      envAfter [`BundlePremiseFixture] cmdsAfter repPascal.afterSource [`BundlePremise.protectedThm]
+    if !specsAfter.isEmpty then
+      return .error s!"expected [] on already-bundled theorems (fixpoint idempotence), got {specsAfter.length}: {repr specsAfter}"
+    return .ok ()
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runTemperApplyBundleCliE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
     (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
   let dir := scratch / "temper-apply-bundle"
@@ -5342,7 +5534,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("temper-bundle-shrink / Temper.Naming, Temper.Bundle, Temper.ShrinkProof, negative controls (DAG/heartbeat/axiom), determinism & idempotence",
       runTemperBundleShrinkE2E ops searchPathMutex scratch),
     ("temper-bundle-auto / automatic Fca -> ConceptBundleSpec synthesis, extends rewrite, deriving, glossary, protected skip & fixpoint idempotence",
-      runTemperBundleAutoE2E ops searchPathMutex scratch)]
+      runTemperBundleAutoE2E ops searchPathMutex scratch),
+    ("temper-premise-bundle-auto / automatic Fca.buildTheoremPremiseContext -> Prop structure bundling, shrink pass, protected/term/callsite skip & fixpoint idempotence",
+      runTemperPremiseBundleAutoE2E ops searchPathMutex scratch)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

@@ -38,6 +38,32 @@ structure BundledFieldSpec where
   canonicalTypeKey : NonEmptyText
   deriving Repr, BEq, DecidableEq
 
+/-- One parameter binder `(x : T)` on a `Prop`-level premise bundle structure. -/
+structure BundledParamSpec where
+  paramName : NonEmptyText
+  paramType : NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether a concept bundle emits a `Type`-level `structure` (for `extends` rewriting) or a
+    `Prop`-level `structure` (for theorem hypothesis bundling). -/
+inductive BundleKind where
+  | typeStruct
+  | propPremise (params : List BundledParamSpec) (bundleBinderName : NonEmptyText)
+  deriving Repr, BEq, DecidableEq
+
+/-- One slot inside a rewritten theorem's binder telescope (zero raw primitives). -/
+inductive BinderSlot where
+  | kept (src : NonEmptyText)
+  | bundledHere
+  deriving Repr, BEq, DecidableEq
+
+/-- One `have <localName> := <bundleBinder>.<fieldName>` projection binding prepended to a
+    rewritten theorem's `by ...` proof body (zero raw primitives). -/
+structure PremiseUnpackBinding where
+  localName : NonEmptyText
+  fieldName : NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
 /-- How a concept member declaration's replacement source is rendered once `Temper.Naming`
     resolves the bundled structure name (zero magic placeholder tokens). -/
 inductive MemberRewrite where
@@ -46,6 +72,15 @@ inductive MemberRewrite where
       (headerPrefix : NonEmptyText)
       (extraFields  : List NonEmptyText)
       (derivingTail : List NonEmptyText)
+  | bundlePremises
+      (headerPrefix     : NonEmptyText)
+      (binderSlots      : List BinderSlot)
+      (bundleBinderName : NonEmptyText)
+      (paramArgs        : List NonEmptyText)
+      (retAndBy         : NonEmptyText)
+      (unpackBindings   : List PremiseUnpackBinding)
+      (indentSpaces     : FiniteCount)
+      (bodyTail         : NonEmptyText)
   deriving Repr, BEq, DecidableEq
 
 /-- One concept member declaration (theorem, definition, or structure) whose signature/call sites
@@ -66,6 +101,7 @@ structure ConceptBundleSpec where
   fields          : List BundledFieldSpec
   members         : List ConceptMemberSpec
   derivingClasses : List NonEmptyText := []
+  bundleKind      : BundleKind := .typeStruct
   deriving Repr, BEq, DecidableEq
 
 /-- Whether bundling emits a brand-new `structure` + lemmas or reuses an existing structure. -/
@@ -119,17 +155,26 @@ private def shortStructName (nm : Lean.Name) : String :=
   | .str _ s => s
   | other => other.toString
 
-/-- Render the bundled `structure` declaration for `structName`, `fields`, and optional
-    `derivingClasses`. -/
+/-- Render the bundled `structure` declaration for `structName`, `fields`, optional
+    `derivingClasses`, and `bundleKind` (`Type`-level struct or `Prop`-level premise bundle). -/
 def renderStructureDecl (structName : Lean.Name) (fields : List BundledFieldSpec)
-    (derivingClasses : List NonEmptyText := []) : NonEmptyText :=
+    (derivingClasses : List NonEmptyText := [])
+    (bundleKind : BundleKind := .typeStruct) : NonEmptyText :=
   let sn := shortStructName structName
   let fieldLines := fields.map fun f => s!"  {f.fieldName.raw} : {f.fieldTypeSrc.raw}"
-  let derivingLine :=
-    if derivingClasses.isEmpty then []
-    else [s!"  deriving {String.intercalate ", " (derivingClasses.map (·.raw))}"]
-  let body := String.intercalate "\n" (fieldLines ++ derivingLine)
-  NonEmptyText.ofOr "structure Bundle where" s!"structure {sn} where\n{body}\n"
+  match bundleKind with
+  | .typeStruct =>
+    let derivingLine :=
+      if derivingClasses.isEmpty then []
+      else [s!"  deriving {String.intercalate ", " (derivingClasses.map (·.raw))}"]
+    let body := String.intercalate "\n" (fieldLines ++ derivingLine)
+    NonEmptyText.ofOr "structure Bundle where" s!"structure {sn} where\n{body}\n"
+  | .propPremise params _ =>
+    let paramPart :=
+      if params.isEmpty then ""
+      else " " ++ String.intercalate " " (params.map fun p => s!"({p.paramName.raw} : {p.paramType.raw})")
+    let body := String.intercalate "\n" fieldLines
+    NonEmptyText.ofOr "structure Bundle : Prop where" s!"structure {sn}{paramPart} : Prop where\n{body}\n"
 
 /-- Materialize a member's replacement source once `Temper.Naming` resolves `structName`. -/
 private def renderMemberRewrite (structName : Lean.Name) (origin : NameOrigin) :
@@ -146,24 +191,56 @@ private def renderMemberRewrite (structName : Lean.Name) (origin : NameOrigin) :
       if bodyLines.isEmpty then header
       else s!"{header}\n{String.intercalate "\n" bodyLines}"
     NonEmptyText.ofOr "structure Bundle extends" txt
+  | .bundlePremises headerPrefix binderSlots bundleBinderName paramArgs
+      retAndBy unpackBindings indentSpaces bodyTail =>
+    let targetName :=
+      match origin with
+      | .reusedExisting => structName.toString
+      | .fromGlossary | .synthesizedPascal => shortStructName structName
+    let appliedTy :=
+      if paramArgs.isEmpty then targetName
+      else s!"{targetName} {String.intercalate " " (paramArgs.map (·.raw))}"
+    let bundledBinder := s!"({bundleBinderName.raw} : {appliedTy})"
+    let bindersStr := String.intercalate " " <| binderSlots.map fun
+      | .kept s => s.raw
+      | .bundledHere => bundledBinder
+    let pad := String.ofList (List.replicate indentSpaces.val ' ')
+    let haveLines := unpackBindings.map fun u =>
+      s!"{pad}have {u.localName.raw} := {bundleBinderName.raw}.{u.fieldName.raw}\n"
+    let rendered :=
+      s!"{headerPrefix.raw} {bindersStr} {retAndBy.raw}\n" ++
+      String.intercalate "" haveLines ++
+      s!"{pad}{bodyTail.raw}\n"
+    NonEmptyText.ofOr "theorem" rendered
 
-/-- Render `@[simp]` constructor-projection lemmas and an `@[ext]` extensionality lemma for
-    the bundled `structure`. -/
-def renderSimpLemmas (structName : Lean.Name) (fields : List BundledFieldSpec) : List NonEmptyText :=
+/-- Render `@[simp]` constructor-projection lemmas (and an `@[ext]` extensionality lemma for
+    `Type`-level structures) for the bundled `structure`. -/
+def renderSimpLemmas (structName : Lean.Name) (fields : List BundledFieldSpec)
+    (bundleKind : BundleKind := .typeStruct) : List NonEmptyText :=
   let sn := shortStructName structName
   let binders := String.intercalate " " (fields.map fun f => s!"({f.fieldName.raw} : {f.fieldTypeSrc.raw})")
   let args := String.intercalate " " (fields.map fun f => f.fieldName.raw)
-  let projLemmas := fields.map fun f =>
-    NonEmptyText.ofOr "@[simp]"
-      s!"@[simp] theorem {sn}.{f.fieldName.raw}_mk {binders} : ({sn}.mk {args}).{f.fieldName.raw} = {f.fieldName.raw} := rfl\n"
-  let extHyps := String.intercalate " " <| fields.zipIdx.map fun (f, i) =>
-    s!"(h{i} : a.{f.fieldName.raw} = b.{f.fieldName.raw})"
-  let extLemma :=
-    if fields.isEmpty then []
-    else
-      [NonEmptyText.ofOr "@[ext]"
-        s!"@[ext] theorem {sn}.ext \{a b : {sn}} {extHyps} : a = b := by cases a; cases b; simp_all\n"]
-  projLemmas ++ extLemma
+  match bundleKind with
+  | .typeStruct =>
+    let projLemmas := fields.map fun f =>
+      NonEmptyText.ofOr "@[simp]"
+        s!"@[simp] theorem {sn}.{f.fieldName.raw}_mk {binders} : ({sn}.mk {args}).{f.fieldName.raw} = {f.fieldName.raw} := rfl\n"
+    let extHyps := String.intercalate " " <| fields.zipIdx.map fun (f, i) =>
+      s!"(h{i} : a.{f.fieldName.raw} = b.{f.fieldName.raw})"
+    let extLemma :=
+      if fields.isEmpty then []
+      else
+        [NonEmptyText.ofOr "@[ext]"
+          s!"@[ext] theorem {sn}.ext \{a b : {sn}} {extHyps} : a = b := by cases a; cases b; simp_all\n"]
+    projLemmas ++ extLemma
+  | .propPremise params _ =>
+    let implicitParams := String.intercalate " " (params.map fun p => s!"\{{p.paramName.raw} : {p.paramType.raw}}")
+    let namedParams := String.intercalate " " (params.map fun p => s!"({p.paramName.raw} := {p.paramName.raw})")
+    let pfx := if params.isEmpty then "" else implicitParams ++ " "
+    let ctorApp := if params.isEmpty then s!"{sn}.mk {args}" else s!"{sn}.mk {namedParams} {args}"
+    fields.map fun f =>
+      NonEmptyText.ofOr "@[simp]"
+        s!"@[simp] theorem {sn}.{f.fieldName.raw}_mk {pfx}{binders} : ({ctorApp}).{f.fieldName.raw} = {f.fieldName.raw} := rfl\n"
 
 private def renderFullBundleBlock (action : BundleAction) : SourceBytes :=
   match action with
@@ -262,8 +339,8 @@ def planConceptBundle (resolution : ResolvedConceptName) (spec : ConceptBundleSp
       match origin with
       | .reusedExisting => .reuseExisting nm
       | .fromGlossary | .synthesizedPascal =>
-        .defineNew (renderStructureDecl nm spec.fields spec.derivingClasses)
-          (renderSimpLemmas nm spec.fields)
+        .defineNew (renderStructureDecl nm spec.fields spec.derivingClasses spec.bundleKind)
+          (renderSimpLemmas nm spec.fields spec.bundleKind)
     let insertPatch : List RawSpanPatch :=
       match action with
       | .reuseExisting _ => []
@@ -1006,5 +1083,1109 @@ theorem synthesizeStructBundleSpecs_cardinalities
     (hSpec : spec ∈ synthesizeStructBundleSpecs env targetModules cmds src protectedRoots) :
     2 ≤ spec.fields.length ∧ 2 ≤ spec.members.length :=
   synthesizeFromConcepts_cardinalities _ _ protectedRoots {} 0 _ spec hSpec
+
+/-! ### Section 5: Automatic `Fca.buildTheoremPremiseContext → ConceptBundleSpec` Synthesis -/
+
+/-- Whether a syntactic binder group is explicit `(...)` or implicit-like (`{...}`, `⦃...⦄`, `[...]`). -/
+private inductive BinderExplicitness where
+  | explicit
+  | implicitLike
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether a syntactic binder group omits a default value (`:= ...`). -/
+private inductive BinderDefaultState where
+  | noDefault
+  | hasDefault
+  deriving Repr, BEq, DecidableEq
+
+/-- Optional source text of a binder's declared type annotation. -/
+private inductive BinderTypeSrc where
+  | absent
+  | present (src : NonEmptyText)
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether a telescope entry's domain inhabits `Prop` (`Sort 0`). -/
+private inductive DomainSortClass where
+  | propSort
+  | nonPropSort
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether a telescope entry is eligible to be bundled as an explicit non-private `Prop` premise. -/
+private inductive PremiseBundleability where
+  | bundleable
+  | notBundleable
+  deriving Repr, BEq, DecidableEq
+
+/-- One parsed syntactic binder group extracted from a theorem's `declSig` (zero raw primitives). -/
+private structure ParsedBinderGroup where
+  idents       : List Lean.Name
+  typeSrc      : BinderTypeSrc
+  rawSrc       : NonEmptyText
+  explicitness : BinderExplicitness
+  defaultState : BinderDefaultState
+  deriving Repr, BEq
+
+/-- One flattened `forallE` telescope entry paired with its syntactic binder group metadata
+    (zero raw primitives). -/
+private structure TheoremTelescopeEntry where
+  index         : FiniteCount
+  groupIdx      : FiniteCount
+  fv            : Lean.FVarId
+  binderName    : Lean.Name
+  bi            : Lean.BinderInfo
+  dom           : Lean.Expr
+  sortClass     : DomainSortClass
+  typeSrc       : BinderTypeSrc
+  bundleability : PremiseBundleability
+  typeKey       : NonEmptyText
+  absPremKey    : NonEmptyText
+  orderedFVars  : Array Lean.FVarId
+  deriving Repr
+
+/-- Parsed `by ...` theorem metadata paired with its exact source span and telescope. -/
+private structure ParsedTheoremInfo where
+  declName     : Lean.Name
+  constName    : Lean.Name
+  nsPrefix     : Lean.Name
+  anchor       : SubtreeAnchor
+  cmdStx       : Lean.Syntax
+  headerPrefix : NonEmptyText
+  binderGroups : List NonEmptyText
+  entries      : List TheoremTelescopeEntry
+  retType      : Lean.Expr
+  retAndBy     : NonEmptyText
+  indentSpaces : FiniteCount
+  bodyTail     : NonEmptyText
+  deriving Repr
+
+private def applyArgsFold (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (headTy : Lean.Expr) (args : Array Lean.Expr) : Option Lean.Expr :=
+  args.foldl (init := some headTy) fun acc arg =>
+    match acc with
+    | none => none
+    | some ty =>
+      match KernelEnv.peelMData (KernelEnv.unfoldTypeHead constMap ty) with
+      | .forallE _ _ body _ => some (body.instantiate1 arg)
+      | _ => none
+
+private def inferAppSortType (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (localTypes : Std.HashMap Lean.FVarId Lean.Expr)
+    (bvarTypes : List Lean.Expr)
+    (fn : Lean.Expr) (args : Array Lean.Expr) : Option Lean.Expr :=
+  let headTy? : Option Lean.Expr :=
+    match KernelEnv.peelMData fn with
+    | .const nm _ => (constMap[nm]?).map (·.type)
+    | .fvar fv => localTypes[fv]?
+    | .bvar i => bvarTypes[i]?
+    | _ => none
+  headTy?.bind fun hTy => applyArgsFold constMap hTy args
+
+private def isPropDomainGo (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (localTypes : Std.HashMap Lean.FVarId Lean.Expr)
+    (bvarTypes : List Lean.Expr) (cur : Lean.Expr) : Bool :=
+  match cur with
+  | .mdata _ inner => isPropDomainGo constMap localTypes bvarTypes inner
+  | .sort _ => false
+  | .forallE _ d b _ => isPropDomainGo constMap localTypes (d :: bvarTypes) b
+  | .letE _ t _ b _ => isPropDomainGo constMap localTypes (t :: bvarTypes) b
+  | appE =>
+    match inferAppSortType constMap localTypes bvarTypes appE.getAppFn appE.getAppArgs with
+    | some ty =>
+      match KernelEnv.peelMData (KernelEnv.unfoldTypeHead constMap ty) with
+      | .sort .zero => true
+      | _ => false
+    | none => false
+termination_by KernelEnv.exprSize cur
+decreasing_by
+  all_goals simp only [KernelEnv.exprSize]; omega
+
+private def isPropDomain (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (localTypes : Std.HashMap Lean.FVarId Lean.Expr) (e : Lean.Expr) : Bool :=
+  isPropDomainGo constMap localTypes [] e
+
+private def exprHasPrivateConst : Lean.Expr → Bool
+  | .const nm _      => Lean.isPrivateName nm
+  | .app f a         => exprHasPrivateConst f || exprHasPrivateConst a
+  | .lam _ t b _     => exprHasPrivateConst t || exprHasPrivateConst b
+  | .forallE _ t b _ => exprHasPrivateConst t || exprHasPrivateConst b
+  | .letE _ t v b _  => exprHasPrivateConst t || exprHasPrivateConst v || exprHasPrivateConst b
+  | .mdata _ inner   => exprHasPrivateConst inner
+  | .proj _ _ inner  => exprHasPrivateConst inner
+  | _                => false
+
+private def identOccursInSyntax (stx : Lean.Syntax) (target : Lean.Name) : Bool :=
+  match stx with
+  | .ident _ _ nm _ => nm == target
+  | .node _ _ args => args.attach.any fun ⟨a, _⟩ => identOccursInSyntax a target
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+private def lineIndentOf (bs : ByteArray) (pos : Nat) : Nat :=
+  let lineStart := ShellSupport.walkBackIndent bs pos
+  pos - lineStart
+
+private def sameLineBefore (bs : ByteArray) (fromPos toPos : Nat) : Bool :=
+  let rec go (i : Nat) : Bool :=
+    if i < toPos then
+      if bs[i]? == some '\n'.toUInt8 then false else go (i + 1)
+    else true
+  termination_by toPos - i
+  go fromPos
+
+private def parseBinderGroup? (src : SourceBytes) (stx : Lean.Syntax) : Option ParsedBinderGroup :=
+  let kind := stx.getKind
+  match sliceSyntax? src stx with
+  | none => none
+  | some rawStr =>
+    match NonEmptyText.parse rawStr with
+    | .error _ => none
+    | .ok rawNe =>
+      if kind == ``Lean.Parser.Term.explicitBinder then
+        let args := stx.getArgs
+        match args[1]?, args[2]?, args[3]? with
+        | some identsNode, some optType, some optDefault =>
+          let idents := identsNode.getArgs.toList.filterMap fun idS =>
+            if idS.isIdent then some idS.getId else none
+          if idents.isEmpty || idents.length != identsNode.getNumArgs then none
+          else
+            let typeSrc : BinderTypeSrc :=
+              match optType.getArgs[1]? with
+              | some tyStx =>
+                match sliceSyntax? src tyStx with
+                | some ts =>
+                  match NonEmptyText.parse ts with
+                  | .ok ne => .present ne
+                  | .error _ => .absent
+                | none => .absent
+              | none => .absent
+            some {
+              idents       := idents
+              typeSrc      := typeSrc
+              rawSrc       := rawNe
+              explicitness := .explicit
+              defaultState := if isEmptySyntaxNode optDefault then .noDefault else .hasDefault
+            }
+        | _, _, _ => none
+      else if kind == ``Lean.Parser.Term.implicitBinder ||
+              kind == ``Lean.Parser.Term.strictImplicitBinder then
+        let args := stx.getArgs
+        match args[1]?, args[2]? with
+        | some identsNode, some optType =>
+          let idents := identsNode.getArgs.toList.filterMap fun idS =>
+            if idS.isIdent then some idS.getId else none
+          if idents.isEmpty || idents.length != identsNode.getNumArgs then none
+          else
+            let typeSrc : BinderTypeSrc :=
+              match optType.getArgs[1]? with
+              | some tyStx =>
+                match sliceSyntax? src tyStx with
+                | some ts =>
+                  match NonEmptyText.parse ts with
+                  | .ok ne => .present ne
+                  | .error _ => .absent
+                | none => .absent
+              | none => .absent
+            some {
+              idents       := idents
+              typeSrc      := typeSrc
+              rawSrc       := rawNe
+              explicitness := .implicitLike
+              defaultState := .noDefault
+            }
+        | _, _ => none
+      else if kind == ``Lean.Parser.Term.instBinder then
+        let args := stx.getArgs
+        match args[1]? with
+        | some optIdent =>
+          let nm :=
+            match optIdent.getArgs[0]? with
+            | some idS => if idS.isIdent then idS.getId else .anonymous
+            | none => .anonymous
+          some {
+            idents       := [nm]
+            typeSrc      := .absent
+            rawSrc       := rawNe
+            explicitness := .implicitLike
+            defaultState := .noDefault
+          }
+        | none => none
+      else none
+
+private def flattenBinderGroups (groups : List ParsedBinderGroup) :
+    List (Nat × Lean.Name × ParsedBinderGroup) :=
+  groups.zipIdx.flatMap fun (g, gi) =>
+    g.idents.map fun nm => (gi, nm, g)
+
+private def peelTheoremTelescopeGo (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (flat : List (Nat × Lean.Name × ParsedBinderGroup))
+    (idx : Nat) (localTys : Std.HashMap Lean.FVarId Lean.Expr)
+    (cur : Lean.Expr) (acc : List TheoremTelescopeEntry) :
+    Option (List TheoremTelescopeEntry × Lean.Expr) :=
+  match flat with
+  | [] => some (acc.reverse, cur)
+  | (gi, synNm, grp) :: rest =>
+    match KernelEnv.peelMData cur with
+    | .forallE binderName dom body bi =>
+      let fv := Lean.FVarId.mk (Lean.Name.num `_bnd_fv idx)
+      let isProp := isPropDomain constMap localTys dom
+      let ordered := (Lean.collectFVars {} dom).fvarIds
+      let absDom := dom.abstract (ordered.map Lean.Expr.fvar)
+      let absKey := NonEmptyText.ofOr "Prop" (canonicalExprKey absDom)
+      let tyKey := NonEmptyText.ofOr "Prop" (canonicalExprKey dom)
+      let hasTypeSrc := match grp.typeSrc with | .present _ => true | .absent => false
+      let singleExplicit :=
+        grp.explicitness == .explicit && grp.idents.length == 1 &&
+        grp.defaultState == .noDefault &&
+        bi == .default && !synNm.isAnonymous && !synNm.hasMacroScopes &&
+        synNm == binderName && hasTypeSrc
+      let entry : TheoremTelescopeEntry := {
+        index         := FiniteCount.saturate idx
+        groupIdx      := FiniteCount.saturate gi
+        fv            := fv
+        binderName    := synNm
+        bi            := bi
+        dom           := dom
+        sortClass     := if isProp then .propSort else .nonPropSort
+        typeSrc       := grp.typeSrc
+        bundleability :=
+          if isProp && singleExplicit && !exprHasPrivateConst dom then .bundleable
+          else .notBundleable
+        typeKey       := tyKey
+        absPremKey    := absKey
+        orderedFVars  := ordered
+      }
+      peelTheoremTelescopeGo constMap rest (idx + 1) (localTys.insert fv dom)
+        (body.instantiate1 (.fvar fv)) (entry :: acc)
+    | _ => none
+
+private def parseSimpleTheorem?
+    (constMap : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (userThmMap : Std.HashMap Lean.Name (Lean.Name × Lean.ConstantInfo))
+    (src : SourceBytes) (nsPrefix : Lean.Name) (cmd : ShellSupport.ParsedCommand) :
+    Option ParsedTheoremInfo :=
+  if cmd.stx.getKind != ``Lean.Parser.Command.declaration then none
+  else
+    match cmd.stx.getArgs[1]? with
+    | some thmStx =>
+      if thmStx.getKind != ``Lean.Parser.Command.theorem then none
+      else
+        let tArgs := thmStx.getArgs
+        match tArgs[1]?, tArgs[2]?, tArgs[3]? with
+        | some declId, some declSig, some declVal =>
+          if declVal.getKind != ``Lean.Parser.Command.declValSimple then none
+          else
+            match declId.getArgs[0]?, declId.getArgs[1]?,
+                  declSig.getArgs[0]?, declSig.getArgs[1]?,
+                  declVal.getArgs[1]?, declVal.getArgs[3]? with
+            | some idStx, some univs, some bindersNull, some typeSpec, some byStx, some whereNode =>
+              if !idStx.isIdent || !isEmptySyntaxNode univs ||
+                 byStx.getKind != ``Lean.Parser.Term.byTactic ||
+                 !isEmptySyntaxNode whereNode then none
+              else
+                let shortNm := idStx.getId
+                if shortNm.isAnonymous || shortNm.hasMacroScopes then none
+                else
+                  let fullNm := appendName nsPrefix shortNm
+                  match userThmMap[fullNm]? with
+                  | none => none
+                  | some (constNm, ci) =>
+                    let rawBinders := bindersNull.getArgs.toList
+                    if rawBinders.length < 2 then none
+                    else
+                      match rawBinders.mapM (parseBinderGroup? src) with
+                      | none => none
+                      | some groups =>
+                        let flat := flattenBinderGroups groups
+                        match peelTheoremTelescopeGo constMap flat 0 {} ci.type [] with
+                        | none => none
+                        | some (entries, retTy) =>
+                          let hasTwoProps :=
+                            (entries.filter (fun e => e.bundleability == .bundleable)).length ≥ 2
+                          if !hasTwoProps then none
+                          else
+                            match byStx.getArgs[0]?, byStx.getArgs[1]? with
+                            | some byTok, some tacSeq =>
+                              let isBracketed :=
+                                match tacSeq.getArgs[0]? with
+                                | some c => c.getKind == ``Lean.Parser.Tactic.tacticSeqBracketed
+                                | none => false
+                              if isBracketed then none
+                              else
+                                match bindersNull.getPos?, typeSpec.getPos?,
+                                      byTok.getTailPos?, tacSeq.getPos? with
+                                | some bp, some tp, some byEnd, some tacPos =>
+                                  let indentNat :=
+                                    if sameLineBefore src.raw byEnd.byteIdx tacPos.byteIdx then 2
+                                    else lineIndentOf src.raw tacPos.byteIdx
+                                  match sliceByteRange? src cmd.anchor.span.startByte.val bp.byteIdx,
+                                        sliceByteRange? src tp.byteIdx byEnd.byteIdx,
+                                        sliceByteRange? src tacPos.byteIdx cmd.anchor.span.endByte.val with
+                                  | some hdrStr, some retStr, some bodyStr =>
+                                    match NonEmptyText.parse hdrStr,
+                                          NonEmptyText.parse retStr,
+                                          NonEmptyText.parse bodyStr with
+                                    | .ok hdrNe, .ok retNe, .ok bodyNe =>
+                                      some {
+                                        declName     := fullNm
+                                        constName    := constNm
+                                        nsPrefix     := nsPrefix
+                                        anchor       := cmd.anchor
+                                        cmdStx       := cmd.stx
+                                        headerPrefix := hdrNe
+                                        binderGroups := groups.map (·.rawSrc)
+                                        entries      := entries
+                                        retType      := retTy
+                                        retAndBy     := retNe
+                                        indentSpaces := FiniteCount.saturate indentNat
+                                        bodyTail     := bodyNe
+                                      }
+                                    | _, _, _ => none
+                                  | _, _, _ => none
+                                | _, _, _, _ => none
+                            | _, _ => none
+            | _, _, _, _, _, _ => none
+        | _, _, _ => none
+    | none => none
+
+private def collectTargetTheorems (env : Lean.Environment) (targetModules : List Lean.Name) :
+    Std.HashMap Lean.Name (Lean.Name × Lean.ConstantInfo) × Std.HashSet Lean.Name :=
+  let modSet : Std.HashSet String :=
+    targetModules.foldl (fun s m => s.insert m.toString) {}
+  KernelEnv.foldConstants env ({}, {}) fun (thmMap, targetSet) nm ci =>
+    match ci with
+    | .thmInfo _ =>
+      match KernelEnv.moduleNameOf env nm with
+      | some mn =>
+        if modSet.contains mn.toString then
+          let un := KernelEnv.userName nm
+          if !KernelEnv.hasAuxComponent un then
+            (thmMap.insert un (nm, ci), targetSet.insert nm)
+          else (thmMap, targetSet)
+        else (thmMap, targetSet)
+      | none => (thmMap, targetSet)
+    | _ => (thmMap, targetSet)
+
+private def collectReferencedTargets (env : Lean.Environment)
+    (targetConsts : Std.HashSet Lean.Name) : Std.HashSet Lean.Name :=
+  if targetConsts.isEmpty then {}
+  else
+    KernelEnv.foldConstants env {} fun acc caller ci =>
+      let callerUser := KernelEnv.userName caller
+      ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
+        if targetConsts.contains dep && KernelEnv.userName dep != callerUser then
+          s.insert dep
+        else s
+
+private def collectSimpleTheorems (env : Lean.Environment) (targetModules : List Lean.Name)
+    (cmds : List ShellSupport.ParsedCommand) (src : SourceBytes) :
+    Std.HashMap Lean.Name ParsedTheoremInfo × Std.HashSet Lean.Name :=
+  let constMap := KernelEnv.envConstMap env
+  let (userThmMap, targetSet) := collectTargetTheorems env targetModules
+  let referenced := collectReferencedTargets env targetSet
+  let rec go (nsStack : List Lean.Name) (acc : Std.HashMap Lean.Name ParsedTheoremInfo) :
+      List ShellSupport.ParsedCommand → Std.HashMap Lean.Name ParsedTheoremInfo
+    | [] => acc
+    | cmd :: rest =>
+      let kind := cmd.stx.getKind
+      if kind == ``Lean.Parser.Command.namespace then
+        match cmd.stx.getArgs[1]? with
+        | some idStx =>
+          if idStx.isIdent then go (idStx.getId :: nsStack) acc rest
+          else go nsStack acc rest
+        | none => go nsStack acc rest
+      else if kind == ``Lean.Parser.Command.section then
+        go (.anonymous :: nsStack) acc rest
+      else if kind == ``Lean.Parser.Command.end then
+        go (nsStack.drop 1) acc rest
+      else
+        let nsPrefix := foldNsStack nsStack
+        let acc' :=
+          match parseSimpleTheorem? constMap userThmMap src nsPrefix cmd with
+          | some info => acc.insert info.declName info
+          | none => acc
+        go nsStack acc' rest
+  (go [] {} cmds, referenced)
+
+private def entryByFV? (entries : List TheoremTelescopeEntry) (fv : Lean.FVarId) :
+    Option TheoremTelescopeEntry :=
+  entries.find? fun e => e.fv == fv
+
+private def isValidParamEntry (e : TheoremTelescopeEntry) : Bool :=
+  let hasTypeSrc := match e.typeSrc with | .present _ => true | .absent => false
+  e.sortClass == .nonPropSort && !e.bi.isInstImplicit && e.orderedFVars.isEmpty &&
+  !KernelEnv.isSortExpr e.dom && !exprHasPrivateConst e.dom &&
+  !e.binderName.isAnonymous && !e.binderName.hasMacroScopes && hasTypeSrc
+
+private def premIsBundleableWithParams (entries : List TheoremTelescopeEntry)
+    (e : TheoremTelescopeEntry) : Bool :=
+  e.bundleability == .bundleable &&
+  e.orderedFVars.all fun fv =>
+    match entryByFV? entries fv with
+    | some pe => pe.index.val < e.index.val && isValidParamEntry pe
+    | none => false
+
+private def dedupOrderedFVars (lists : List (Array Lean.FVarId)) : List Lean.FVarId :=
+  (lists.foldl (init := ([] : List Lean.FVarId)) fun acc arr =>
+    arr.foldl (init := acc) fun a fv =>
+      if a.contains fv then a else fv :: a).reverse
+
+private def matchPremisesForMember
+    (firstEntries : List TheoremTelescopeEntry)
+    (chosenFirst : List TheoremTelescopeEntry)
+    (member : ParsedTheoremInfo) :
+    Option (List TheoremTelescopeEntry) :=
+  let rec go (used : List Nat) :
+      List TheoremTelescopeEntry → Option (List TheoremTelescopeEntry)
+    | [] => some []
+    | fp :: rest =>
+      let cand? := member.entries.find? fun mp =>
+        !used.contains mp.index.val &&
+        premIsBundleableWithParams member.entries mp &&
+        mp.absPremKey == fp.absPremKey
+      match cand? with
+      | none => none
+      | some mp =>
+        match go (mp.index.val :: used) rest with
+        | none => none
+        | some tail => some (mp :: tail)
+  let _ := firstEntries
+  go [] chosenFirst
+
+private def premNotDependedOn (info : ParsedTheoremInfo) (bundled : List TheoremTelescopeEntry) : Bool :=
+  let bundledFVs := bundled.map (·.fv)
+  let bundledIdxs := bundled.map (·.index.val)
+  let retOk := bundledFVs.all fun fv => !info.retType.containsFVar fv
+  let restOk := info.entries.all fun e =>
+    if bundledIdxs.contains e.index.val then true
+    else bundledFVs.all fun fv => !e.dom.containsFVar fv
+  retOk && restOk
+
+private def matchMemberAligned
+    (firstEntries : List TheoremTelescopeEntry)
+    (alignedFirst : List TheoremTelescopeEntry)
+    (firstParamsLen : Nat)
+    (firstParamTypeKeys : List String)
+    (firstJointKeys : List String)
+    (m : ParsedTheoremInfo) :
+    Option (ParsedTheoremInfo × List TheoremTelescopeEntry) :=
+  match matchPremisesForMember firstEntries alignedFirst m with
+  | none => none
+  | some mPrems =>
+    if !premNotDependedOn m mPrems then none
+    else
+      let mParams := dedupOrderedFVars (mPrems.map (·.orderedFVars))
+      let mParamEntries := mParams.filterMap (entryByFV? m.entries)
+      if mParams.length != firstParamsLen ||
+         mParamEntries.length != firstParamsLen then none
+      else if mParamEntries.map (·.typeKey.raw) != firstParamTypeKeys then none
+      else
+        let mJointKeys := mPrems.map fun mp =>
+          canonicalExprKey (mp.dom.abstract (mParams.toArray.map Lean.Expr.fvar))
+        if mJointKeys != firstJointKeys then none
+        else some (m, mPrems)
+
+private theorem matchMemberAligned_fst
+    (firstEntries alignedFirst : List TheoremTelescopeEntry)
+    (firstParamsLen : Nat) (firstParamTypeKeys firstJointKeys : List String)
+    (m : ParsedTheoremInfo)
+    (q : ParsedTheoremInfo × List TheoremTelescopeEntry)
+    (h : matchMemberAligned firstEntries alignedFirst firstParamsLen
+      firstParamTypeKeys firstJointKeys m = some q) :
+    q.1 = m := by
+  unfold matchMemberAligned at h
+  cases hM : matchPremisesForMember firstEntries alignedFirst m with
+  | none => rw [hM] at h; cases h
+  | some mPrems =>
+    rw [hM] at h; dsimp only at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · cases h
+        · split at h
+          · cases h
+          · cases h; rfl
+
+private def sharedPremiseMatches (first : ParsedTheoremInfo) (rest : List ParsedTheoremInfo) :
+    Option (List TheoremTelescopeEntry × List (ParsedTheoremInfo × List TheoremTelescopeEntry)) :=
+  let eligFirst := first.entries.filter (premIsBundleableWithParams first.entries)
+  let sharedFirst := eligFirst.filter fun fp =>
+    rest.all fun m =>
+      m.entries.any fun mp =>
+        premIsBundleableWithParams m.entries mp && mp.absPremKey == fp.absPremKey
+  -- Greedily pick mutually consistent premises matching every member (distinct indices).
+  let rec alignAll (chosenFirst : List TheoremTelescopeEntry)
+      (remaining : List TheoremTelescopeEntry) :
+      List TheoremTelescopeEntry :=
+    match remaining with
+    | [] => chosenFirst.reverse
+    | fp :: tail =>
+      let trial := fp :: chosenFirst
+      let ok := rest.all fun m => (matchPremisesForMember first.entries trial m).isSome
+      if ok then alignAll trial tail else alignAll chosenFirst tail
+  let alignedFirst := alignAll [] sharedFirst
+  -- Ensure all members have identical joint parameter structure and non-dependent premises.
+  let firstParams := dedupOrderedFVars (alignedFirst.map (·.orderedFVars))
+  let firstParamEntries := firstParams.filterMap (entryByFV? first.entries)
+  if firstParamEntries.length != firstParams.length then none
+  else
+    let firstParamTypeKeys := firstParamEntries.map (·.typeKey.raw)
+    let firstJointKeys := alignedFirst.map fun fp =>
+      canonicalExprKey (fp.dom.abstract (firstParams.toArray.map Lean.Expr.fvar))
+    if !premNotDependedOn first alignedFirst then none
+    else
+      match rest.mapM (matchMemberAligned first.entries alignedFirst
+          firstParams.length firstParamTypeKeys firstJointKeys) with
+      | none => none
+      | some mRest =>
+        -- Deduplicate field names (if two distinct premises somehow share binderName, skip second).
+        let dedupRes : List Nat × Std.HashSet String :=
+          (alignedFirst.zipIdx).foldl (init := ([], {}))
+            fun (keep, seen) (fp, i) =>
+              if seen.contains fp.binderName.toString then (keep, seen)
+              else (i :: keep, seen.insert fp.binderName.toString)
+        let keepIdxs := dedupRes.1.reverse
+        if keepIdxs.length < 2 then none
+        else
+          let filt {α : Type} (xs : List α) : List α :=
+            keepIdxs.filterMap fun i => xs[i]?
+          let fKept := filt alignedFirst
+          let rKept := mRest.map fun (m, ps) => (m, filt ps)
+          some (fKept, rKept)
+
+private def stripHypPrefixStem (raw : String) : String :=
+  match raw.toList with
+  | 'h' :: c :: rest =>
+    if 'A' ≤ c && c ≤ 'Z' then String.ofList (c :: rest) else raw
+  | _ => raw
+
+private def chooseBundleBinderName (members : List ParsedTheoremInfo) : Option NonEmptyText :=
+  let candidates :=
+    ["hBundle", "hPrem", "hPrems", "hCond", "hConds", "hHyp", "hHyps", "hCtx", "hValid"]
+  match candidates.find? fun cand =>
+    let nm := Lean.Name.mkStr1 cand
+    members.all fun m => !identOccursInSyntax m.cmdStx nm
+  with
+  | some s =>
+    match NonEmptyText.parse s with
+    | .ok ne => some ne
+    | .error _ => none
+  | none => none
+
+private def buildMemberBinderSlots (binderGroups : List NonEmptyText)
+    (bundledGroupIdxs : List Nat) : List BinderSlot :=
+  let rec go (inserted : Bool) : List (NonEmptyText × Nat) → List BinderSlot
+    | [] => if inserted then [] else [.bundledHere]
+    | (raw, gi) :: rest =>
+      if bundledGroupIdxs.contains gi then
+        if inserted then go true rest
+        else .bundledHere :: go true rest
+      else
+        .kept raw :: go inserted rest
+  go false binderGroups.zipIdx
+
+private def sortParsedTheoremsByStart (infos : List ParsedTheoremInfo) : List ParsedTheoremInfo :=
+  infos.mergeSort fun a b =>
+    a.anchor.span.startByte.val < b.anchor.span.startByte.val ||
+      (a.anchor.span.startByte.val == b.anchor.span.startByte.val &&
+        a.declName.toString ≤ b.declName.toString)
+
+private theorem mem_sortParsedTheoremsByStart_iff (infos : List ParsedTheoremInfo)
+    (x : ParsedTheoremInfo) :
+    x ∈ sortParsedTheoremsByStart infos ↔ x ∈ infos :=
+  (List.mergeSort_perm infos _).mem_iff
+
+private theorem mapM_option_mem {α β : Type} (f : α → Option β) :
+    ∀ {xs : List α} {ys : List β}, xs.mapM f = some ys →
+      ∀ y ∈ ys, ∃ x ∈ xs, f x = some y
+  | [], ys, hMap, y, hy => by
+    simp [List.mapM_nil] at hMap
+    subst hMap
+    cases hy
+  | x :: xs, ys, hMap, y, hy => by
+    rw [List.mapM_cons] at hMap
+    cases hx : f x with
+    | none => simp [hx] at hMap
+    | some y0 =>
+      simp only [hx, Option.bind_eq_bind, Option.bind_some] at hMap
+      cases hxs : xs.mapM f with
+      | none => simp [hxs] at hMap
+      | some ys0 =>
+        simp only [hxs, Option.bind_some, Option.pure_def, Option.some.injEq] at hMap
+        subst hMap
+        rcases List.mem_cons.mp hy with rfl | htail
+        · exact ⟨x, List.mem_cons_self, hx⟩
+        · rcases mapM_option_mem f hxs y htail with ⟨x', hx', hfx'⟩
+          exact ⟨x', List.mem_cons_of_mem _ hx', hfx'⟩
+
+private theorem sharedPremiseMatches_members_in
+    (first : ParsedTheoremInfo) (rest : List ParsedTheoremInfo)
+    (firstPrems : List TheoremTelescopeEntry)
+    (restMatches : List (ParsedTheoremInfo × List TheoremTelescopeEntry))
+    (hSh : sharedPremiseMatches first rest = some (firstPrems, restMatches)) :
+    ∀ p ∈ restMatches, p.1 ∈ rest := by
+  unfold sharedPremiseMatches at hSh
+  dsimp only at hSh
+  split at hSh
+  · cases hSh
+  · split at hSh
+    · cases hSh
+    · cases hMR : rest.mapM (matchMemberAligned first.entries _ _ _ _) with
+      | none =>
+        rw [hMR] at hSh
+        cases hSh
+      | some mRest =>
+        rw [hMR] at hSh
+        dsimp only at hSh
+        split at hSh
+        · cases hSh
+        · cases hSh
+          intro p hp
+          rcases List.mem_map.mp hp with ⟨q, hq, rfl⟩
+          rcases mapM_option_mem _ hMR q hq with ⟨m, hm, hfm⟩
+          have heq := matchMemberAligned_fst _ _ _ _ _ m q hfm
+          rw [heq]
+          exact hm
+
+private def buildPremiseMember? (bundleBinderNe : NonEmptyText)
+    (firstPrems : List TheoremTelescopeEntry)
+    (entry : (ParsedTheoremInfo × List TheoremTelescopeEntry) × Nat) :
+    Option ConceptMemberSpec :=
+  let ((info, prems), idx) := entry
+  let mParams := dedupOrderedFVars (prems.map (·.orderedFVars))
+  let mParamArgs? := mParams.mapM fun fv =>
+    match entryByFV? info.entries fv with
+    | some pe =>
+      match NonEmptyText.parse pe.binderName.toString with
+      | .ok ne => some ne
+      | .error _ => none
+    | none => none
+  let unpack? : Option (List PremiseUnpackBinding) :=
+    (prems.zip firstPrems).mapM fun (mp, fp) =>
+      match NonEmptyText.parse mp.binderName.toString,
+            NonEmptyText.parse fp.binderName.toString with
+      | .ok loc, .ok fld => some { localName := loc, fieldName := fld }
+      | _, _ => none
+  match mParamArgs?, unpack? with
+  | some paramArgs, some unpackBindings =>
+    let groupIdxs := prems.map (·.groupIdx.val)
+    let slots := buildMemberBinderSlots info.binderGroups groupIdxs
+    some {
+      declName   := info.declName
+      sourceSpan := info.anchor.span
+      nodeKind   := info.anchor.nodeKind
+      rewrite    := .bundlePremises
+        info.headerPrefix slots bundleBinderNe paramArgs
+        info.retAndBy unpackBindings info.indentSpaces info.bodyTail
+      topoDepth  := FiniteCount.saturate idx
+    }
+  | _, _ => none
+
+private theorem buildPremiseMember?_declName (bundleBinderNe : NonEmptyText)
+    (firstPrems : List TheoremTelescopeEntry)
+    (entry : (ParsedTheoremInfo × List TheoremTelescopeEntry) × Nat)
+    (m : ConceptMemberSpec)
+    (h : buildPremiseMember? bundleBinderNe firstPrems entry = some m) :
+    m.declName = entry.1.1.declName := by
+  unfold buildPremiseMember? at h
+  cases entry with
+  | mk p idx =>
+    cases p with
+    | mk info prems =>
+      dsimp only at h
+      split at h
+      · cases h; rfl
+      · cases h
+
+private def buildPremiseBundleSpec?
+    (protectedRoots : List Lean.Name)
+    (referencedConsts : Std.HashSet Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (candidates : List ParsedTheoremInfo) : Option ConceptBundleSpec :=
+  let eligible := candidates.filter fun info =>
+    !protectedRoots.contains info.declName &&
+    !claimed.contains info.declName &&
+    !referencedConsts.contains info.constName
+  let sorted := sortParsedTheoremsByStart eligible
+  match sorted with
+  | first :: rest =>
+    if 2 ≤ (first :: rest).length then
+      if (first :: rest).all (fun info => info.nsPrefix == first.nsPrefix) then
+        match sharedPremiseMatches first rest with
+        | none => none
+        | some (firstPrems, restMatches) =>
+          if 2 ≤ firstPrems.length then
+            match chooseBundleBinderName (first :: rest) with
+            | none => none
+            | some bundleBinderNe =>
+              let firstParams := dedupOrderedFVars (firstPrems.map (·.orderedFVars))
+              let firstParamEntries := firstParams.filterMap (entryByFV? first.entries)
+              let paramSpecs? : Option (List BundledParamSpec) :=
+                firstParamEntries.mapM fun pe =>
+                  match pe.typeSrc, NonEmptyText.parse pe.binderName.toString with
+                  | .present ts, .ok pn => some { paramName := pn, paramType := ts }
+                  | _, _ => none
+              let paramKeyTag := String.intercalate "," (firstParamEntries.map (·.typeKey.raw))
+              let bundledFields? : Option (List BundledFieldSpec) :=
+                firstPrems.mapM fun fp =>
+                  let jointKey := canonicalExprKey
+                    (fp.dom.abstract (firstParams.toArray.map Lean.Expr.fvar))
+                  let taggedKey := s!"Prop({paramKeyTag})=>{jointKey}"
+                  match fp.typeSrc, NonEmptyText.parse fp.binderName.toString,
+                        NonEmptyText.parse taggedKey with
+                  | .present ts, .ok fn, .ok kn =>
+                    some { fieldName := fn, fieldTypeSrc := ts, canonicalTypeKey := kn }
+                  | _, _, _ => none
+              match paramSpecs?, bundledFields? with
+              | some paramSpecs, some bundledFields =>
+                if 2 ≤ bundledFields.length then
+                  let allPairs := (first, firstPrems) :: restMatches
+                  match allPairs.zipIdx.mapM (buildPremiseMember? bundleBinderNe firstPrems) with
+                  | some members =>
+                    if 2 ≤ members.length then
+                      let startOff := first.anchor.span.startByte
+                      let zeroSpan := ByteSpan.ofProof startOff startOff (Nat.le_refl _)
+                      let insertAnchor : SubtreeAnchor := {
+                        nodeKind := NonEmptyText.ofLiteral "insert"
+                        span     := zeroSpan
+                      }
+                      let nameSpec : ConceptNameSpec := {
+                        conceptIndex   := FiniteCount.saturate conceptIdx
+                        predicateStems := bundledFields.map fun f =>
+                          NonEmptyText.ofOr "Valid" (stripHypPrefixStem f.fieldName.raw)
+                        carrierStems   := []
+                        fields         := bundledFields.map fun f =>
+                          { fieldName := f.fieldName, canonicalTypeKey := f.canonicalTypeKey }
+                      }
+                      some {
+                        conceptIndex    := FiniteCount.saturate conceptIdx
+                        nameSpec        := nameSpec
+                        insertAnchor    := insertAnchor
+                        fields          := bundledFields
+                        members         := members
+                        derivingClasses := []
+                        bundleKind      := .propPremise paramSpecs bundleBinderNe
+                      }
+                    else none
+                  | none => none
+                else none
+              | _, _ => none
+          else none
+      else none
+    else none
+  | [] => none
+
+private theorem buildPremiseBundleSpec?_cardinalities
+    (protectedRoots : List Lean.Name)
+    (referencedConsts : Std.HashSet Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (candidates : List ParsedTheoremInfo)
+    (spec : ConceptBundleSpec)
+    (hSome : buildPremiseBundleSpec? protectedRoots referencedConsts claimed conceptIdx candidates = some spec) :
+    2 ≤ spec.fields.length ∧ 2 ≤ spec.members.length := by
+  unfold buildPremiseBundleSpec? at hSome
+  dsimp only at hSome
+  cases hSort : sortParsedTheoremsByStart
+      (candidates.filter fun info =>
+        !protectedRoots.contains info.declName &&
+        !claimed.contains info.declName &&
+        !referencedConsts.contains info.constName) with
+  | nil => rw [hSort] at hSome; cases hSome
+  | cons first rest =>
+    rw [hSort] at hSome
+    dsimp only at hSome
+    split at hSome
+    · split at hSome
+      · cases hSh : sharedPremiseMatches first rest with
+        | none => rw [hSh] at hSome; cases hSome
+        | some pair =>
+          rcases pair with ⟨firstPrems, restMatches⟩
+          rw [hSh] at hSome; dsimp only at hSome
+          split at hSome
+          · cases hBn : chooseBundleBinderName (first :: rest) with
+            | none => rw [hBn] at hSome; cases hSome
+            | some bundleBinderNe =>
+              rw [hBn] at hSome; dsimp only at hSome
+              split at hSome
+              · rename_i paramSpecs bundledFields _ _
+                split at hSome
+                · rename_i hBF
+                  cases hMs : List.mapM (buildPremiseMember? bundleBinderNe firstPrems) _ with
+                  | none => rw [hMs] at hSome; cases hSome
+                  | some members =>
+                    rw [hMs] at hSome; dsimp only at hSome
+                    split at hSome
+                    · rename_i hMem
+                      cases hSome
+                      exact ⟨hBF, hMem⟩
+                    · cases hSome
+                · cases hSome
+              · cases hSome
+          · cases hSome
+      · cases hSome
+    · cases hSome
+
+private theorem buildPremiseBundleSpec?_no_protected
+    (protectedRoots : List Lean.Name)
+    (referencedConsts : Std.HashSet Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (candidates : List ParsedTheoremInfo)
+    (spec : ConceptBundleSpec)
+    (hSome : buildPremiseBundleSpec? protectedRoots referencedConsts claimed conceptIdx candidates = some spec)
+    (m : ConceptMemberSpec) (hm : m ∈ spec.members) :
+    m.declName ∉ protectedRoots := by
+  unfold buildPremiseBundleSpec? at hSome
+  dsimp only at hSome
+  cases hSort : sortParsedTheoremsByStart
+      (candidates.filter fun info =>
+        !protectedRoots.contains info.declName &&
+        !claimed.contains info.declName &&
+        !referencedConsts.contains info.constName) with
+  | nil => rw [hSort] at hSome; cases hSome
+  | cons first rest =>
+    rw [hSort] at hSome
+    dsimp only at hSome
+    split at hSome
+    · split at hSome
+      · cases hSh : sharedPremiseMatches first rest with
+        | none => rw [hSh] at hSome; cases hSome
+        | some pair =>
+          rcases pair with ⟨firstPrems, restMatches⟩
+          rw [hSh] at hSome; dsimp only at hSome
+          split at hSome
+          · cases hBn : chooseBundleBinderName (first :: rest) with
+            | none => rw [hBn] at hSome; cases hSome
+            | some bundleBinderNe =>
+              rw [hBn] at hSome; dsimp only at hSome
+              split at hSome
+              · rename_i paramSpecs bundledFields _ _
+                split at hSome
+                · cases hMs : List.mapM (buildPremiseMember? bundleBinderNe firstPrems) _ with
+                  | none => rw [hMs] at hSome; cases hSome
+                  | some members =>
+                    rw [hMs] at hSome; dsimp only at hSome
+                    split at hSome
+                    · cases hSome
+                      rcases mapM_option_mem _ hMs m hm with ⟨entry, hEntryZip, hEntryEq⟩
+                      have hDeclEq := buildPremiseMember?_declName bundleBinderNe firstPrems entry m hEntryEq
+                      have hEntryMem : entry.1 ∈ (first, firstPrems) :: restMatches := by
+                        rcases List.mem_iff_getElem.mp hEntryZip with ⟨k, hk, hGet⟩
+                        have hk' : k < ((first, firstPrems) :: restMatches).length := by
+                          simpa [List.length_zipIdx] using hk
+                        rw [List.getElem_zipIdx] at hGet
+                        have hFst : ((first, firstPrems) :: restMatches)[k]'hk' = entry.1 := by
+                          simpa using congrArg Prod.fst hGet
+                        exact hFst ▸ List.getElem_mem hk'
+                      have hInfoSorted : entry.1.1 ∈ first :: rest := by
+                        rcases List.mem_cons.mp hEntryMem with hHead | hTail
+                        · rw [hHead]; exact List.mem_cons_self
+                        · exact List.mem_cons_of_mem _
+                            (sharedPremiseMatches_members_in first rest firstPrems restMatches hSh entry.1 hTail)
+                      have hInfoSort : entry.1.1 ∈ sortParsedTheoremsByStart
+                          (candidates.filter fun info =>
+                            !protectedRoots.contains info.declName &&
+                            !claimed.contains info.declName &&
+                            !referencedConsts.contains info.constName) := by
+                        rw [hSort]; exact hInfoSorted
+                      have hInfoFilt := (mem_sortParsedTheoremsByStart_iff _ entry.1.1).mp hInfoSort
+                      have hPred := (List.mem_filter.mp hInfoFilt).2
+                      simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+                        decide_eq_false_iff_not] at hPred
+                      rw [hDeclEq]
+                      exact hPred.1.1
+                    · cases hSome
+                · cases hSome
+              · cases hSome
+          · cases hSome
+      · cases hSome
+    · cases hSome
+
+private def premiseConceptCandidates (pctx : Fca.TheoremPremiseContext)
+    (parsedMap : Std.HashMap Lean.Name ParsedTheoremInfo) (c : Fca.FormalConcept) :
+    List ParsedTheoremInfo :=
+  (List.range pctx.objects.size).filterMap fun g =>
+    if c.extent.get g then
+      match pctx.objects[g]? with
+      | some nmText => parsedMap[nmText.raw.toName]?
+      | none => none
+    else none
+
+private def synthesizePremiseFromConcepts
+    (pctx : Fca.TheoremPremiseContext)
+    (parsedMap : Std.HashMap Lean.Name ParsedTheoremInfo)
+    (protectedRoots : List Lean.Name)
+    (referencedConsts : Std.HashSet Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat) :
+    List Fca.FormalConcept → List ConceptBundleSpec
+  | [] => []
+  | c :: rest =>
+    if c.extent.popCount ≥ 2 && c.intent.popCount ≥ 2 then
+      let candidates := premiseConceptCandidates pctx parsedMap c
+      match buildPremiseBundleSpec? protectedRoots referencedConsts claimed conceptIdx candidates with
+      | some spec =>
+        let claimed' := spec.members.foldl (fun s m => s.insert m.declName) claimed
+        spec :: synthesizePremiseFromConcepts pctx parsedMap protectedRoots referencedConsts
+          claimed' (conceptIdx + 1) rest
+      | none =>
+        synthesizePremiseFromConcepts pctx parsedMap protectedRoots referencedConsts
+          claimed conceptIdx rest
+    else
+      synthesizePremiseFromConcepts pctx parsedMap protectedRoots referencedConsts
+        claimed conceptIdx rest
+
+private theorem synthesizePremiseFromConcepts_no_protected
+    (pctx : Fca.TheoremPremiseContext)
+    (parsedMap : Std.HashMap Lean.Name ParsedTheoremInfo)
+    (protectedRoots : List Lean.Name)
+    (referencedConsts : Std.HashSet Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (concepts : List Fca.FormalConcept)
+    (spec : ConceptBundleSpec)
+    (hSpec : spec ∈ synthesizePremiseFromConcepts pctx parsedMap protectedRoots referencedConsts
+      claimed conceptIdx concepts)
+    (m : ConceptMemberSpec) (hm : m ∈ spec.members) :
+    m.declName ∉ protectedRoots := by
+  induction concepts generalizing claimed conceptIdx with
+  | nil => simp [synthesizePremiseFromConcepts] at hSpec
+  | cons c rest ih =>
+    unfold synthesizePremiseFromConcepts at hSpec
+    split at hSpec
+    · dsimp only at hSpec
+      cases hB : buildPremiseBundleSpec? protectedRoots referencedConsts claimed conceptIdx
+          (premiseConceptCandidates pctx parsedMap c) with
+      | none =>
+        rw [hB] at hSpec
+        exact ih claimed conceptIdx hSpec
+      | some headSpec =>
+        rw [hB] at hSpec
+        rcases List.mem_cons.mp hSpec with rfl | hTail
+        · exact buildPremiseBundleSpec?_no_protected protectedRoots referencedConsts
+            claimed conceptIdx _ spec hB m hm
+        · exact ih _ (conceptIdx + 1) hTail
+    · exact ih claimed conceptIdx hSpec
+
+private theorem synthesizePremiseFromConcepts_cardinalities
+    (pctx : Fca.TheoremPremiseContext)
+    (parsedMap : Std.HashMap Lean.Name ParsedTheoremInfo)
+    (protectedRoots : List Lean.Name)
+    (referencedConsts : Std.HashSet Lean.Name)
+    (claimed : Std.HashSet Lean.Name)
+    (conceptIdx : Nat)
+    (concepts : List Fca.FormalConcept)
+    (spec : ConceptBundleSpec)
+    (hSpec : spec ∈ synthesizePremiseFromConcepts pctx parsedMap protectedRoots referencedConsts
+      claimed conceptIdx concepts) :
+    2 ≤ spec.fields.length ∧ 2 ≤ spec.members.length := by
+  induction concepts generalizing claimed conceptIdx with
+  | nil => simp [synthesizePremiseFromConcepts] at hSpec
+  | cons c rest ih =>
+    unfold synthesizePremiseFromConcepts at hSpec
+    split at hSpec
+    · dsimp only at hSpec
+      cases hB : buildPremiseBundleSpec? protectedRoots referencedConsts claimed conceptIdx
+          (premiseConceptCandidates pctx parsedMap c) with
+      | none =>
+        rw [hB] at hSpec
+        exact ih claimed conceptIdx hSpec
+      | some headSpec =>
+        rw [hB] at hSpec
+        rcases List.mem_cons.mp hSpec with rfl | hTail
+        · exact buildPremiseBundleSpec?_cardinalities protectedRoots referencedConsts
+            claimed conceptIdx _ spec hB
+        · exact ih _ (conceptIdx + 1) hTail
+    · exact ih claimed conceptIdx hSpec
+
+/-- Fast pre-loaded detector returning modules that have at least one unprotected `Fca`
+    theorem-premise concept bundle candidate (`≥ 2` shared `Prop` premises across `≥ 2`
+    unprotected theorems with zero external/internal call sites). -/
+def detectPremiseBundleCandidateModules (env : Lean.Environment)
+    (targetModules : List NonEmptyText) (protectedRoots : List Lean.Name := []) :
+    Std.HashSet String :=
+  let protSet : Std.HashSet String :=
+    protectedRoots.foldl (fun s n => s.insert n.toString) {}
+  targetModules.foldl (init := ({} : Std.HashSet String)) fun acc modNe =>
+    let modName := modNe.raw.toName
+    let (userThmMap, targetSet) := collectTargetTheorems env [modName]
+    if userThmMap.size < 2 then acc
+    else
+      let referenced := collectReferencedTargets env targetSet
+      let pctx := Fca.buildTheoremPremiseContext env [modNe]
+      let concepts := Fca.cover (Fca.concepts2Plus pctx.ctx)
+      let hasBundle := concepts.any fun c =>
+        if c.intent.popCount < 2 || c.extent.popCount < 2 then false
+        else
+          let unprot : Nat := (List.range pctx.objects.size).foldl (init := (0 : Nat)) fun n g =>
+            if c.extent.get g then
+              match pctx.objects[g]? with
+              | some objNm =>
+                if protSet.contains objNm.raw then n
+                else
+                  match userThmMap[objNm.raw.toName]? with
+                  | some (constNm, _) => if referenced.contains constNm then n else n + 1
+                  | none => n
+              | none => n
+            else n
+          unprot ≥ 2
+      if hasBundle then acc.insert modNe.raw else acc
+
+/-- Automatically synthesize deterministic `ConceptBundleSpec`s from a module's theorems via
+    `Fca.buildTheoremPremiseContext → Fca.concepts2Plus → Fca.cover`.
+    - Filters to concepts with `≥ 2` shared non-dependent explicit `Prop` premises across `≥ 2`
+      unprotected `by ...`-proof theorems in the same module & namespace with zero call sites.
+    - Emits a `Prop` `structure` with `@[simp]` constructor-projection lemmas and rewrites each
+      member theorem to accept `(hBundle : <BundleName> <params>)`, prepending
+      `have <local> := hBundle.<field>` inside its `by ...` proof body.
+    - Fails closed on term-mode proofs, dependent hypotheses, bracketed `tacticSeq`s, or any
+      theorem referenced by another constant in `env`. -/
+def synthesizePremiseBundleSpecs
+    (env : Lean.Environment)
+    (targetModules : List Lean.Name)
+    (cmds : List ShellSupport.ParsedCommand)
+    (src : SourceBytes)
+    (protectedRoots : List Lean.Name := []) : List ConceptBundleSpec :=
+  let modTexts := targetModules.filterMap fun mn =>
+    match NonEmptyText.parse mn.toString with
+    | .ok ne => some ne
+    | .error _ => none
+  let pctx := Fca.buildTheoremPremiseContext env modTexts
+  let concepts := Fca.cover (Fca.concepts2Plus pctx.ctx)
+  let (parsedMap, referenced) := collectSimpleTheorems env targetModules cmds src
+  synthesizePremiseFromConcepts pctx parsedMap protectedRoots referenced {} 0 concepts
+
+/-- No synthesized premise bundle specification ever includes a theorem in `protectedRoots`. -/
+theorem synthesizePremiseBundleSpecs_no_protected
+    (env : Lean.Environment)
+    (targetModules : List Lean.Name)
+    (cmds : List ShellSupport.ParsedCommand)
+    (src : SourceBytes)
+    (protectedRoots : List Lean.Name)
+    (spec : ConceptBundleSpec)
+    (hSpec : spec ∈ synthesizePremiseBundleSpecs env targetModules cmds src protectedRoots)
+    (m : ConceptMemberSpec) (hm : m ∈ spec.members) :
+    m.declName ∉ protectedRoots :=
+  synthesizePremiseFromConcepts_no_protected _ _ protectedRoots _ {} 0 _ spec hSpec m hm
+
+/-- Every synthesized premise bundle specification bundles at least 2 shared `Prop` premises
+    across at least 2 member theorems. -/
+theorem synthesizePremiseBundleSpecs_cardinalities
+    (env : Lean.Environment)
+    (targetModules : List Lean.Name)
+    (cmds : List ShellSupport.ParsedCommand)
+    (src : SourceBytes)
+    (protectedRoots : List Lean.Name)
+    (spec : ConceptBundleSpec)
+    (hSpec : spec ∈ synthesizePremiseBundleSpecs env targetModules cmds src protectedRoots) :
+    2 ≤ spec.fields.length ∧ 2 ≤ spec.members.length :=
+  synthesizePremiseFromConcepts_cardinalities _ _ protectedRoots _ {} 0 _ spec hSpec
 
 end AspergillusV2.Temper.Bundle
