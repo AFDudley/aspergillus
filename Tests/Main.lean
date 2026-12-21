@@ -5056,6 +5056,153 @@ private def runTemperStitchHoistE2E (searchPathMutex : Std.Mutex Unit)
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperNamespacedHoistRcaE2E (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dir := scratch / s!"temper-ns-hoist-rca-{nonce}"
+  IO.FS.createDirAll dir
+  try
+    let sysroot ← Lean.findSysroot
+    let env ← searchPathMutex.atomically do
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers
+          [sysroot / "lib" / "lean"] #[{ module := `Init }] with
+      | .ok e => pure e
+      | .error err => throw (IO.userError s!"preloadEnvWithParsers failed: {err}")
+
+    -- Test 1: Namespaced multi-cluster file containing:
+    --   (a) 3 sibling `match`-based decoders (equation-compiler match split, differing literals)
+    --   (b) 3 sibling `if/then/else` pipelines with `open`ed helper predicates
+    -- Verifies: Name.mkSimple killed (`beforeDag > 0`, `afterDag < beforeDag`),
+    -- general CST anti-unification over `match`/`if`/`let`/literals,
+    -- `_aspHoistTypeProbe` namespace+open scoping, resilient `@[simp]` lemma (no `:= rfl` abort),
+    -- and ALL disjoint clusters hoisted in a single pass (`accepted.length ≥ 2`).
+    let nsMultiSrc :=
+      "namespace Demo.Types\n" ++
+      "inductive Val where\n" ++
+      "  | num (n : Nat)\n" ++
+      "  | tag (s : String)\n" ++
+      "  | empty\n" ++
+      "def okTag (s : String) (pfx : String) : Bool := s.startsWith pfx && s.length > 1\n" ++
+      "end Demo.Types\n\n" ++
+      "namespace Demo.Sub\n" ++
+      "open Demo.Types\n\n" ++
+      "def decodeRecAlpha (v : Val) : Except String Nat :=\n" ++
+      "  match v with\n" ++
+      "  | .num n => .ok (n + 10)\n" ++
+      "  | .tag s => if s == \"alpha\" then .ok (s.length + 10) else .error \"bad alpha\"\n" ++
+      "  | .empty => .error \"bad alpha\"\n\n" ++
+      "def decodeRecBeta (v : Val) : Except String Nat :=\n" ++
+      "  match v with\n" ++
+      "  | .num n => .ok (n + 20)\n" ++
+      "  | .tag s => if s == \"beta\" then .ok (s.length + 20) else .error \"bad beta\"\n" ++
+      "  | .empty => .error \"bad beta\"\n\n" ++
+      "def decodeRecGamma (v : Val) : Except String Nat :=\n" ++
+      "  match v with\n" ++
+      "  | .num n => .ok (n + 30)\n" ++
+      "  | .tag s => if s == \"gamma\" then .ok (s.length + 30) else .error \"bad gamma\"\n" ++
+      "  | .empty => .error \"bad gamma\"\n\n" ++
+      "def checkTokOne (s : String) : Except String String :=\n" ++
+      "  let t := s.trimAscii.toString\n" ++
+      "  if okTag t \"aa\" then .ok (t ++ \"!\") else .error \"err aa\"\n\n" ++
+      "def checkTokTwo (s : String) : Except String String :=\n" ++
+      "  let t := s.trimAscii.toString\n" ++
+      "  if okTag t \"bb\" then .ok (t ++ \"!\") else .error \"err bb\"\n\n" ++
+      "def checkTokThree (s : String) : Except String String :=\n" ++
+      "  let t := s.trimAscii.toString\n" ++
+      "  if okTag t \"cc\" then .ok (t ++ \"!\") else .error \"err cc\"\n\n" ++
+      "end Demo.Sub\n"
+    let nsBytes ←
+      match SourceBytes.parse nsMultiSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let modNm := NonEmptyText.ofLiteral "NsHoistFixture"
+    let protRoots : List AspergillusV2.Certificate.ProtectedRoot :=
+      [{ name := `Demo.Sub.decodeRecAlpha, reason := .exportedTargetApi },
+       { name := `Demo.Sub.decodeRecBeta, reason := .exportedTargetApi },
+       { name := `Demo.Sub.decodeRecGamma, reason := .exportedTargetApi },
+       { name := `Demo.Sub.checkTokOne, reason := .exportedTargetApi },
+       { name := `Demo.Sub.checkTokTwo, reason := .exportedTargetApi },
+       { name := `Demo.Sub.checkTokThree, reason := .exportedTargetApi }]
+    let (out1, rep1, elab1) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env modNm "NsHoistFixture.lean" nsBytes protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"namespaced applyHoistPass failed: {e}"
+    let some outStr1 := String.fromUTF8? out1.raw
+      | return .error "namespaced hoist output invalid UTF-8"
+    if !elab1.isAccepted || elab1.replay != AspergillusV2.ShellSupport.ReplayStatus.clean || !elab1.nonStandardAxioms.isEmpty then
+      return .error s!"namespaced hoist output failed elaboration/replay: errors={repr elab1.errors} replay={repr elab1.replay}\n{outStr1}"
+    if rep1.accepted.length < 2 then
+      return .error s!"expected ≥ 2 disjoint clusters hoisted in one pass, got {rep1.accepted.length} (collisions={repr rep1.skippedCollisions}, noStem={rep1.skippedNoStem.val}, nonShrink={rep1.skippedNonShrinking.val}, overlap={rep1.skippedOverlap.val}, errors={repr rep1.skippedErrors})\n{outStr1}"
+    for plan in rep1.accepted do
+      if plan.before.dagNodes.val == 0 then
+        return .error s!"beforeDag == 0 for '{plan.hoistedName.raw}' (namespace lookup regression!)"
+      if !(plan.after.dagNodes.val < plan.before.dagNodes.val) ||
+          !(plan.after.cstNodes.val < plan.before.cstNodes.val) then
+        return .error s!"expected strict DAG+CST shrink for '{plan.hoistedName.raw}', got before=({plan.before.dagNodes.val},{plan.before.cstNodes.val}) after=({plan.after.dagNodes.val},{plan.after.cstNodes.val})"
+      if AspergillusV2.Temper.Hoist.hasTrailingNumericSuffix plan.hoistedName.raw then
+        return .error s!"forbidden numeric suffix on '{plan.hoistedName.raw}'"
+    if !hasSub outStr1 "private def decodeRec" then
+      return .error s!"missing hoisted private def decodeRec:\n{outStr1}"
+    if !hasSub outStr1 "private def checkTok" then
+      return .error s!"missing hoisted private def checkTok:\n{outStr1}"
+    -- Fixpoint idempotence on namespaced multi-cluster file.
+    let (outFix, repFix, _) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env modNm "NsHoistFixture.lean" out1 protRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"namespaced hoist idempotence failed: {e}"
+    if outFix != out1 || !repFix.accepted.isEmpty then
+      return .error s!"namespaced multi-cluster hoist not idempotent (accepted={repFix.accepted.length})\n{String.fromUTF8? outFix.raw}"
+
+    -- Test 2: Namespaced dependent `if h : pred s then .ok ⟨s, h⟩ else .error "..."` value-wrapper
+    -- `.parse` validators inside `namespace Demo.Vals` with `open Demo.Preds`.
+    let valSrc :=
+      "namespace Demo.Preds\n" ++
+      "def isAlphaIdent (s : String) : Bool := !s.isEmpty && s.startsWith \"a\"\n" ++
+      "def isBetaIdent (s : String) : Bool := !s.isEmpty && s.startsWith \"b\"\n" ++
+      "def isGammaIdent (s : String) : Bool := !s.isEmpty && s.startsWith \"c\"\n" ++
+      "end Demo.Preds\n\n" ++
+      "namespace Demo.Vals\n" ++
+      "open Demo.Preds\n\n" ++
+      "def parseIdentAlpha (s : String) : Except String { x : String // x.length > 0 } :=\n" ++
+      "  if h : s.length > 0 && isAlphaIdent s then\n" ++
+      "    .ok ⟨s, of_decide_eq_true (Bool.and_eq_true _ _ |>.mp h).1⟩\n" ++
+      "  else .error \"bad ident alpha\"\n\n" ++
+      "def parseIdentBeta (s : String) : Except String { x : String // x.length > 0 } :=\n" ++
+      "  if h : s.length > 0 && isBetaIdent s then\n" ++
+      "    .ok ⟨s, of_decide_eq_true (Bool.and_eq_true _ _ |>.mp h).1⟩\n" ++
+      "  else .error \"bad ident beta\"\n\n" ++
+      "def parseIdentGamma (s : String) : Except String { x : String // x.length > 0 } :=\n" ++
+      "  if h : s.length > 0 && isGammaIdent s then\n" ++
+      "    .ok ⟨s, of_decide_eq_true (Bool.and_eq_true _ _ |>.mp h).1⟩\n" ++
+      "  else .error \"bad ident gamma\"\n\n" ++
+      "end Demo.Vals\n"
+    let valBytes ←
+      match SourceBytes.parse valSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let valMod := NonEmptyText.ofLiteral "ValHoistFixture"
+    let valRoots : List AspergillusV2.Certificate.ProtectedRoot :=
+      [{ name := `Demo.Vals.parseIdentAlpha, reason := .exportedTargetApi },
+       { name := `Demo.Vals.parseIdentBeta, reason := .exportedTargetApi },
+       { name := `Demo.Vals.parseIdentGamma, reason := .exportedTargetApi }]
+    let (vOut, vRep, vElab) ←
+      match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass env valMod "ValHoistFixture.lean" valBytes valRoots with
+      | .ok r => pure r
+      | .error e => return .error s!"value-wrapper applyHoistPass failed: {e}"
+    let some vOutStr := String.fromUTF8? vOut.raw
+      | return .error "value-wrapper hoist output invalid UTF-8"
+    if !vElab.isAccepted || vElab.replay != AspergillusV2.ShellSupport.ReplayStatus.clean || !vElab.nonStandardAxioms.isEmpty then
+      return .error s!"value-wrapper hoist failed elaboration/replay: errors={repr vElab.errors}\n{vOutStr}"
+    let some vPlan := vRep.accepted.head?
+      | return .error s!"expected value-wrapper .parse cluster hoisted, got none (collisions={repr vRep.skippedCollisions}, noStem={vRep.skippedNoStem.val}, nonShrink={vRep.skippedNonShrinking.val}, errors={repr vRep.skippedErrors})\n{vOutStr}"
+    if vPlan.before.dagNodes.val == 0 || !(vPlan.after.dagNodes.val < vPlan.before.dagNodes.val) then
+      return .error s!"expected strict DAG shrink for value-wrapper hoist, got before={vPlan.before.dagNodes.val} after={vPlan.after.dagNodes.val}"
+
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runTemperCrossModuleDefE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
     (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
   let nonce ← IO.monoNanosNow
@@ -6337,6 +6484,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperHoistE2E searchPathMutex scratch),
     ("temper-stitch-hoist / Engine 3 Stitch-only subexpression hoisting, @[simp] lemma, strict DAG+CST shrink & idempotence",
       runTemperStitchHoistE2E searchPathMutex scratch),
+    ("temper-ns-hoist-rca / namespaced match & dependent-if .parse hoisting, open scope probe, resilient @[simp] lemma & multi-cluster batch",
+      runTemperNamespacedHoistRcaE2E searchPathMutex scratch),
     ("temper-cross-def / cross-module exact duplicateDefinition hoisting (Case 2 shared ancestor & Case 1 upstream), check, cert & idempotence",
       runTemperCrossModuleDefE2E ops bin template scratch lakeEnv),
     ("temper-dup-thm / non-protected exact duplicateTheoremStatement deletion, caller redirect, protected preserved, check, cert & idempotence",

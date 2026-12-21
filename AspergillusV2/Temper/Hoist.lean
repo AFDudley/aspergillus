@@ -133,15 +133,121 @@ structure HoistMemberEdit where
   replacement : SourceBytes
   deriving Repr, DecidableEq
 
+/-- Proof-carrying kernel constant name verified to resolve to `info` in `env`.
+    Eliminates stringly-typed `Name.mkSimple` lookup misses on namespaced declarations by
+    construction. -/
+structure ResolvedConstName (env : Environment) where
+  private mk ::
+  name  : Name
+  info  : ConstantInfo
+  found : env.find? name = some info
+
+/-- Resolve a user-facing or qualified declaration name against `env` (checking parsed
+    `String.toName`, optional `nsPrefix ++ rawName.toName`, optional `localNames` for newly
+    elaborated private/public constants, and optional `modName?` `.olean` entries). -/
+def resolveConstName? (env : Environment) (rawName : String)
+    (nsPrefix : Name := .anonymous)
+    (localNames : List Name := [])
+    (modName? : Option String := none) : Option (ResolvedConstName env) :=
+  let parsed := rawName.toName
+  let qualified := if nsPrefix.isAnonymous then parsed else nsPrefix ++ parsed
+  let tryName (nm : Name) : Option (ResolvedConstName env) :=
+    if nm.isAnonymous then none
+    else
+      match h : env.find? nm with
+      | some ci => some ⟨nm, ci, h⟩
+      | none    => none
+  let fromDirect := tryName parsed <|> tryName qualified
+  match fromDirect with
+  | some r => some r
+  | none =>
+    let fromLocal :=
+      localNames.findSome? (fun k =>
+        if (userName k).toString == rawName || k.toString == rawName ||
+            (!nsPrefix.isAnonymous && userName k == qualified) then
+          tryName k
+        else none) <|>
+      localNames.findSome? (fun k =>
+        if lastNameComponent (userName k) == rawName && !rawName.isEmpty then
+          tryName k
+        else none)
+    match fromLocal with
+    | some r => some r
+    | none =>
+      match modName? with
+      | none => none
+      | some mn =>
+        match env.header.moduleNames.findIdx? (fun m => m.toString == mn) with
+        | none => none
+        | some idx =>
+          if hIdx : idx < env.header.moduleData.size then
+            let md := env.header.moduleData[idx]
+            (md.constNames.zip md.constants).findSome? fun (k, _) =>
+              if (userName k).toString == rawName || k.toString == rawName then
+                tryName k
+              else none
+          else none
+
+/-- Resolve a user-facing or qualified computational `def` constant against `env`. -/
+def resolveDefConstName? (env : Environment) (rawName : String)
+    (nsPrefix : Name := .anonymous)
+    (localNames : List Name := [])
+    (modName? : Option String := none) : Option (ResolvedConstName env) :=
+  match resolveConstName? env rawName nsPrefix localNames modName? with
+  | some r =>
+    match r.info with
+    | .defnInfo _ => some r
+    | _           => none
+  | none => none
+
+/-- Compute total `DedupeIR` DAG nodes across `names` resolved strictly via proof-carrying
+    `ResolvedConstName` against `env` (zero `Name.mkSimple` lookups). -/
+def sumResolvedDefDagNodes (env : Environment) (names : List String)
+    (nsPrefix : Name) (localNames : List Name) (modName : String) :
+    Nat × List String :=
+  names.foldl (init := (0, [])) fun (acc, missing) rawNm =>
+    match resolveDefConstName? env rawNm nsPrefix localNames (some modName) with
+    | some r =>
+      match r.info with
+      | .defnInfo dv =>
+        (acc + (irRootDagNodes (lowerCompDefParametric env [] r.name dv)).val, missing)
+      | _ => (acc, rawNm :: missing)
+    | none => (acc, rawNm :: missing)
+
+/-- Optional companion `@[simp]` unfolding lemma emitted alongside a hoisted helper.
+    When equation-compiler splitting or recursion prevents definitional unfolding,
+    `omitted` lets the verified hoisted helper land cleanly without aborting the hoist. -/
+inductive HoistSimpLemma where
+  | emitted (source : SourceBytes)
+  | omitted
+  deriving Repr, DecidableEq
+
+/-- Closed diagnostic tag for a skipped or failed hoist step (never silently swallowed). -/
+structure HoistDiagnostic where
+  stage  : NonEmptyText
+  detail : NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
+namespace HoistDiagnostic
+
+def mkText (stage detail : String) : HoistDiagnostic :=
+  { stage  := NonEmptyText.ofOr "hoist" stage
+    detail := NonEmptyText.ofOr "unspecified error" detail }
+
+def toNonEmptyText (d : HoistDiagnostic) : NonEmptyText :=
+  NonEmptyText.ofOr "hoist error" s!"[{d.stage.raw}] {d.detail.raw}"
+
+end HoistDiagnostic
+
 /-- Proof-carrying candidate hoist plan accepted for application:
     - `strictShrink` proves BOTH `DedupeIR` DAG nodes and CST nodes strictly decreased.
     - `memberCountGeTwo` proves at least two clone members are rewritten.
-    - `hoistedNameClean` proves no `_1`/`_2` numeric collision suffix was synthesized. -/
+    - `hoistedName` carries zero `_1`/`_2` numeric collision suffix (`resolveHoistName`). -/
 structure HoistCandidatePlan where
   hoistedName      : NonEmptyText
   placementModule  : NonEmptyText
   helperDefSource  : SourceBytes
-  simpLemmaSource  : SourceBytes
+  simpLemma        : HoistSimpLemma
   helperAnchor     : SubtreeAnchor
   memberEdits      : List HoistMemberEdit
   before           : HoistNodeMetrics
@@ -156,19 +262,21 @@ structure HoistClusterInput where
   skeleton        : LggSkeleton
   availableMods   : List NonEmptyText
   helperDefSource : SourceBytes
-  simpLemmaSource : SourceBytes
+  simpLemma       : HoistSimpLemma
   helperAnchor    : SubtreeAnchor
   memberEdits     : List HoistMemberEdit
   before          : HoistNodeMetrics
   after           : HoistNodeMetrics
 
-/-- Summary output of batch hoist planning with explicit collision / overlap / monotonicity skips. -/
+/-- Summary output of batch hoist planning with explicit collision / overlap / monotonicity /
+    error diagnostics (zero silent swallows). -/
 structure HoistSelectionReport where
   accepted            : List HoistCandidatePlan
   skippedCollisions   : List NonEmptyText
   skippedNoStem       : FiniteCount
   skippedNonShrinking : FiniteCount
   skippedOverlap      : FiniteCount
+  skippedErrors       : List NonEmptyText := []
 
 /-- Pure CST anti-unification hole extracted while comparing member bodies in lockstep. -/
 structure CstHole where
@@ -791,13 +899,15 @@ def selectNonOverlappingClusters (clusters : List HoistSourceCluster) :
 
 /-! ### Section 5: Pure Helper & `@[simp]` Lemma Rendering -/
 
-/-- Render a hoisted helper definition and its companion `@[simp]` unfolding lemma.
+/-- Render a hoisted helper definition and its companion `@[simp]` unfolding lemma using an
+    explicit proof tactic string (e.g. `"rfl"`, `"by unfold <stem>; rfl"`, `"by simp [<stem>]"`).
     Use `isPrivate := true` for intra-module hoisting and `isPrivate := false` for cross-module
     shared-ancestor hoisting. -/
-def renderHoistedHelperAndLemmaWithVis
+def renderHoistedHelperAndLemmaWithProof
     (isPrivate : Bool)
     (hoistedName : NonEmptyText) (paramBinders : List NonEmptyText)
-    (paramNames : List NonEmptyText) (retTy : NonEmptyText) (bodyText : NonEmptyText) :
+    (paramNames : List NonEmptyText) (retTy : NonEmptyText) (bodyText : NonEmptyText)
+    (proofText : String) :
     NonEmptyText × NonEmptyText :=
   let visPrefix := if isPrivate then "private " else ""
   let bindersStr := String.intercalate " " (paramBinders.map (·.raw))
@@ -812,8 +922,18 @@ def renderHoistedHelperAndLemmaWithVis
   let lemSig :=
     if bindersStr.isEmpty then s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq"
     else s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq {bindersStr}"
-  let lemSrc := s!"{lemSig} :\n    {lhsApp} = {bodyText.raw} := rfl\n"
+  let lemSrc := s!"{lemSig} :\n    {lhsApp} = {bodyText.raw} := {proofText}\n"
   (NonEmptyText.ofOr "def" defSrc, NonEmptyText.ofOr "@[simp] theorem" lemSrc)
+
+/-- Render a hoisted helper definition and its companion `@[simp]` unfolding lemma (`:= rfl`).
+    Use `isPrivate := true` for intra-module hoisting and `isPrivate := false` for cross-module
+    shared-ancestor hoisting. -/
+def renderHoistedHelperAndLemmaWithVis
+    (isPrivate : Bool)
+    (hoistedName : NonEmptyText) (paramBinders : List NonEmptyText)
+    (paramNames : List NonEmptyText) (retTy : NonEmptyText) (bodyText : NonEmptyText) :
+    NonEmptyText × NonEmptyText :=
+  renderHoistedHelperAndLemmaWithProof isPrivate hoistedName paramBinders paramNames retTy bodyText "rfl"
 
 /-- Render a hoisted `private def <name> ...` and its companion `@[simp] private theorem <name>_eq`
     unfolding lemma. -/
@@ -822,6 +942,23 @@ def renderHoistedHelperAndLemma
     (paramNames : List NonEmptyText) (retTy : NonEmptyText) (bodyText : NonEmptyText) :
     NonEmptyText × NonEmptyText :=
   renderHoistedHelperAndLemmaWithVis true hoistedName paramBinders paramNames retTy bodyText
+
+/-- Render candidate `(defText, simpLemmaText?)` variants for a hoisted helper in strict
+    preference order: `:= rfl` → `:= by unfold <name>; rfl` → `:= by simp [<name>]` → omitted. -/
+def renderHoistedHelperCandidates
+    (isPrivate : Bool)
+    (hoistedName : NonEmptyText) (paramBinders : List NonEmptyText)
+    (paramNames : List NonEmptyText) (retTy : NonEmptyText) (bodyText : NonEmptyText) :
+    List (NonEmptyText × Option NonEmptyText) :=
+  let (defTxt, rflLem) :=
+    renderHoistedHelperAndLemmaWithProof isPrivate hoistedName paramBinders paramNames retTy bodyText "rfl"
+  let (_, unfoldLem) :=
+    renderHoistedHelperAndLemmaWithProof isPrivate hoistedName paramBinders paramNames retTy bodyText
+      s!"by unfold {hoistedName.raw}; rfl"
+  let (_, simpLem) :=
+    renderHoistedHelperAndLemmaWithProof isPrivate hoistedName paramBinders paramNames retTy bodyText
+      s!"by simp [{hoistedName.raw}]"
+  [(defTxt, some rflLem), (defTxt, some unfoldLem), (defTxt, some simpLem), (defTxt, none)]
 
 /-- Render a delegating clone body calling `<hoistedName> <args...>`. -/
 def renderDelegationCall (hoistedName : NonEmptyText) (argTexts : List NonEmptyText) :
@@ -919,107 +1056,280 @@ private def extractNodeChildSliceLt (idx : Nat) (ss : List Lean.Syntax) (hne : s
   | none    => none
   | some cs => some ⟨cs, sizeOf_extractNodeChildSlice_lt idx ss cs hne h⟩
 
-/-- Pure lockstep CST anti-unification across two or more source/syntax lists
-    (supports both intra-module and cross-module clone members), replacing differing
-    subexpressions with fresh parameter names `p0`, `p1`, ... up to `maxHoleArity` (`5`). -/
+/-- Closed child-slot policy governing where lockstep CST anti-unification may introduce
+    expression holes without corrupting patterns, binders, field names, or tactics. -/
+private inductive ChildSlotPolicy where
+  | expr
+  | exprList
+  | structural
+  | mustMatch
+  deriving Repr, BEq, DecidableEq
+
+/-- Syntax node kinds treated as atomic leaves during CST anti-unification: they are NEVER
+    split into child holes (e.g. literals, interpolated strings, tactics, `_`, explicit `@f`). -/
+private def isAtomicCstNode (k : Lean.SyntaxNodeKind) : Bool :=
+  k == numLitKind || k == strLitKind || k == charLitKind || k == scientificLitKind ||
+  k == interpolatedStrKind || k == interpolatedStrLitKind || k == `termS!_ ||
+  k == ``Lean.Parser.Term.byTactic || k == ``Lean.Parser.Term.hole ||
+  k == ``Lean.Parser.Term.explicit || k == ``Lean.Parser.Term.proj ||
+  k == ``Lean.Parser.Term.quotedName || k == ``Lean.Parser.Term.doubleQuotedName ||
+  k == ``Lean.Parser.Term.typeSpec
+
+/-- Syntax node kinds whose differing subtrees must NEVER be replaced with a bare hole directly
+    (e.g. dot-identifiers `.map` / `.ok` cannot be elaborated standalone without expected type). -/
+private def isNeverAbstractNode (k : Lean.SyntaxNodeKind) : Bool :=
+  k == ``Lean.Parser.Term.dotIdent || k == `null ||
+  k == ``Lean.Parser.Term.matchAlts || k == ``Lean.Parser.Term.matchAlt ||
+  k == ``Lean.Parser.Term.matchDiscr || k == ``Lean.Parser.Term.letConfig ||
+  k == ``Lean.Parser.Term.letDecl || k == ``Lean.Parser.Term.letIdDecl ||
+  k == ``Lean.Parser.Term.letPatDecl || k == ``Lean.Parser.Term.letRecDecl ||
+  k == ``Lean.Parser.Term.letId || k == ``Lean.Parser.Term.basicFun ||
+  k == ``Lean.Parser.Term.doSeq || k == ``Lean.Parser.Term.doSeqIndent ||
+  k == ``Lean.Parser.Term.doSeqBracketed || k == ``Lean.Parser.Term.doSeqItem ||
+  k == ``Lean.Parser.Term.doExpr || k == ``Lean.Parser.Term.doLet ||
+  k == ``Lean.Parser.Term.doLetRec || k == ``Lean.Parser.Term.doIdDecl ||
+  k == ``Lean.Parser.Term.doPatDecl || k == ``Lean.Parser.Term.doLetArrow ||
+  k == ``Lean.Parser.Term.structInstFields || k == ``Lean.Parser.Term.structInstField ||
+  k == ``Lean.Parser.Term.structInstLVal || k == ``Lean.Parser.Term.structInstFieldDef ||
+  k == ``Lean.Parser.Term.optEllipsis || k == ``Lean.Parser.Term.namedArgument ||
+  k == ``Lean.binderIdent || k == ``Lean.Parser.Term.typeSpec
+
+/-- Determine the slot policy for child `i` (of `arity`) under a parent node of kind `k`.
+    Handles all Lean 4 syntactic constructs generically (zero hardcoded operator lists). -/
+private def childSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList : Bool) :
+    ChildSlotPolicy :=
+  if k == `null then
+    if inExprList then .expr else .structural
+  else if k == ``Lean.Parser.Term.match then
+    if i == 1 || i == 2 then .mustMatch
+    else if i == 3 || i == 5 then .structural
+    else .expr
+  else if k == ``Lean.Parser.Term.matchAlts then .structural
+  else if k == ``Lean.Parser.Term.matchAlt then
+    if i == 1 then .mustMatch
+    else if i == 3 then .expr
+    else .structural
+  else if k == ``Lean.Parser.Term.matchDiscr then
+    if i == 0 then .mustMatch else .expr
+  else if k == `termDepIfThenElse then
+    if i == 1 then .mustMatch else .expr
+  else if k == ``Lean.Parser.Term.let then
+    if i == 1 || i == 2 then .structural else .expr
+  else if k == ``Lean.Parser.Term.letDecl then .structural
+  else if k == ``Lean.Parser.Term.letIdDecl then
+    if i == 0 || i == 1 || i == 2 then .mustMatch else .expr
+  else if k == ``Lean.Parser.Term.letPatDecl then
+    if i == 0 || i == 1 then .mustMatch
+    else if i == 3 then .expr
+    else .mustMatch
+  else if k == ``Lean.Parser.Term.letRecDecl then .mustMatch
+  else if k == ``Lean.Parser.Term.fun then
+    if i == 1 then .structural else .expr
+  else if k == ``Lean.Parser.Term.basicFun then
+    if i + 1 == arity then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.do || k == ``Lean.Parser.Term.doSeq ||
+      k == ``Lean.Parser.Term.doSeqIndent || k == ``Lean.Parser.Term.doSeqBracketed ||
+      k == ``Lean.Parser.Term.doSeqItem || k == ``Lean.Parser.Term.doLet ||
+      k == ``Lean.Parser.Term.doLetRec || k == ``Lean.Parser.Term.doLetArrow then .structural
+  else if k == ``Lean.Parser.Term.doExpr then .expr
+  else if k == ``Lean.Parser.Term.doIdDecl then
+    if i + 1 == arity then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.doPatDecl then
+    if i == 2 then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.structInst then
+    if i == 2 then .structural else if i == 1 || i == 3 || i == 4 then .mustMatch else .expr
+  else if k == ``Lean.Parser.Term.structInstFields || k == ``Lean.Parser.Term.structInstField then
+    if k == ``Lean.Parser.Term.structInstField && i == 0 then .mustMatch else .structural
+  else if k == ``Lean.Parser.Term.structInstFieldDef then
+    if i == 2 then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.namedArgument then
+    if i == 1 then .mustMatch else .expr
+  else if k == ``Lean.Parser.Term.app then
+    if i == 1 then .exprList else .expr
+  else if k == ``Lean.Parser.Term.anonymousCtor || k == `«term[_]» ||
+      k == `«term#[_,]» || k == ``Lean.Parser.Term.tuple ||
+      k == ``Lean.Parser.Term.paren then
+    if i == 1 then .exprList else .expr
+  else if k == ``Lean.Parser.Term.dotIdent then .mustMatch
+  else .expr
+
+/-- Reuse an existing hole when an identical `argTexts` tuple was already abstracted, or
+    allocate a fresh `p{holes.length}` respecting `maxHoleArity` (`5`). -/
+private def internCstHole (texts : List String) (holes : List CstHole) :
+    Option (NonEmptyText × List CstHole) :=
+  if texts.any (·.isEmpty) then none
+  else
+    let wrapped := texts.map (NonEmptyText.ofOr "0")
+    match holes.find? (fun h => h.argTexts == wrapped) with
+    | some existing => some (existing.paramName, holes)
+    | none =>
+      if holes.length ≥ maxHoleArity then none
+      else
+        let pName := NonEmptyText.ofOr "p" s!"p{holes.length}"
+        let hole : CstHole := { paramName := pName, argTexts := wrapped }
+        some (pName, holes ++ [hole])
+
+/-- Apply disjoint `(startByte, endByte, replacement)` edits within `[rootStart, rootEnd)` of
+    `src`, preserving all untouched bytes (whitespace, newlines, indentation, comments, dots). -/
+private def applyByteEditsInRange (src : SourceBytes) (rootStart rootEnd : Nat)
+    (edits : List (Nat × Nat × String)) : String :=
+  let sorted := edits.mergeSort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2.1 ≤ b.2.1)
+  let (acc, cursor) := sorted.foldl (init := ("", rootStart)) fun (out, pos) (s, e, repl) =>
+    if s < pos || e < s || e > rootEnd then (out, pos)
+    else (out ++ sliceSourceUtf8 src pos s ++ repl, e)
+  (acc ++ sliceSourceUtf8 src cursor rootEnd).trimAscii.toString
+
+/-- Try abstracting the head syntax `first` (with aligned `texts`) as a single expression hole,
+    returning `(edits, holes', sharedCount = 0)` when legal. -/
+private def tryAbstractHole (src0 : SourceBytes) (first : Lean.Syntax)
+    (texts : List String) (holes : List CstHole) (canAbstractHere : Bool) :
+    Option (List (Nat × Nat × String) × List CstHole × Nat) :=
+  if !canAbstractHere then none
+  else
+    match first with
+    | .node _ k _ =>
+      if isNeverAbstractNode k then none
+      else
+        match first.getPos?, first.getTailPos? with
+        | some p, some q =>
+          if p.byteIdx < q.byteIdx && q.byteIdx ≤ src0.raw.size then
+            match internCstHole texts holes with
+            | none => none
+            | some (pName, hs') => some ([(p.byteIdx, q.byteIdx, pName.raw)], hs', 0)
+          else none
+        | _, _ => none
+    | .missing => none
+    | .atom .. => none
+    | .ident .. =>
+      match first.getPos?, first.getTailPos? with
+      | some p, some q =>
+        if p.byteIdx < q.byteIdx && q.byteIdx ≤ src0.raw.size then
+          match internCstHole texts holes with
+          | none => none
+          | some (pName, hs') => some ([(p.byteIdx, q.byteIdx, pName.raw)], hs', 0)
+        else none
+      | _, _ => none
+
+/-- General lockstep recursive CST anti-unifier over ANY `Lean.Syntax.node kind args`.
+    Produces disjoint byte edits relative to `src0` (preserving exact layout/indentation/comments),
+    the deduplicated hole list (≤ `maxHoleArity`), and the count of shared concrete CST nodes. -/
 private def cstAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Syntax)
-    (holes : List CstHole) : Option (String × List CstHole) :=
-  match stxs with
-  | [] => none
-  | first :: rest =>
+    (holes : List CstHole) (canAbstractHere : Bool) (inExprList : Bool) :
+    Option (List (Nat × Nat × String) × List CstHole × Nat) :=
+  match srcs, stxs with
+  | _, [] => none
+  | [], _ => none
+  | src0 :: _, first :: rest =>
     let texts := (srcs.zip stxs).map fun (s, stx) => syntaxText s stx
     match texts with
     | [] => none
     | t0 :: tRest =>
-      if !t0.isEmpty && tRest.all (· == t0) then
-        some (t0, holes)
+      if tRest.all (· == t0) && (t0.isEmpty == false || first.isMissing ||
+          (match first with | .node _ `null args => args.isEmpty | _ => false)) then
+        some ([], holes, countCstNodes first)
       else
-        let allSameNode :=
+        let atomMatch :=
           match first with
-          | .node _ k0 a0 =>
-            rest.all fun
-              | .node _ k a => k == k0 && a.size == a0.size
-              | _           => false
-          | _ => false
-        let childAttempt? : Option (String × List CstHole) :=
-          if !allSameNode then none
-          else
-            match first with
+          | .atom _ av => rest.all fun | .atom _ v => v == av | _ => false
+          | _          => false
+        if atomMatch then
+          some ([], holes, 1)
+        else
+          let childAttempt? : Option (List (Nat × Nat × String) × List CstHole × Nat) :=
+            match hFirst : first with
             | .node info k0 a0 =>
-              if k0 == numLitKind || k0 == strLitKind || k0 == charLitKind ||
-                  k0 == ``Lean.Parser.Term.fun || k0 == ``Lean.Parser.Term.let ||
-                  k0 == ``Lean.Parser.Term.match || k0 == ``Lean.Parser.Term.byTactic then
-                none
-              else if k0 == `«term_+_» || k0 == `«term_*_» || k0 == `«term_-_» ||
-                  k0 == `«term_/_» || k0 == `«term_++_» || k0 == ``Lean.Parser.Term.app ||
-                  k0 == ``Lean.Parser.Term.paren then
-                let arity := a0.size
-                let indices := List.range arity
-                let folded := indices.foldl (init := some (([] : List String), holes)) fun acc i =>
-                  match acc with
+              if isAtomicCstNode k0 then none
+              else
+                let allSameNode :=
+                  rest.all fun
+                    | .node _ k a => k == k0 && a.size == a0.size
+                    | _           => false
+                if !allSameNode then none
+                else
+                  let arity := a0.size
+                  let folded := (List.range arity).foldl
+                    (init := some (([] : List (Nat × Nat × String)), holes, 0)) fun acc i =>
+                      match acc with
+                      | none => none
+                      | some (editsAcc, hs, sharedAcc) =>
+                        match extractNodeChildSliceLt i (Syntax.node info k0 a0 :: rest) (by simp) with
+                        | none => none
+                        | some ⟨colStxs, _hColLt⟩ =>
+                          match childSlotPolicy k0 i arity inExprList with
+                          | .mustMatch =>
+                            let colTexts := (srcs.zip colStxs).map fun (s, stx) => syntaxText s stx
+                            match colTexts with
+                            | [] => none
+                            | ct0 :: ctRest =>
+                              let colAtoms :=
+                                match colStxs with
+                                | .atom _ av :: _ =>
+                                  colStxs.all fun | .atom _ v => v == av | _ => false
+                                | _ => false
+                              let colEmpty :=
+                                match colStxs with
+                                | .missing :: _ => colStxs.all (·.isMissing)
+                                | .node _ `null as :: _ =>
+                                  as.isEmpty && colStxs.all fun
+                                    | .node _ `null bs => bs.isEmpty
+                                    | _                => false
+                                | _ => false
+                              if colAtoms || colEmpty || (!ct0.isEmpty && ctRest.all (· == ct0)) then
+                                let colSh := match colStxs with | c0 :: _ => countCstNodes c0 | [] => 0
+                                some (editsAcc, hs, sharedAcc + colSh)
+                              else none
+                          | .structural =>
+                            match cstAntiUnifyGoMulti srcs colStxs hs false false with
+                            | some (ce, hs', cs) => some (editsAcc ++ ce, hs', sharedAcc + cs)
+                            | none               => none
+                          | .exprList =>
+                            match cstAntiUnifyGoMulti srcs colStxs hs false true with
+                            | some (ce, hs', cs) => some (editsAcc ++ ce, hs', sharedAcc + cs)
+                            | none               => none
+                          | .expr =>
+                            match cstAntiUnifyGoMulti srcs colStxs hs true false with
+                            | some (ce, hs', cs) => some (editsAcc ++ ce, hs', sharedAcc + cs)
+                            | none               => none
+                  match folded with
                   | none => none
-                  | some (partsRev, hs) =>
-                    match extractNodeChildSliceLt i (Syntax.node info k0 a0 :: rest) (by simp) with
-                    | none => none
-                    | some ⟨colStxs, _hColLt⟩ =>
-                      let atomMatch? :=
-                        match colStxs with
-                        | .atom _ av :: _ =>
-                          if colStxs.all (fun | .atom _ v => v == av | _ => false) then
-                            some av
-                          else none
-                        | _ => none
-                      match atomMatch? with
-                      | some av => some (av :: partsRev, hs)
-                      | none =>
-                        match cstAntiUnifyGoMulti srcs colStxs hs with
-                        | some (subTxt, hs') => some (subTxt :: partsRev, hs')
-                        | none               => none
-                match folded with
-                | none => none
-                | some (partsRev, hs') =>
-                  let parts := partsRev.reverse
-                  let rendered :=
-                    if k0 == ``Lean.Parser.Term.paren then
-                      String.intercalate "" parts
-                    else
-                      String.intercalate " " parts
-                  some (rendered, hs')
-              else none
+                  | some (es, hs', sh) => some (es, hs', sh + 1)
             | _ => none
-        match childAttempt? with
-        | some r => some r
-        | none =>
-          if holes.length ≥ maxHoleArity then none
-          else if texts.any (·.isEmpty) then none
-          else
-            let pName := NonEmptyText.ofOr "p" s!"p{holes.length}"
-            let hole : CstHole := {
-              paramName := pName
-              argTexts  := texts.map (NonEmptyText.ofOr "0")
-            }
-            some (pName.raw, holes ++ [hole])
+          match childAttempt? with
+          | some r => some r
+          | none   => tryAbstractHole src0 first texts holes canAbstractHere
 termination_by sizeOf stxs
 decreasing_by
-  exact _hColLt
+  all_goals
+    simpa [hFirst] using _hColLt
 
-/-- Run lockstep CST anti-unification across two or more `(SourceBytes, Syntax)` pairs
-    (supporting cross-module members from distinct source buffers). -/
+/-- Run general lockstep CST anti-unification across two or more `(SourceBytes, Syntax)` pairs
+    (supporting cross-module members from distinct source buffers).
+    Requires a non-trivial shared skeleton (`sharedNodes ≥ 2`) and at most `maxHoleArity` (`5`)
+    extracted parameter holes. -/
 def antiUnifyCstBodiesMulti (pairs : List (SourceBytes × Lean.Syntax)) :
     Option CstAntiUnifyResult :=
-  if pairs.length < 2 then none
-  else
-    match cstAntiUnifyGoMulti (pairs.map (·.1)) (pairs.map (·.2)) [] with
-    | none => none
-    | some (tmpl, holes) =>
-      if holes.any (fun h => h.paramName.raw == tmpl.trimAscii.toString) then none
+  match pairs with
+  | [] | [_] => none
+  | (src0, stx0) :: _ =>
+    match stx0.getPos?, stx0.getTailPos? with
+    | some p0, some q0 =>
+      if p0.byteIdx ≥ q0.byteIdx || q0.byteIdx > src0.raw.size then none
       else
-        match NonEmptyText.parse tmpl with
-        | .ok ne   => some { templateText := ne, holes := holes }
-        | .error _ => none
+        match cstAntiUnifyGoMulti (pairs.map (·.1)) (pairs.map (·.2)) [] true false with
+        | none => none
+        | some (edits, holes, sharedCnt) =>
+          if sharedCnt < 2 then none
+          else
+            let tmpl := applyByteEditsInRange src0 p0.byteIdx q0.byteIdx edits
+            if holes.any (fun h => h.paramName.raw == tmpl.trimAscii.toString) then none
+            else
+              match NonEmptyText.parse tmpl with
+              | .ok ne   => some { templateText := ne, holes := holes }
+              | .error _ => none
+    | _, _ => none
 
 /-- Run lockstep CST anti-unification across two or more member RHS syntax trees, requiring
-    at least 1 shared node and at most `maxHoleArity` (`5`) extracted parameter holes. -/
+    a non-trivial shared skeleton and at most `maxHoleArity` (`5`) extracted parameter holes. -/
 def antiUnifyCstBodies (src : SourceBytes) (bodies : List Lean.Syntax) :
     Option CstAntiUnifyResult :=
   antiUnifyCstBodiesMulti (bodies.map (src, ·))
@@ -1136,6 +1446,59 @@ def collectCommandsWithNamespace (cmds : List ParsedCommand) : List (ParsedComma
       go rest nextNsStack acc'
   go cmds [] []
 
+/-- Scope frame tracked while extracting active `namespace` / `open` context before a cluster. -/
+private inductive ScopeFrame where
+  | ns      (name : Name)
+  | sect
+  | openCmd (text : NonEmptyText)
+
+private def dropThroughTopBlock : List ScopeFrame → List ScopeFrame
+  | []               => []
+  | .ns _ :: rest    => rest
+  | .sect :: rest    => rest
+  | .openCmd _ :: tl => dropThroughTopBlock tl
+
+/-- Extract the active enclosing `namespace` name, opening header (`namespace ...` / `open ...`),
+    and matching closing footer (`end ...`) preceding `beforeByte` in `cmds`.
+    Ensures `_aspHoistTypeProbe` elaborates hole types in the exact lexical scope of the cloned
+    declarations. -/
+def activeScopeHeader (src : SourceBytes) (cmds : List ParsedCommand) (beforeByte : Nat) :
+    Name × String × String :=
+  let framesRev :=
+    cmds.foldl (init := ([] : List ScopeFrame)) fun stack cmd =>
+      if cmd.anchor.span.startByte.val ≥ beforeByte then stack
+      else
+        let k := cmd.stx.getKind
+        if k == ``Lean.Parser.Command.namespace then
+          match (cmd.stx.getArgs[1]? : Option Lean.Syntax) with
+          | some (Lean.Syntax.ident _ _ nm _) => .ns nm :: stack
+          | _                                 => stack
+        else if k == ``Lean.Parser.Command.section then
+          .sect :: stack
+        else if k == ``Lean.Parser.Command.end then
+          dropThroughTopBlock stack
+        else if k == ``Lean.Parser.Command.open then
+          let txt := syntaxText src cmd.stx
+          match NonEmptyText.parse txt with
+          | .ok ne   => .openCmd ne :: stack
+          | .error _ => stack
+        else stack
+  let frames := framesRev.reverse
+  let enclosingNs := frames.foldl (init := Name.anonymous) fun acc f =>
+    match f with
+    | .ns nm => acc ++ nm
+    | _      => acc
+  let openHeader := frames.foldl (init := "") fun acc f =>
+    match f with
+    | .ns nm     => acc ++ s!"namespace {nm}\n"
+    | .openCmd t => acc ++ s!"{t.raw}\n"
+    | .sect      => acc
+  let closeFooter := framesRev.foldl (init := "") fun acc f =>
+    match f with
+    | .ns nm => acc ++ s!"end {nm}\n"
+    | _      => acc
+  (enclosingNs, openHeader, closeFooter)
+
 /-- Find a declaration command in `cmds` matching a `Dedupe` `userName` (either exact qualified
     `curNs ++ rawNm` or matching `rawNm` when in the root namespace). -/
 def findDeclCommandByUserName? (cmds : List ParsedCommand) (want : String) :
@@ -1143,6 +1506,25 @@ def findDeclCommandByUserName? (cmds : List ParsedCommand) (want : String) :
   let withNs := collectCommandsWithNamespace cmds
   withNs.find? (fun (_, _, fullNm) => fullNm.toString == want) <|>
   withNs.find? (fun (_, _, fullNm) => lastNameComponent fullNm == want)
+
+/-- Compute total CST syntax nodes across declaration RHSs in `cmds` matching `names` using full
+    namespace-qualified names from `collectCommandsWithNamespace`. -/
+def sumNamespacedCstNodes (cmds : List ParsedCommand) (names : List String)
+    (nsPrefix : Name) : Nat :=
+  let withNs := collectCommandsWithNamespace cmds
+  withNs.foldl (init := 0) fun acc (tc, _, fullNm) =>
+    let fullStr := fullNm.toString
+    let matched := names.any fun wn =>
+      fullStr == wn ||
+      (!nsPrefix.isAnonymous && fullNm == nsPrefix ++ wn.toName)
+    if matched then
+      match commandSigAndVal? tc.stx with
+      | some (_, val) =>
+        match declValSimpleRhs? val with
+        | some r => acc + countCstNodes r
+        | none   => acc
+      | none => acc
+    else acc
 
 /-- Build a deletion patch stripping the `private ` modifier from a declaration command so
     downstream modules can call it directly. -/
@@ -1332,7 +1714,7 @@ def planHoistBatch (inputs : List HoistClusterInput) (existingNames : List Strin
                 hoistedName      := hoistedNm
                 placementModule  := lcaMod
                 helperDefSource  := inp.helperDefSource
-                simpLemmaSource  := inp.simpLemmaSource
+                simpLemma        := inp.simpLemma
                 helperAnchor     := inp.helperAnchor
                 memberEdits      := inp.memberEdits
                 before           := inp.before
@@ -1348,17 +1730,33 @@ def planHoistBatch (inputs : List HoistClusterInput) (existingNames : List Strin
         go rest usedNames claimedMembers acc collisions nNoStem (nNonShrink + 1) nOverlap
   go inputs [] [] [] [] 0 0 0
 
+private def renderHoistPlanCombinedBytes (plan : HoistCandidatePlan) : ByteArray :=
+  match plan.simpLemma with
+  | .emitted simpBuf => plan.helperDefSource.raw ++ "\n".toUTF8 ++ simpBuf.raw ++ "\n".toUTF8
+  | .omitted         => plan.helperDefSource.raw ++ "\n".toUTF8
+
 /-- Build validated `DisjointPatches` for an intra-module `HoistCandidatePlan` (helper insertion
     plus clone-body delegations). -/
 def planHoistIntraFilePatches (plan : HoistCandidatePlan) : Except String DisjointPatches :=
-  let combinedBytes := plan.helperDefSource.raw ++ "\n".toUTF8 ++ plan.simpLemmaSource.raw ++ "\n".toUTF8
-  match SourceBytes.parse combinedBytes with
+  match SourceBytes.parse (renderHoistPlanCombinedBytes plan) with
   | .error e => .error e
   | .ok helperBuf =>
     let insPatch := RawSpanPatch.insert plan.helperAnchor helperBuf
     let editPatches := plan.memberEdits.map fun me =>
       { anchor := me.anchor, replacement := me.replacement }
     DisjointPatches.fromList (insPatch :: editPatches)
+
+/-- Build validated `DisjointPatches` for ALL pairwise-disjoint accepted intra-module hoist plans
+    in a single pass (zero dropped plans after the first). -/
+def planHoistIntraFilePatchesBatch (plans : List HoistCandidatePlan) :
+    Except String DisjointPatches := do
+  let patchLists ← plans.mapM fun plan => do
+    let helperBuf ← SourceBytes.parse (renderHoistPlanCombinedBytes plan)
+    let insPatch := RawSpanPatch.insert plan.helperAnchor helperBuf
+    let editPatches := plan.memberEdits.map fun me =>
+      { anchor := me.anchor, replacement := me.replacement }
+    pure (insPatch :: editPatches)
+  DisjointPatches.fromList patchLists.flatten
 
 /-- Extract parameter binder strings and plain parameter names from a `declSig`/`optDeclSig`. -/
 def extractBinderParams (src : SourceBytes) (sig : Lean.Syntax) :

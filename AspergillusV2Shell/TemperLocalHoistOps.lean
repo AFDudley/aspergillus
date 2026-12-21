@@ -77,7 +77,8 @@ private def tryAliasFallbackTactics (baseEnv : Environment) (fileName : String)
               | none => pure ()
               | some p =>
                 match applyCommandPatches preSrc (p :: outsidePatches) with
-                | .error _ => pure ()
+                | .error e =>
+                  IO.eprintln s!"[aspergillus temper] alias fallback patch failed on '{fileName}': {e}"
                 | .ok patched =>
                   let res ← elaborateCandidate baseEnv fileName patched {} 5000 false
                   if verifyCandidateResult origElabEnv res protectedRoots then
@@ -165,7 +166,8 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
       | [] => pure ()
       | spec :: _ =>
         match planAliasElimination curSrc cmd spec curCmds with
-        | .error _ => pure ()
+        | .error e =>
+          IO.eprintln s!"[aspergillus temper] alias planning failed for '{declNm}' on '{fileName}': {e}"
         | .ok plan =>
           match plan.outcome with
           | .failClosedIndexedInduction =>
@@ -175,7 +177,8 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
               pure ()
             else
               match applyDisjointPatchesSourceChecked curSrc plan.patches with
-              | .error _ => pure ()
+              | .error e =>
+                IO.eprintln s!"[aspergillus temper] alias patch apply failed for '{declNm}' on '{fileName}': {e}"
                 | .ok spliced =>
                   let candElab ← elaborateCandidate baseEnv fileName spliced {} 5000 false
                   if verifyCandidateResult origElab.postEnv candElab protectedRoots then
@@ -240,21 +243,28 @@ def applyScalarIfChainLowering (baseEnv : Environment) (fileName : String) (src 
     return .ok (src, [], baseElab)
 
 /-- Infer the Lean type of a candidate hole argument expression by elaborating a helper probe
-    against `baseEnv` / `postEnv` using the declaring member's parameter binders. -/
-private def inferHoleTypeText (env : Environment) (paramBinders : List NonEmptyText)
-    (argText : String) : IO (Option String) := do
+    against `env` inside the exact enclosing `namespace` / `open` scope of the cloned cluster.
+    Returns explicit `.error` diagnostics on failure instead of silently returning `none`. -/
+private def inferHoleTypeText (env : Environment)
+    (enclosingNs : Name) (openHeader closeFooter : String)
+    (paramBinders : List NonEmptyText) (argText : String) : IO (Except String String) := do
   let bindersStr := String.intercalate " " (paramBinders.map (·.raw))
-  let probeName := `_aspHoistTypeProbe
-  let probeSrc :=
-    if bindersStr.isEmpty then s!"def {probeName} := {argText}\n"
-    else s!"def {probeName} {bindersStr} := {argText}\n"
+  let probeLeaf := `_aspHoistTypeProbe
+  let probeFull := if enclosingNs.isAnonymous then probeLeaf else enclosingNs ++ probeLeaf
+  let defLine :=
+    if bindersStr.isEmpty then s!"def {probeLeaf} := {argText}\n"
+    else s!"def {probeLeaf} {bindersStr} := {argText}\n"
+  let probeSrc := s!"{openHeader}{defLine}{closeFooter}"
   let ic := Lean.Parser.mkInputContext probeSrc "<hoist-type-probe>"
   let cmdState := Elab.Command.mkState env {} {}
   match ← (Elab.IO.processCommands ic {} cmdState).toBaseIO with
-  | .error _ => return none
+  | .error e => return .error s!"hole type probe failed to run for '{argText}': {e}"
   | .ok st =>
-    if st.commandState.messages.hasErrors then return none
-    match st.commandState.env.find? probeName with
+    if st.commandState.messages.hasErrors then
+      let errs ← st.commandState.messages.toList.filterMapM fun msg =>
+        if msg.severity == .error then do pure (some (← msg.toString)) else pure none
+      return .error s!"hole type probe error for '{argText}': {String.intercalate "; " errs}"
+    match st.commandState.env.find? probeFull with
     | some (.defnInfo dv) =>
       -- Peel the `paramBinders.length` leading `forallE` binders to get the argument's type.
       let mut ty := dv.type
@@ -268,16 +278,99 @@ private def inferHoleTypeText (env : Environment) (paramBinders : List NonEmptyT
         let fmt ← Meta.ppExpr ty
         pure fmt.pretty
       match ← ((action.run' mctx {}).run' ctx { env := st.commandState.env }).toBaseIO with
-      | .ok s    => return if s.trimAscii.toString.isEmpty then none else some s.trimAscii.toString
-      | .error _ => return none
-    | _ => return none
+      | .ok s =>
+        let trimmed := s.trimAscii.toString
+        if trimmed.isEmpty then return .error s!"hole type probe pretty-printed empty type for '{argText}'"
+        else return .ok trimmed
+      | .error e =>
+        let msg ← e.toMessageData.toString
+        return .error s!"hole type probe pretty-print failed for '{argText}': {msg}"
+    | _ => return .error s!"hole type probe did not produce '{probeFull}' for '{argText}'"
+
+/-- Try elaborating a hoisted helper candidate in strict preference order:
+    1. `private def <name>` + `@[simp] private theorem <name>_eq ... := rfl`
+    2. `private def <name>` + `@[simp] private theorem <name>_eq ... := by unfold <name>; rfl`
+    3. `private def <name>` + `@[simp] private theorem <name>_eq ... := by simp [<name>]`
+    4. `private def <name>` without the unfolding lemma (`.omitted`)
+    Returns the first candidate passing elaboration, kernel replay, standard-axiom checks, and
+    `Certificate` verification, or an explicit error diagnostic summarizing why all failed. -/
+private def tryBuildHoistClusterInput
+    (baseEnv : Environment) (moduleName : NonEmptyText) (fileName : String)
+    (src : SourceBytes) (baseElab : ElabCandidateResult)
+    (protectedRoots : List ProtectedRoot)
+    (effAvailMods : List NonEmptyText)
+    (clusterId : Nat) (members : List CloneMember) (skeleton : LggSkeleton)
+    (previewName : NonEmptyText) (enclosingNs : Name)
+    (paramBinders paramNames : List NonEmptyText) (retTyNe bodyNe : NonEmptyText)
+    (insAnc : SubtreeAnchor) (memberEdits : List HoistMemberEdit)
+    (beforeDag beforeCst : Nat) :
+    IO (Except String HoistClusterInput) := do
+  let mNames := members.map (·.declName.raw)
+  let cands := renderHoistedHelperCandidates true previewName paramBinders paramNames retTyNe bodyNe
+  let trialHbCap := Nat.min 200000 (Nat.max 5000 ((baseElab.heartbeats.val * 150) / 100 + 5000))
+  let mut lastErr := s!"no hoist candidates produced for '{previewName.raw}'"
+  for (defTxt, simpOpt) in cands do
+    let defParse := SourceBytes.parse defTxt.raw.toUTF8
+    let simpParse : Except String HoistSimpLemma :=
+      match simpOpt with
+      | none         => .ok .omitted
+      | some simpTxt => (SourceBytes.parse simpTxt.raw.toUTF8).map .emitted
+    match defParse, simpParse with
+    | .error e, _ => lastErr := s!"helper def buffer invalid for '{previewName.raw}': {e}"
+    | _, .error e => lastErr := s!"simp lemma buffer invalid for '{previewName.raw}': {e}"
+    | .ok helperBuf, .ok simpLem =>
+      let combinedBytes :=
+        match simpLem with
+        | .emitted sb => helperBuf.raw ++ "\n".toUTF8 ++ sb.raw ++ "\n".toUTF8
+        | .omitted    => helperBuf.raw ++ "\n".toUTF8
+      match SourceBytes.parse combinedBytes with
+      | .error e => lastErr := s!"combined helper buffer invalid for '{previewName.raw}': {e}"
+      | .ok helperCombined =>
+        let trialPatches :=
+          RawSpanPatch.insert insAnc helperCombined ::
+          memberEdits.map fun me => { anchor := me.anchor, replacement := me.replacement }
+        match applyCommandPatches src trialPatches with
+        | .error e => lastErr := s!"patch splice failed for '{previewName.raw}': {e}"
+        | .ok trialSrc =>
+          let trialElab ← elaborateCandidate baseEnv fileName trialSrc {} trialHbCap false
+          if verifyCandidateResult baseElab.postEnv trialElab protectedRoots then
+            let names := previewName.raw :: mNames
+            let afterCst ←
+              match ← parseCommandsWithSpans baseEnv fileName trialSrc with
+              | .error e =>
+                lastErr := s!"re-parse failed for '{previewName.raw}': {e}"
+                pure (beforeCst + 1)
+              | .ok (_, tCmds) =>
+                pure (sumNamespacedCstNodes tCmds names enclosingNs)
+            let trialLocalNames := trialElab.newConstants.toList.map (·.1)
+            let (afterDag, _) :=
+              sumResolvedDefDagNodes trialElab.postEnv names enclosingNs trialLocalNames moduleName.raw
+            return .ok {
+              clusterId       := FiniteCount.saturate clusterId
+              members         := members
+              skeleton        := skeleton
+              availableMods   := effAvailMods
+              helperDefSource := helperBuf
+              simpLemma       := simpLem
+              helperAnchor    := insAnc
+              memberEdits     := memberEdits
+              before          := { dagNodes := FiniteCount.saturate beforeDag, cstNodes := FiniteCount.saturate beforeCst }
+              after           := { dagNodes := FiniteCount.saturate afterDag, cstNodes := FiniteCount.saturate afterCst }
+            }
+          else
+            let errSummary := String.intercalate "; " (trialElab.errors.map (·.raw))
+            let replayMsg := match trialElab.replay with | .clean => "" | .failed m => s!" replay={m.raw}"
+            lastErr := s!"trial elaboration rejected for '{previewName.raw}': {errSummary}{replayMsg}"
+  return .error lastErr
 
 /-- Run `Temper.Hoist` over Channel A `MdlCluster`s and `StitchAbstraction`s discovered in `src`:
+    - Resolves every constant strictly via proof-carrying `ResolvedConstName` (zero `Name.mkSimple`).
+    - Probes hole types inside the exact enclosing `namespace` / `open` scope (`activeScopeHeader`).
     - Derives clean longest-shared-stem names (refusing collisions with zero `_1`/`_2` suffixes).
-    - Emits `private def <stem> ...` + `@[simp] private theorem <stem>_eq ... := rfl`.
-    - Rewrites member bodies (or Stitch-matched shared compound subexpressions) to delegate to `<stem>`.
-    - Gates acceptance on simultaneous strict reduction of BOTH `DedupeIR` DAG nodes AND CST
-      syntax nodes, plus in-process elaboration, kernel replay, and `Certificate`. -/
+    - Emits `private def <stem> ...` + resilient `@[simp] private theorem <stem>_eq` (omitting
+      only the lemma if equation-compiler splitting prevents unfolding while helper + callers pass).
+    - Applies ALL pairwise-disjoint accepted hoist plans in one pass (zero dropped plans after 1).
+    - Surfaces explicit `skippedErrors` diagnostics (zero silent swallows). -/
 def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName : String)
     (src : SourceBytes) (protectedRoots : List ProtectedRoot)
     (availableMods : List NonEmptyText := []) (extraExistingNames : List String := [])
@@ -301,7 +394,8 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
   if targets.length < 2 then
     return .ok (src, {
       accepted := [], skippedCollisions := [], skippedNoStem := FiniteCount.zero,
-      skippedNonShrinking := FiniteCount.zero, skippedOverlap := FiniteCount.zero
+      skippedNonShrinking := FiniteCount.zero, skippedOverlap := FiniteCount.zero,
+      skippedErrors := []
     }, baseElab)
   let auReport := analyzeNearMissClones targets
   let stitchReport := Stitch.analyzeStitchAbstractions (collectStitchItemsFromTargets targets)
@@ -309,13 +403,17 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
   let selectedClusters := (selectNonOverlappingClusters srcClusters).val
   let existingDecls :=
     extraExistingNames ++
-    (cmds.filterMap fun c => (commandDeclName? c.stx).map (·.toString)) ++
+    (collectCommandsWithNamespace cmds |>.map fun (_, _, fullNm) => fullNm.toString) ++
     (baseElab.newConstants.toList.map fun (n, _) => (userName n).toString)
+  let baseLocalNames := baseElab.newConstants.toList.map (·.1)
   let effAvailMods := if availableMods.isEmpty then [moduleName] else availableMods
   -- Assemble validated `HoistClusterInput`s for clusters whose members reside in this file.
   let mut clusterInputs : List HoistClusterInput := []
   let mut earlyCollisions : List NonEmptyText := []
   let mut earlyNoStem : Nat := 0
+  let earlyErrorsRef ← IO.mkRef ([] : List NonEmptyText)
+  let recordErr (stage detail : String) : IO Unit := do
+    earlyErrorsRef.modify fun es => (HoistDiagnostic.mkText stage detail).toNonEmptyText :: es
   let mut nextId : Nat := 0
   for sc in selectedClusters do
     let members := sc.members
@@ -343,14 +441,14 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
         let mNames := members.map (·.declName.raw)
         let minStart := mRows.foldl (init := firstCmd.anchor.span.startByte.val) fun acc (_, c, _, _) =>
           min acc c.anchor.span.startByte.val
+        let (enclosingNs, openHeader, closeFooter) := activeScopeHeader src cmds minStart
         let beforeCst := rhss.foldl (fun acc r => acc + countCstNodes r) 0
-        let beforeDag := mRows.foldl (init := 0) fun acc (m, _, _, _) =>
-          match baseElab.postEnv.find? (Name.mkSimple m.declName.raw) with
-          | some (.defnInfo dv) =>
-            acc + (irRootDagNodes (lowerCompDefParametric baseElab.postEnv [] (Name.mkSimple m.declName.raw) dv)).val
-          | _ => acc
-        -- Try full-body lockstep CST anti-unification first (works for both AntiUnify and Stitch).
+        let (beforeDag, missingBefore) :=
+          sumResolvedDefDagNodes baseElab.postEnv mNames enclosingNs baseLocalNames moduleName.raw
+        if !missingBefore.isEmpty then
+          recordErr "resolve" s!"could not resolve definitions in env: {String.intercalate ", " missingBefore.reverse}"
         let mut builtOne := false
+        -- Try full-body general lockstep CST anti-unification first (handles both AntiUnify & Stitch).
         match antiUnifyCstBodies src rhss with
         | none => pure ()
         | some auRes =>
@@ -362,9 +460,11 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
               match h.argTexts with
               | [] => typesOk := false
               | firstArg :: _ =>
-                match ← inferHoleTypeText baseElab.postEnv baseBinders firstArg.raw with
-                | none => typesOk := false
-                | some tyTxt =>
+                match ← inferHoleTypeText baseElab.postEnv enclosingNs openHeader closeFooter baseBinders firstArg.raw with
+                | .error e =>
+                  typesOk := false
+                  recordErr "typeProbe" e
+                | .ok tyTxt =>
                   holeBinders := holeBinders ++ [NonEmptyText.ofOr "(p : Nat)" s!"({h.paramName.raw} : {tyTxt})"]
                   holeParamNames := holeParamNames ++ [h.paramName]
             if typesOk then
@@ -379,11 +479,10 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
                 let allBinders := baseBinders ++ holeBinders
                 let allParamNames := baseNames ++ holeParamNames
                 let retTyNe := NonEmptyText.ofOr "Nat" retTyStr
-                let (helperDefTxt, simpLemmaTxt) :=
-                  renderHoistedHelperAndLemma previewName allBinders allParamNames retTyNe auRes.templateText
-                match SourceBytes.parse helperDefTxt.raw.toUTF8, SourceBytes.parse simpLemmaTxt.raw.toUTF8,
-                      mkRangeAnchor? src (NonEmptyText.ofLiteral "hoistInsert") minStart minStart with
-                | .ok helperBuf, .ok simpBuf, some insAnc =>
+                match mkRangeAnchor? src (NonEmptyText.ofLiteral "hoistInsert") minStart minStart with
+                | none =>
+                  recordErr "anchor" s!"failed to construct insert anchor at byte {minStart} for '{previewName.raw}'"
+                | some insAnc =>
                   let memberEdits : List HoistMemberEdit :=
                     mRows.zipIdx.filterMap fun ((m, _, _, rhs), idx) =>
                       match mkExactAnchor? src rhs with
@@ -400,60 +499,21 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
                             anchor      := rhsAnc
                             replacement := callBuf
                           }
-                  let combinedBytes := helperBuf.raw ++ "\n".toUTF8 ++ simpBuf.raw ++ "\n".toUTF8
-                  match SourceBytes.parse combinedBytes with
-                  | .error _ => pure ()
-                  | .ok helperCombined =>
-                    let trialPatches :=
-                      RawSpanPatch.insert insAnc helperCombined ::
-                      memberEdits.map fun me => { anchor := me.anchor, replacement := me.replacement }
-                    match applyCommandPatches src trialPatches with
-                    | .error _ => pure ()
-                    | .ok trialSrc =>
-                      let trialHbCap := Nat.min 200000 (Nat.max 5000 ((baseElab.heartbeats.val * 150) / 100 + 5000))
-                      let trialElab ← elaborateCandidate baseEnv fileName trialSrc {} trialHbCap false
-                      if verifyCandidateResult baseElab.postEnv trialElab protectedRoots then
-                        let afterCst :=
-                          match ← parseCommandsWithSpans baseEnv fileName trialSrc with
-                          | .error _ => beforeCst
-                          | .ok (_, tCmds) =>
-                            let names := previewName.raw :: mNames
-                            tCmds.foldl (init := 0) fun acc tc =>
-                              match commandDeclName? tc.stx with
-                              | some nm =>
-                                if names.any (fun wn => nameMatches nm (Name.mkSimple wn)) then
-                                  match commandSigAndVal? tc.stx with
-                                  | some (_, val) =>
-                                    match declValSimpleRhs? val with
-                                    | some r => acc + countCstNodes r
-                                    | none   => acc
-                                  | none => acc
-                                else acc
-                              | none => acc
-                        let afterDag :=
-                          let names := previewName.raw :: mNames
-                          names.foldl (init := 0) fun acc wn =>
-                            match trialElab.postEnv.find? (Name.mkSimple wn) with
-                            | some (.defnInfo dv) =>
-                              acc + (irRootDagNodes (lowerCompDefParametric trialElab.postEnv [] (Name.mkSimple wn) dv)).val
-                            | _ => acc
-                        clusterInputs := {
-                          clusterId       := FiniteCount.saturate nextId
-                          members         := members
-                          skeleton        := sc.skeleton
-                          availableMods   := effAvailMods
-                          helperDefSource := helperBuf
-                          simpLemmaSource := simpBuf
-                          helperAnchor    := insAnc
-                          memberEdits     := memberEdits
-                          before          := { dagNodes := FiniteCount.saturate beforeDag, cstNodes := FiniteCount.saturate beforeCst }
-                          after           := { dagNodes := FiniteCount.saturate afterDag, cstNodes := FiniteCount.saturate afterCst }
-                        } :: clusterInputs
-                        nextId := nextId + 1
-                        builtOne := true
-                | _, _, _ => pure ()
+                  if memberEdits.length < mRows.length then
+                    recordErr "memberEdit" s!"could not build delegation edits for all members of '{previewName.raw}'"
+                  else
+                    match ← tryBuildHoistClusterInput baseEnv moduleName fileName src baseElab
+                        protectedRoots effAvailMods nextId members sc.skeleton previewName
+                        enclosingNs allBinders allParamNames retTyNe auRes.templateText
+                        insAnc memberEdits beforeDag beforeCst with
+                    | .ok inp =>
+                      clusterInputs := inp :: clusterInputs
+                      nextId := nextId + 1
+                      builtOne := true
+                    | .error e =>
+                      recordErr "trial" e
         -- For Stitch abstractions where full-body outer shapes differ, hoist the shared compound
-        -- subexpression directly into a helper + @[simp] lemma.
+        -- subexpression directly into a helper + resilient @[simp] lemma.
         if !builtOne && isStitch then
           match rhss, findCommonCstSubexpr? src rhss 5 with
           | r0 :: _, some (subTxt, subAncs) =>
@@ -461,9 +521,9 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
             | none => pure ()
             | some subStx =>
                 let (usedBinders, usedNames) := filterBindersUsedInSubexpr baseBinders baseNames subStx
-                match ← inferHoleTypeText baseElab.postEnv usedBinders subTxt.raw with
-                | none => pure ()
-                | some subTyTxt =>
+                match ← inferHoleTypeText baseElab.postEnv enclosingNs openHeader closeFooter usedBinders subTxt.raw with
+                | .error e => recordErr "stitchTypeProbe" e
+                | .ok subTyTxt =>
                   match resolveHoistName mNames sc.skeleton existingDecls with
                   | .skippedNoStem =>
                     earlyNoStem := earlyNoStem + 1
@@ -471,14 +531,14 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
                     earlyCollisions := cand :: earlyCollisions
                   | .named previewName =>
                     let subTyNe := NonEmptyText.ofOr "Nat" subTyTxt
-                    let (helperDefTxt, simpLemmaTxt) :=
-                      renderHoistedHelperAndLemma previewName usedBinders usedNames subTyNe subTxt
-                    match SourceBytes.parse helperDefTxt.raw.toUTF8, SourceBytes.parse simpLemmaTxt.raw.toUTF8,
-                          mkRangeAnchor? src (NonEmptyText.ofLiteral "hoistInsert") minStart minStart with
-                    | .ok helperBuf, .ok simpBuf, some insAnc =>
+                    match mkRangeAnchor? src (NonEmptyText.ofLiteral "hoistInsert") minStart minStart with
+                    | none =>
+                      recordErr "anchor" s!"failed to construct Stitch insert anchor at byte {minStart} for '{previewName.raw}'"
+                    | some insAnc =>
                       let callTxt := renderDelegationCall previewName usedNames
                       match SourceBytes.parse callTxt.raw.toUTF8 with
-                      | .error _ => pure ()
+                      | .error e =>
+                        recordErr "stitchCall" s!"invalid call buffer for '{previewName.raw}': {e}"
                       | .ok callBuf =>
                         let memberEdits : List HoistMemberEdit :=
                           (mRows.zip subAncs).map fun ((m, _, _, _), subAnc) =>
@@ -486,87 +546,134 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
                               modulePath  := NonEmptyText.ofOr "file" fileName
                               anchor      := subAnc
                               replacement := callBuf }
-                        let combinedBytes := helperBuf.raw ++ "\n".toUTF8 ++ simpBuf.raw ++ "\n".toUTF8
-                        match SourceBytes.parse combinedBytes with
-                        | .error _ => pure ()
-                        | .ok helperCombined =>
-                          let trialPatches :=
-                            RawSpanPatch.insert insAnc helperCombined ::
-                            memberEdits.map fun me => { anchor := me.anchor, replacement := me.replacement }
-                          match applyCommandPatches src trialPatches with
-                          | .error _ => pure ()
-                          | .ok trialSrc =>
-                            let trialHbCap := Nat.min 200000 (Nat.max 5000 ((baseElab.heartbeats.val * 150) / 100 + 5000))
-                            let trialElab ← elaborateCandidate baseEnv fileName trialSrc {} trialHbCap false
-                            if verifyCandidateResult baseElab.postEnv trialElab protectedRoots then
-                              let afterCst :=
-                                match ← parseCommandsWithSpans baseEnv fileName trialSrc with
-                                | .error _ => beforeCst
-                                | .ok (_, tCmds) =>
-                                  let names := previewName.raw :: mNames
-                                  tCmds.foldl (init := 0) fun acc tc =>
-                                    match commandDeclName? tc.stx with
-                                    | some nm =>
-                                      if names.any (fun wn => nameMatches nm (Name.mkSimple wn)) then
-                                        match commandSigAndVal? tc.stx with
-                                        | some (_, val) =>
-                                          match declValSimpleRhs? val with
-                                          | some r => acc + countCstNodes r
-                                          | none   => acc
-                                        | none => acc
-                                      else acc
-                                    | none => acc
-                              let afterDag :=
-                                let names := previewName.raw :: mNames
-                                names.foldl (init := 0) fun acc wn =>
-                                  match trialElab.postEnv.find? (Name.mkSimple wn) with
-                                  | some (.defnInfo dv) =>
-                                    acc + (irRootDagNodes (lowerCompDefParametric trialElab.postEnv [] (Name.mkSimple wn) dv)).val
-                                  | _ => acc
-                              clusterInputs := {
-                                clusterId       := FiniteCount.saturate nextId
-                                members         := members
-                                skeleton        := sc.skeleton
-                                availableMods   := effAvailMods
-                                helperDefSource := helperBuf
-                                simpLemmaSource := simpBuf
-                                helperAnchor    := insAnc
-                                memberEdits     := memberEdits
-                                before          := { dagNodes := FiniteCount.saturate beforeDag, cstNodes := FiniteCount.saturate beforeCst }
-                                after           := { dagNodes := FiniteCount.saturate afterDag, cstNodes := FiniteCount.saturate afterCst }
-                              } :: clusterInputs
-                              nextId := nextId + 1
-                    | _, _, _ => pure ()
+                        match ← tryBuildHoistClusterInput baseEnv moduleName fileName src baseElab
+                            protectedRoots effAvailMods nextId members sc.skeleton previewName
+                            enclosingNs usedBinders usedNames subTyNe subTxt
+                            insAnc memberEdits beforeDag beforeCst with
+                        | .ok inp =>
+                          clusterInputs := inp :: clusterInputs
+                          nextId := nextId + 1
+                        | .error e =>
+                          recordErr "stitchTrial" e
           | _, _ => pure ()
+  let earlyErrors ← earlyErrorsRef.get
   let rawReport := planHoistBatch clusterInputs.reverse existingDecls
-  let report : HoistSelectionReport := {
+  let baseReport : HoistSelectionReport := {
     accepted            := rawReport.accepted
     skippedCollisions   := earlyCollisions.reverse ++ rawReport.skippedCollisions
     skippedNoStem       := FiniteCount.saturate (earlyNoStem + rawReport.skippedNoStem.val)
     skippedNonShrinking := rawReport.skippedNonShrinking
     skippedOverlap      := rawReport.skippedOverlap
+    skippedErrors       := earlyErrors.reverse ++ rawReport.skippedErrors
   }
-  match report.accepted with
-  | [] => return .ok (src, report, baseElab)
-  | plan :: _ =>
-    match planHoistIntraFilePatches plan with
-    | .error e => return .error e
+  match baseReport.accepted with
+  | [] => return .ok (src, baseReport, baseElab)
+  | plans =>
+    -- Fast path: apply ALL pairwise-disjoint accepted plans in one atomic batch.
+    match planHoistIntraFilePatchesBatch plans with
     | .ok dp =>
       match applyDisjointPatchesSourceChecked src dp with
-      | .error e => return .error e
       | .ok finalSrc =>
         let finalElab ← elaborateCandidate baseEnv fileName finalSrc {} 200000 false
         if verifyCandidateResult baseElab.postEnv finalElab protectedRoots then
-          return .ok (finalSrc, report, finalElab)
-        else
-          let emptyRep : HoistSelectionReport := {
-            accepted            := []
-            skippedCollisions   := report.skippedCollisions
-            skippedNoStem       := report.skippedNoStem
-            skippedNonShrinking := report.skippedNonShrinking
-            skippedOverlap      := report.skippedOverlap
-          }
-          return .ok (src, emptyRep, baseElab)
+          return .ok (finalSrc, baseReport, finalElab)
+      | .error e =>
+        recordErr "batchApply" e
+    | .error e =>
+      recordErr "batchPlan" e
+    -- Fallback on rare cross-plan interaction: apply each accepted plan individually in order,
+    -- reporting any rolled-back plan explicitly in `skippedErrors`.
+    let mut curSrc := src
+    let mut curElab := baseElab
+    let mut appliedPlans : List HoistCandidatePlan := []
+    let mut applyErrors : List NonEmptyText := []
+    for plan in plans do
+      -- Re-parse only when applying onto an already-modified buffer (anchors shifted).
+      if appliedPlans.isEmpty then
+        match planHoistIntraFilePatches plan with
+        | .error e =>
+          applyErrors := (HoistDiagnostic.mkText "plan" s!"{plan.hoistedName.raw}: {e}").toNonEmptyText :: applyErrors
+        | .ok dp =>
+          match applyDisjointPatchesSourceChecked curSrc dp with
+          | .error e =>
+            applyErrors := (HoistDiagnostic.mkText "apply" s!"{plan.hoistedName.raw}: {e}").toNonEmptyText :: applyErrors
+          | .ok candSrc =>
+            let candElab ← elaborateCandidate baseEnv fileName candSrc {} 200000 false
+            if verifyCandidateResult baseElab.postEnv candElab protectedRoots then
+              curSrc := candSrc
+              curElab := candElab
+              appliedPlans := plan :: appliedPlans
+            else
+              let errStr := String.intercalate "; " (candElab.errors.map (·.raw))
+              applyErrors := (HoistDiagnostic.mkText "elab" s!"{plan.hoistedName.raw}: {errStr}").toNonEmptyText :: applyErrors
+      else
+        -- Re-run single-plan hoist on the updated buffer so byte anchors stay exact.
+        match ← parseCommandsWithSpans baseEnv fileName curSrc with
+        | .error e =>
+          applyErrors := (HoistDiagnostic.mkText "reparse" s!"{plan.hoistedName.raw}: {e}").toNonEmptyText :: applyErrors
+        | .ok (_, nextCmds) =>
+          let mNames := plan.memberEdits.map (·.member.declName.raw)
+          let reRows? : Option (List (CloneMember × ParsedCommand × Lean.Syntax × Lean.Syntax)) :=
+            plan.memberEdits.mapM fun me =>
+              match findDeclCommandByUserName? nextCmds me.member.declName.raw with
+              | none => none
+              | some (cmd, _, _) =>
+                match commandSigAndVal? cmd.stx with
+                | none => none
+                | some (sig, val) =>
+                  match declValSimpleRhs? val with
+                  | none => none
+                  | some rhs => some (me.member, cmd, sig, rhs)
+          match reRows? with
+          | none =>
+            applyErrors := (HoistDiagnostic.mkText "reanchor" s!"could not relocate members for '{plan.hoistedName.raw}'").toNonEmptyText :: applyErrors
+          | some [] | some [_] =>
+            applyErrors := (HoistDiagnostic.mkText "reanchor" s!"fewer than 2 members relocated for '{plan.hoistedName.raw}'").toNonEmptyText :: applyErrors
+          | some (reRows@((_, firstC, _, _) :: _)) =>
+            let minS := reRows.foldl (init := firstC.anchor.span.startByte.val) fun acc (_, c, _, _) =>
+              min acc c.anchor.span.startByte.val
+            match mkRangeAnchor? curSrc (NonEmptyText.ofLiteral "hoistInsert") minS minS with
+            | none =>
+              applyErrors := (HoistDiagnostic.mkText "reanchor" s!"insert anchor failed for '{plan.hoistedName.raw}'").toNonEmptyText :: applyErrors
+            | some insA =>
+              let newEdits : List HoistMemberEdit :=
+                (reRows.zip plan.memberEdits).filterMap fun ((m, _, _, rhs), oldMe) =>
+                  (mkExactAnchor? curSrc rhs).map fun rhsA =>
+                    { member := m, modulePath := oldMe.modulePath, anchor := rhsA, replacement := oldMe.replacement }
+              if hLen : 2 ≤ newEdits.length then
+                let rePlan : HoistCandidatePlan := {
+                  plan with
+                  helperAnchor     := insA
+                  memberEdits      := newEdits
+                  memberCountGeTwo := hLen
+                }
+                match planHoistIntraFilePatches rePlan with
+                | .error e =>
+                  applyErrors := (HoistDiagnostic.mkText "plan" s!"{plan.hoistedName.raw}: {e}").toNonEmptyText :: applyErrors
+                | .ok dp =>
+                  match applyDisjointPatchesSourceChecked curSrc dp with
+                  | .error e =>
+                    applyErrors := (HoistDiagnostic.mkText "apply" s!"{plan.hoistedName.raw}: {e}").toNonEmptyText :: applyErrors
+                  | .ok candSrc =>
+                    let candElab ← elaborateCandidate baseEnv fileName candSrc {} 200000 false
+                    if verifyCandidateResult baseElab.postEnv candElab protectedRoots then
+                      curSrc := candSrc
+                      curElab := candElab
+                      appliedPlans := rePlan :: appliedPlans
+                    else
+                      let errStr := String.intercalate "; " (candElab.errors.map (·.raw))
+                      applyErrors := (HoistDiagnostic.mkText "elab" s!"{plan.hoistedName.raw}: {errStr}").toNonEmptyText :: applyErrors
+              else
+                applyErrors := (HoistDiagnostic.mkText "reanchor" s!"fewer than 2 re-anchored edits for '{plan.hoistedName.raw}'").toNonEmptyText :: applyErrors
+    let finalReport : HoistSelectionReport := {
+      accepted            := appliedPlans.reverse
+      skippedCollisions   := baseReport.skippedCollisions
+      skippedNoStem       := baseReport.skippedNoStem
+      skippedNonShrinking := baseReport.skippedNonShrinking
+      skippedOverlap      := baseReport.skippedOverlap
+      skippedErrors       := earlyErrors.reverse ++ rawReport.skippedErrors ++ applyErrors.reverse
+    }
+    return .ok (curSrc, finalReport, curElab)
 
 /-- Run `Temper.Local` (`reexport` → `alias` → `scalarIfChain`) and `Temper.Hoist` to a bounded
     deterministic fixpoint, reusing the already-elaborated `ElabCandidateResult` and parsed
@@ -608,7 +715,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
         edits := edits + plan.deleted.length
         for cs in plan.rewritten do
           rewrittenNames := rewrittenNames.insert cs.callerName.toString
-    | .error _ => pure ()
+    | .error e => return .error s!"reexport cleanup failed on '{fileName}': {e}"
     match ← applyAliasCleanup baseEnv fileName cur protectedRoots (some curElab) (some curCmds) with
     | .ok (next, resList, elabRes) =>
       if next != cur then
@@ -617,7 +724,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
         edits := edits + applied.length
         for r in applied do
           rewrittenNames := rewrittenNames.insert r.spec.declName.toString
-    | .error _ => pure ()
+    | .error e => return .error s!"alias cleanup failed on '{fileName}': {e}"
     match ← applyScalarIfChainLowering baseEnv fileName cur protectedRoots 3 (some curElab) (some curCmds) with
     | .ok (next, cands, elabRes) =>
       if next != cur then
@@ -625,7 +732,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
         edits := edits + cands.length
         for c in cands do
           rewrittenNames := rewrittenNames.insert c.declName.toString
-    | .error _ => pure ()
+    | .error e => return .error s!"scalar if-chain lowering failed on '{fileName}': {e}"
     if runHoist then
       match ← applyHoistPass baseEnv moduleName fileName cur protectedRoots availableMods [] (some curElab) (some curCmds) with
       | .ok (next, rep, elabRes) =>
@@ -635,7 +742,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
           for plan in rep.accepted do
             for edit in plan.memberEdits do
               rewrittenNames := rewrittenNames.insert edit.member.declName.raw
-      | .error _ => pure ()
+      | .error e => return .error s!"hoist pass failed on '{fileName}': {e}"
     if cur == start then
       break
   return .ok (cur, FiniteCount.saturate edits, curElab, curCmds, rewrittenNames)
@@ -944,7 +1051,7 @@ def applyCrossModuleDedupeAndHoistPass
                   | some rhs => rows := rows ++ [(m, mSrc, cmd, sig, rhs)]
           if allFound && rows.length ≥ 2 then
             match rows, ← ensureParsed hostMod with
-            | (firstMem, firstSrc, _, firstSig, _) :: _, some (hostSrc, _) =>
+            | (firstMem, firstSrc, firstCmd, firstSig, _) :: _, some (hostSrc, _) =>
               let pairs := rows.map fun (_, ms, _, _, rhs) => (ms, rhs)
               match antiUnifyCstBodiesMulti pairs with
               | none => pure ()
@@ -958,8 +1065,11 @@ def applyCrossModuleDedupeAndHoistPass
                     (members.flatMap fun m => collectModuleDeclNames preEnv m.moduleName.raw)
                   match resolveHoistName (members.map (·.declName.raw)) sc.skeleton existing with
                   | .named hoistNm =>
-                    -- Infer hole types against the first member's cached environment.
+                    -- Infer hole types against the first member's cached environment & lexical scope.
                     let probeEnv? := (← envCache.get)[firstMem.moduleName.raw]?
+                    let firstCmds := match (← cmdsRef.get)[firstMem.moduleName.raw]? with | some cs => cs | none => []
+                    let (enclosingNs, openHeader, closeFooter) :=
+                      activeScopeHeader firstSrc firstCmds firstCmd.anchor.span.startByte.val
                     match probeEnv? with
                     | none => pure ()
                     | some probeEnv =>
@@ -970,9 +1080,9 @@ def applyCrossModuleDedupeAndHoistPass
                         match h.argTexts with
                         | [] => typesOk := false
                         | firstArg :: _ =>
-                          match ← inferHoleTypeText probeEnv baseBinders firstArg.raw with
-                          | none => typesOk := false
-                          | some tyTxt =>
+                          match ← inferHoleTypeText probeEnv enclosingNs openHeader closeFooter baseBinders firstArg.raw with
+                          | .error _ => typesOk := false
+                          | .ok tyTxt =>
                             holeBinders := holeBinders ++ [NonEmptyText.ofOr "(p : Nat)" s!"({h.paramName.raw} : {tyTxt})"]
                             holeParamNames := holeParamNames ++ [h.paramName]
                       if typesOk then
@@ -1018,7 +1128,8 @@ def applyCrossModuleDedupeAndHoistPass
         | .ok patched =>
           if patched.raw != origBytes then
             out := (fp, patched.raw) :: out
-        | .error _ => pure ()
+        | .error e =>
+          IO.eprintln s!"[aspergillus hoist] cross-module patch failed for '{modName}': {e}"
       | _, _ => pure ()
   return out
 
