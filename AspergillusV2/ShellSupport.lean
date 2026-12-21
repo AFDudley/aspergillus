@@ -721,6 +721,13 @@ inductive UnusedLetState where
   | noUnusedLet
   deriving Repr, BEq, DecidableEq
 
+/-- Whether the elaborated `Environment` imports `Aesop` (structural gate preventing
+    `.aesopTac` emission when `Aesop` is unavailable). -/
+inductive AesopAvailability where
+  | aesopImported
+  | noAesop
+  deriving Repr, BEq, DecidableEq
+
 /-- Closed proof-class metadata extracted directly from Lean `TacticInfo`, `MetavarContext`,
     `LocalContext`, and assigned subproof `Expr` (zero raw primitives). -/
 structure GoalProofClass where
@@ -730,13 +737,15 @@ structure GoalProofClass where
   spanRole           : TacticSpanRole
   stepCount          : FiniteCount
   hasUnusedProofLet  : UnusedLetState
+  aesop              : AesopAvailability
   subproofUsedLemmas : List NonEmptyText
   deriving Repr, BEq, DecidableEq
 
 namespace GoalProofClass
 
 /-- Default conservative classification when no single closed goal is available. -/
-def empty (spanRole : TacticSpanRole := .nestedStep) (stepCount : FiniteCount := FiniteCount.zero) :
+def empty (spanRole : TacticSpanRole := .nestedStep) (stepCount : FiniteCount := FiniteCount.zero)
+    (aesop : AesopAvailability := .noAesop) :
     GoalProofClass :=
   { reflexiveHead      := .nonReflexive
     groundness         := .hasFreeVars
@@ -744,9 +753,17 @@ def empty (spanRole : TacticSpanRole := .nestedStep) (stepCount : FiniteCount :=
     spanRole           := spanRole
     stepCount          := stepCount
     hasUnusedProofLet  := .noUnusedLet
+    aesop              := aesop
     subproofUsedLemmas := [] }
 
 end GoalProofClass
+
+/-- Lightweight elaborated goal context captured from `TacticInfo` for direct `MetaM`
+    subgoal pre-filtering (zero raw primitives). -/
+structure GoalProbeContext where
+  mctxBefore : Lean.MetavarContext
+  goalMVarId : Lean.MVarId
+  opts       : Lean.Options
 
 /-- Snapshot of a single elaborated tactic step extracted from `InfoTree` (zero raw primitives). -/
 structure TacticSnapshot where
@@ -1039,15 +1056,32 @@ private def extractSubproofUsedLemmas (env : Lean.Environment) (subproofExpr : L
     | .ok ne => some ne
     | .error _ => none
 
+/-- Root component of a `Lean.Name`. -/
+private def nameRootComponent : Lean.Name → Lean.Name
+  | .str .anonymous s => .str .anonymous s
+  | .num .anonymous n => .num .anonymous n
+  | .str p _          => nameRootComponent p
+  | .num p _          => nameRootComponent p
+  | .anonymous        => .anonymous
+
+/-- Structurally detect whether `Aesop` is imported or available in `env`. -/
+def classifyAesopAvailability (env : Lean.Environment) : AesopAvailability :=
+  let imported := env.header.moduleNames.any fun mn =>
+    mn == `Aesop || nameRootComponent mn == `Aesop
+  if imported || env.contains `Aesop.Frontend.Tactic.aesop then
+    .aesopImported
+  else
+    .noAesop
+
 /-- Derive the closed `GoalProofClass` directly from `TacticInfo` for a closed single-goal step.
     Short-circuits immediately on `nestedStep` nodes so `mctx`/`Expr` extraction only runs on
     selectable `goalRoot` and `branchRoot` spans. -/
-private def classifyGoalProofClass (env : Lean.Environment) (ti : Lean.Elab.TacticInfo)
-    (g : Lean.MVarId) : GoalProofClass :=
+private def classifyGoalProofClass (env : Lean.Environment) (aesop : AesopAvailability)
+    (ti : Lean.Elab.TacticInfo) (g : Lean.MVarId) : GoalProofClass :=
   let role := classifyTacticSpanRole ti.stx.getKind
   let steps := FiniteCount.saturate (countTacticSteps ti.stx)
   if role == .nestedStep then
-    GoalProofClass.empty .nestedStep steps
+    GoalProofClass.empty .nestedStep steps aesop
   else
     let (reflHead, groundness, arith) : ReflexiveHeadClass × GoalGroundness × ArithPresence :=
       match ti.mctxBefore.findDecl? g with
@@ -1071,6 +1105,7 @@ private def classifyGoalProofClass (env : Lean.Environment) (ti : Lean.Elab.Tact
       spanRole           := role
       stepCount          := steps
       hasUnusedProofLet  := unusedLet
+      aesop              := aesop
       subproofUsedLemmas := usedLemmas }
 
 /-- Check whether any goal metavariable from `ti.goalsBefore` has an unassigned metavariable
@@ -1090,17 +1125,21 @@ def tacticHasEscapingMVar (ti : Lean.Elab.TacticInfo) : MVarEscapeState :=
 
 mutual
 /-- Structurally walk an `InfoTree` (and its `PersistentArray` children) to extract
-    `TacticSnapshot`s with verified byte spans and `GoalProofClass` metadata (zero fuel, zero `partial`). -/
-def collectNodeTactics (env : Lean.Environment) (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
-    (node : Lean.PersistentArrayNode Lean.Elab.InfoTree) (cur : List TacticSnapshot) :
-    List TacticSnapshot :=
+    `TacticSnapshot`s and optional `GoalProbeContext` entries for direct `MetaM` subgoal
+    pre-filtering (zero fuel, zero `partial`). -/
+def collectNodeTacticsWithProbes (env : Lean.Environment) (aesop : AesopAvailability)
+    (opts : Lean.Options) (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
+    (collectProbes : Bool)
+    (node : Lean.PersistentArrayNode Lean.Elab.InfoTree)
+    (cur : List TacticSnapshot × Std.HashMap (Nat × Nat) GoalProbeContext) :
+    List TacticSnapshot × Std.HashMap (Nat × Nat) GoalProbeContext :=
   match node with
   | .node cs =>
     cs.attach.foldl (init := cur) fun c ⟨child, _⟩ =>
-      collectNodeTactics env maxBytes fileValid child c
+      collectNodeTacticsWithProbes env aesop opts maxBytes fileValid collectProbes child c
   | .leaf vs =>
     vs.attach.foldl (init := cur) fun c ⟨t, _⟩ =>
-      collectTreeTactics env maxBytes fileValid t c
+      collectTreeTacticsWithProbesGo env aesop opts maxBytes fileValid collectProbes t c
 termination_by sizeOf node
 decreasing_by
   all_goals
@@ -1108,11 +1147,14 @@ decreasing_by
     simp_wf
     omega
 
-def collectTreeTactics (env : Lean.Environment) (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
-    (tree : Lean.Elab.InfoTree) (acc : List TacticSnapshot) : List TacticSnapshot :=
+def collectTreeTacticsWithProbesGo (env : Lean.Environment) (aesop : AesopAvailability)
+    (opts : Lean.Options) (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
+    (collectProbes : Bool) (tree : Lean.Elab.InfoTree)
+    (acc : List TacticSnapshot × Std.HashMap (Nat × Nat) GoalProbeContext) :
+    List TacticSnapshot × Std.HashMap (Nat × Nat) GoalProbeContext :=
   match tree with
   | .context _ inner =>
-    collectTreeTactics env maxBytes fileValid inner acc
+    collectTreeTacticsWithProbesGo env aesop opts maxBytes fileValid collectProbes inner acc
   | .hole _ => acc
   | .node info children =>
     let acc1 :=
@@ -1133,10 +1175,10 @@ def collectTreeTactics (env : Lean.Environment) (maxBytes : Nat) (fileValid : ma
               if gBefore == 1 && gAfter == 0 then .closedSingleGoal else .openOrMultiGoal
             let goalClass : GoalProofClass :=
               match ti.goalsBefore, ti.goalsAfter with
-              | [g], [] => classifyGoalProofClass env ti g
+              | [g], [] => classifyGoalProofClass env aesop ti g
               | _, _ =>
                 GoalProofClass.empty (classifyTacticSpanRole ti.stx.getKind)
-                  (FiniteCount.saturate (countTacticSteps ti.stx))
+                  (FiniteCount.saturate (countTacticSteps ti.stx)) aesop
             let snap : TacticSnapshot := {
               span        := span
               syntaxKind  := ti.stx.getKind
@@ -1146,13 +1188,26 @@ def collectTreeTactics (env : Lean.Environment) (maxBytes : Nat) (fileValid : ma
               mvarEscape  := tacticHasEscapingMVar ti
               goalClass   := goalClass
             }
-            snap :: acc
+            let probes' :=
+              if collectProbes && goalClass.spanRole != .nestedStep then
+                match ti.goalsBefore, ti.goalsAfter with
+                | [g], [] =>
+                  if (ti.mctxBefore.findDecl? g).isSome && !acc.2.contains (s, e) then
+                    acc.2.insert (s, e) {
+                      mctxBefore := ti.mctxBefore
+                      goalMVarId := g
+                      opts       := opts
+                    }
+                  else acc.2
+                | _, _ => acc.2
+              else acc.2
+            (snap :: acc.1, probes')
           else acc
         | _, _ => acc
       | _ => acc
-    let acc2 := collectNodeTactics env maxBytes fileValid children.root acc1
+    let acc2 := collectNodeTacticsWithProbes env aesop opts maxBytes fileValid collectProbes children.root acc1
     children.tail.attach.foldl (init := acc2) fun c ⟨t, _⟩ =>
-      collectTreeTactics env maxBytes fileValid t c
+      collectTreeTacticsWithProbesGo env aesop opts maxBytes fileValid collectProbes t c
 termination_by sizeOf tree
 decreasing_by
   · simp_wf; omega
@@ -1163,6 +1218,22 @@ decreasing_by
     simp_wf
     omega
 end
+
+/-- Walk an `InfoTree` once, returning both `TacticSnapshot`s and the `GoalProbeContext` map
+    for closed single-goal `goalRoot`/`branchRoot` spans. -/
+def collectTreeTacticsWithProbes (env : Lean.Environment) (opts : Lean.Options)
+    (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
+    (tree : Lean.Elab.InfoTree)
+    (acc : List TacticSnapshot × Std.HashMap (Nat × Nat) GoalProbeContext) :
+    List TacticSnapshot × Std.HashMap (Nat × Nat) GoalProbeContext :=
+  let aesop := classifyAesopAvailability env
+  collectTreeTacticsWithProbesGo env aesop opts maxBytes fileValid true tree acc
+
+/-- Walk an `InfoTree`, returning `TacticSnapshot`s without retaining `MetavarContext` probes. -/
+def collectTreeTactics (env : Lean.Environment) (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
+    (tree : Lean.Elab.InfoTree) (acc : List TacticSnapshot) : List TacticSnapshot :=
+  let aesop := classifyAesopAvailability env
+  (collectTreeTacticsWithProbesGo env aesop {} maxBytes fileValid false tree (acc, {})).1
 
 def sortTacticSnapshots (ts : List TacticSnapshot) : List TacticSnapshot :=
   ts.mergeSort fun a b =>

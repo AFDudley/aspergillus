@@ -4683,6 +4683,16 @@ private def runTemperBundleShrinkE2E (ops : HarnessOps)
     let groundPlan := AspergillusV2.Temper.ShrinkProof.ShrinkTactic.planGoalTactics groundRoot 60
     if !groundPlan.contains .rflTac || !groundPlan.contains .decideTac || !groundPlan.contains .omegaTac then
       return .error s!"expected groundRefl plan to include rfl/decide/omega, got {repr groundPlan}"
+    -- Structural `AesopAvailability` gate: test env does not import Aesop, so `.aesopTac` is omitted.
+    if groundRoot.goalClass.aesop != .noAesop then
+      return .error s!"expected groundRoot.goalClass.aesop == .noAesop without Aesop import, got {repr groundRoot.goalClass.aesop}"
+    if groundPlan.contains .aesopTac then
+      return .error s!"expected .aesopTac omitted when Aesop is not imported, got {repr groundPlan}"
+    let aesopImportedRoot : AspergillusV2.ShellSupport.TacticSnapshot :=
+      { groundRoot with goalClass := { groundRoot.goalClass with aesop := .aesopImported } }
+    let aesopImportedPlan := AspergillusV2.Temper.ShrinkProof.ShrinkTactic.planGoalTactics aesopImportedRoot 60
+    if !aesopImportedPlan.contains .aesopTac then
+      return .error s!"expected .aesopTac included when Aesop is imported and cmdCstNodes ≤ 200, got {repr aesopImportedPlan}"
 
     -- 9. Outer fixpoint termination driver (`INV-TEMP-07`).
     let initRank : AspergillusV2.Temper.ShrinkProof.TemperFixpointRank :=

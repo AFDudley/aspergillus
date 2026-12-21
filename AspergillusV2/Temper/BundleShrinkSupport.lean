@@ -237,4 +237,14 @@ def moduleNeedsTemperPass (env : Environment) (modName : String) (src : SourceBy
   moduleNeedsLocalPass env modName src protectedRoots ||
   hasPotentialMultiStepProofSource src
 
+/-- Parse a dotted Lean constant name (including numeric components such as private indices)
+    without string-eval heuristics. -/
+def parseDottedName (s : String) : Lean.Name :=
+  (s.splitOn ".").foldl (init := Lean.Name.anonymous) fun acc part =>
+    if part.isEmpty then acc
+    else
+      match part.toNat? with
+      | some n => Lean.Name.num acc n
+      | none   => Lean.Name.str acc part
+
 end AspergillusV2.Temper.BundleShrinkSupport

@@ -79,7 +79,7 @@ private def tryAliasFallbackTactics (baseEnv : Environment) (fileName : String)
                 match applyCommandPatches preSrc (p :: outsidePatches) with
                 | .error _ => pure ()
                 | .ok patched =>
-                  let res ← elaborateCandidate baseEnv fileName patched {} 5000
+                  let res ← elaborateCandidate baseEnv fileName patched {} 5000 false
                   if verifyCandidateResult origElabEnv res protectedRoots then
                     return some (patched, res)
             return none
@@ -94,7 +94,7 @@ def applyReexportCleanup (baseEnv : Environment) (fileName : String) (src : Sour
   let baseElab ←
     match preElab? with
     | some e => pure e
-    | none   => elaborateCandidate baseEnv fileName src
+    | none   => elaborateCandidate baseEnv fileName src {} 200000 false
   if !baseElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr baseElab.errors}"
   let cmds ←
@@ -114,7 +114,7 @@ def applyReexportCleanup (baseEnv : Environment) (fileName : String) (src : Sour
     match applyDisjointPatchesSourceChecked src plan.patches with
     | .ok sb   => pure sb
     | .error e => return .error e
-  let candElab ← elaborateCandidate baseEnv fileName spliced
+  let candElab ← elaborateCandidate baseEnv fileName spliced {} 200000 false
   if verifyCandidateResult baseElab.postEnv candElab protectedRoots then
     return .ok (spliced, plan, candElab)
   else
@@ -141,7 +141,7 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
   let origElab ←
     match preElab? with
     | some e => pure e
-    | none   => elaborateCandidate baseEnv fileName src
+    | none   => elaborateCandidate baseEnv fileName src {} 200000 false
   if !origElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr origElab.errors}"
   let initCmds ←
@@ -177,7 +177,7 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
               match applyDisjointPatchesSourceChecked curSrc plan.patches with
               | .error _ => pure ()
                 | .ok spliced =>
-                  let candElab ← elaborateCandidate baseEnv fileName spliced {} 5000
+                  let candElab ← elaborateCandidate baseEnv fileName spliced {} 5000 false
                   if verifyCandidateResult origElab.postEnv candElab protectedRoots then
                     curSrc := spliced
                     curElab := candElab
@@ -213,7 +213,7 @@ def applyScalarIfChainLowering (baseEnv : Environment) (fileName : String) (src 
   let baseElab ←
     match preElab? with
     | some e => pure e
-    | none   => elaborateCandidate baseEnv fileName src
+    | none   => elaborateCandidate baseEnv fileName src {} 200000 false
   if !baseElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr baseElab.errors}"
   let cmds ←
@@ -233,7 +233,7 @@ def applyScalarIfChainLowering (baseEnv : Environment) (fileName : String) (src 
     match applyDisjointPatchesSourceChecked src dp with
     | .ok sb   => pure sb
     | .error e => return .error e
-  let candElab ← elaborateCandidate baseEnv fileName spliced
+  let candElab ← elaborateCandidate baseEnv fileName spliced {} 200000 false
   if verifyCandidateResult baseElab.postEnv candElab protectedRoots then
     return .ok (spliced, cands, candElab)
   else
@@ -287,7 +287,7 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
   let baseElab ←
     match preElab? with
     | some e => pure e
-    | none   => elaborateCandidate baseEnv fileName src
+    | none   => elaborateCandidate baseEnv fileName src {} 200000 false
   if !baseElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr baseElab.errors}"
   let cmds ←
@@ -432,7 +432,7 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
                       | .error _ => pure ()
                       | .ok trialSrc =>
                         let trialHbCap := Nat.min 200000 (Nat.max 5000 ((baseElab.heartbeats.val * 150) / 100 + 5000))
-                        let trialElab ← elaborateCandidate baseEnv fileName trialSrc {} trialHbCap
+                        let trialElab ← elaborateCandidate baseEnv fileName trialSrc {} trialHbCap false
                         if verifyCandidateResult baseElab.postEnv trialElab protectedRoots then
                           let afterCst :=
                             match ← parseCommandsWithSpans baseEnv fileName trialSrc with
@@ -490,7 +490,7 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
       match applyDisjointPatchesSourceChecked src dp with
       | .error e => return .error e
       | .ok finalSrc =>
-        let finalElab ← elaborateCandidate baseEnv fileName finalSrc
+        let finalElab ← elaborateCandidate baseEnv fileName finalSrc {} 200000 false
         if verifyCandidateResult baseElab.postEnv finalElab protectedRoots then
           return .ok (finalSrc, report, finalElab)
         else
@@ -517,7 +517,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
   let mut curElab ←
     match preElab? with
     | some e => pure e
-    | none   => elaborateCandidate baseEnv fileName src
+    | none   => elaborateCandidate baseEnv fileName src {} 200000 false
   if !curElab.isAccepted then
     return .error s!"baseline elaboration failed on '{fileName}': {repr curElab.errors}"
   let mut curCmds ←

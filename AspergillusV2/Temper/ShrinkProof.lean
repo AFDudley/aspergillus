@@ -79,7 +79,8 @@ def render : ShrinkTactic → NonEmptyText
     - `.simpOnlyTac subproofUsedLemmas` iff `!subproofUsedLemmas.isEmpty`.
     - `.simpTac` iff `!subproofUsedLemmas.isEmpty || reflexiveHead == .reflexive`.
     - `.omegaTac` iff `arithPresence == .hasLinearArith`.
-    - `.grindTac` and `.aesopTac` strictly on `goalRoot`/`branchRoot` with `cmdCstNodes ≤ 200`. -/
+    - `.grindTac` on `goalRoot`/`branchRoot` with `cmdCstNodes ≤ 200`;
+      `.aesopTac` strictly when `gc.aesop == .aesopImported` as well. -/
 def planGoalTactics (snap : TacticSnapshot) (cmdCstNodes : Nat) : List ShrinkTactic :=
   let gc := snap.goalClass
   let rflPart := if gc.reflexiveHead == .reflexive then [ShrinkTactic.rflTac] else []
@@ -92,7 +93,10 @@ def planGoalTactics (snap : TacticSnapshot) (cmdCstNodes : Nat) : List ShrinkTac
   let omegaPart := if gc.arithPresence == .hasLinearArith then [ShrinkTactic.omegaTac] else []
   let heavyPart :=
     if (gc.spanRole == .goalRoot || gc.spanRole == .branchRoot) && cmdCstNodes ≤ 200 then
-      [ShrinkTactic.grindTac, ShrinkTactic.aesopTac]
+      if gc.aesop == .aesopImported then
+        [ShrinkTactic.grindTac, ShrinkTactic.aesopTac]
+      else
+        [ShrinkTactic.grindTac]
     else []
   rflPart ++ decidePart ++ simpOnlyPart ++ simpPart ++ omegaPart ++ heavyPart
 
@@ -118,14 +122,19 @@ theorem planGoalTactics_cost_sorted (snap : TacticSnapshot) (cmdCstNodes : Nat) 
   have h4 : (if gc.arithPresence == .hasLinearArith then [ShrinkTactic.omegaTac] else []).Pairwise
       (fun a b => a.costRank < b.costRank) := by split <;> simp
   have h5 : (if (gc.spanRole == .goalRoot || gc.spanRole == .branchRoot) && cmdCstNodes ≤ 200 then
-      [ShrinkTactic.grindTac, ShrinkTactic.aesopTac] else []).Pairwise
-      (fun a b => a.costRank < b.costRank) := by split <;> simp [ShrinkTactic.costRank]
+      (if gc.aesop == .aesopImported then [ShrinkTactic.grindTac, ShrinkTactic.aesopTac]
+       else [ShrinkTactic.grindTac]) else []).Pairwise
+      (fun a b => a.costRank < b.costRank) := by
+    split
+    · split <;> simp [ShrinkTactic.costRank]
+    · simp
   have h01 := pairwise_append_strict _ h0 h1 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
   have h23 := pairwise_append_strict _ h2 h3 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
   have h45 := pairwise_append_strict _ h4 h5 (by
     intro a ha b hb
-    split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank]
-    rcases hb with rfl | rfl <;> decide)
+    split at ha <;> split at hb <;> simp_all
+    · split at hb <;> simp_all [ShrinkTactic.costRank]
+      rcases hb with rfl | rfl <;> decide)
   have h0123 := pairwise_append_strict _ h01 h23 (by
     intro a ha b hb
     rcases List.mem_append.mp ha with ha | ha <;> rcases List.mem_append.mp hb with hb | hb <;>
@@ -137,7 +146,8 @@ theorem planGoalTactics_cost_sorted (snap : TacticSnapshot) (cmdCstNodes : Nat) 
         (split at ha <;> simp_all [ShrinkTactic.costRank])
     have hbGe : 4 ≤ b.costRank := by
       rcases List.mem_append.mp hb with hb | hb <;>
-        (split at hb <;> simp_all [ShrinkTactic.costRank]) <;>
+        (split at hb <;> simp_all [ShrinkTactic.costRank])
+      · split at hb <;> simp_all
         rcases hb with rfl | rfl <;> decide
     omega)
   simpa only [List.append_assoc] using hAll
@@ -159,7 +169,7 @@ theorem planGoalTactics_no_rfl_of_nonReflexive (snap : TacticSnapshot) (cmdCstNo
   · exact not_mem_ite_list (by simp) h2
   · exact not_mem_ite_list (by simp) h3
   · exact not_mem_ite_list (by simp) h4
-  · exact not_mem_ite_list (by simp) h5
+  · exact not_mem_ite_list (by split <;> simp) h5
 
 /-- Open goals with free variables or metavariables never receive `.decideTac`.
     Enforces: INV-TEMP-07 -/
@@ -174,7 +184,7 @@ theorem planGoalTactics_no_decide_of_open (snap : TacticSnapshot) (cmdCstNodes :
   · exact not_mem_ite_list (by simp) h2
   · exact not_mem_ite_list (by simp) h3
   · exact not_mem_ite_list (by simp) h4
-  · exact not_mem_ite_list (by simp) h5
+  · exact not_mem_ite_list (by split <;> simp) h5
 
 /-- Non-arithmetic goals (with no arithmetic local hypotheses) never receive `.omegaTac`.
     Enforces: INV-TEMP-07 -/
@@ -189,7 +199,7 @@ theorem planGoalTactics_no_omega_of_nonArith (snap : TacticSnapshot) (cmdCstNode
   · exact not_mem_ite_list (by simp) h2
   · exact not_mem_ite_list (by simp) h3
   · exact not_mem_ite_list (by simp) h4
-  · exact not_mem_ite_list (by simp) h5
+  · exact not_mem_ite_list (by split <;> simp) h5
 
 /-- Heavy search tactics (`.grindTac`, `.aesopTac`) are never planned for `nestedStep` spans.
     Enforces: INV-TEMP-07 -/
@@ -208,6 +218,21 @@ theorem planGoalTactics_no_heavy_on_nested (snap : TacticSnapshot) (cmdCstNodes 
     · exact not_mem_ite_list (by simp) h3
     · exact not_mem_ite_list (by simp) h4
     · exact not_mem_ite_list (by simp) h5
+
+/-- Environments that do not import `Aesop` never receive `.aesopTac`.
+    Enforces: INV-TEMP-07 -/
+theorem planGoalTactics_no_aesop_of_unimported (snap : TacticSnapshot) (cmdCstNodes : Nat)
+    (h : snap.goalClass.aesop = .noAesop) :
+    ShrinkTactic.aesopTac ∉ planGoalTactics snap cmdCstNodes := by
+  have hNo : (snap.goalClass.aesop == .aesopImported) = false := by rw [h]; rfl
+  simp only [planGoalTactics, hNo, Bool.false_eq_true, ↓reduceIte, List.mem_append]
+  rintro (((((h1 | h2) | h3) | h4) | h5) | h6)
+  · exact not_mem_ite_list (by simp) h1
+  · exact not_mem_ite_list (by simp) h2
+  · exact not_mem_ite_list (by simp) h3
+  · exact not_mem_ite_list (by simp) h4
+  · exact not_mem_ite_list (by simp) h5
+  · exact not_mem_ite_list (by simp) h6
 
 /-- Strict deterministic per-tactic heartbeat cap for candidate probing:
     cheap tactics get up to `max 25000 (origHb * 2)`, while heavy search tactics (`grind`, `aesop`)

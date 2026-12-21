@@ -211,14 +211,45 @@ private def isLiveViaMutualAux (constMap : Std.HashMap Lean.Name Lean.ConstantIn
   ci.getUsedConstantsAsSet.any fun dep =>
     isMutualCompilerAux constMap dep && liveReachable.contains dep
 
+/-- Collect all declaration names registered in Lean's authoritative `@[simp]` extension
+    entries across imported modules (works even when `importModules` ran with `loadExts := false`). -/
+private def collectSimpRegisteredNames (env : Lean.Environment) : Std.HashSet Lean.Name :=
+  let ext := Lean.Meta.simpExtension
+  (List.range env.header.moduleNames.size).foldl (init := ({} : Std.HashSet Lean.Name)) fun acc modIdx =>
+    (ext.ext.getModuleEntries env modIdx).foldl (init := acc) fun s e =>
+      match e with
+      | .global se | .scoped _ se =>
+        match se with
+        | .thm st =>
+          match st.origin with
+          | .decl nm _ _ => s.insert nm
+          | _            => s
+        | .toUnfold nm => s.insert nm
+        | .toUnfoldThms nm thms => thms.foldl (fun t tn => t.insert tn) (s.insert nm)
+
+/-- True iff `nm` is registered in Lean's authoritative `@[simp]` extension state (as a rewrite
+    lemma or a declaration to unfold) or in `simpModSet`. Treating `@[simp]` private declarations
+    as live roots prevents dead-private analysis from flagging definitional `@[simp]` lemmas whose
+    names vanish from elaborated proof terms. -/
+private def isSimpRegistered (env : Lean.Environment) (simpModSet : Std.HashSet Lean.Name)
+    (nm : Lean.Name) : Bool :=
+  simpModSet.contains nm ||
+    let st := Lean.Meta.simpExtension.getState env
+    st.toUnfold.contains nm ||
+      st.lemmaNames.contains (.decl nm true false) ||
+      st.lemmaNames.contains (.decl nm false false) ||
+      st.lemmaNames.contains (.decl nm true true) ||
+      st.lemmaNames.contains (.decl nm false true)
+
 /-- Pure read-only discovery of unreferenced `private` definitions and theorems eligible for
     contraction inside `targetMods` (single authoritative source shared by `temper --check`
-    and mutating `temper`). Uses transitive reachability from non-private, instance, and
-    non-`defn`/`thm` roots via `KernelEnv.collectReachable` and lifts private compiler
+    and mutating `temper`). Uses transitive reachability from non-private, instance, `@[simp]`,
+    and non-`defn`/`thm` roots via `KernelEnv.collectReachable` and lifts private compiler
     auxiliaries (`._f`, `._mutual`, `._unary`, etc.) to their enclosing declarations. -/
 def findDeadPrivateDeclEntries (env : Lean.Environment) (targetMods : List NonEmptyText)
     (allLocalMods : List NonEmptyText) : List DeadPrivateEntry :=
   let constMap := KernelEnv.envConstMap env
+  let simpModSet := collectSimpRegisteredNames env
   let targetModSet : Std.HashSet String := targetMods.foldl (fun s m => s.insert m.raw) {}
   let localModSet : Std.HashSet String := allLocalMods.foldl (fun s m => s.insert m.raw) {}
   let instSet := KernelEnv.collectInstanceSet env localModSet
@@ -229,7 +260,8 @@ def findDeadPrivateDeclEntries (env : Lean.Environment) (targetMods : List NonEm
       if !inLocal nm then acc
       else if !Lean.isPrivateName nm then nm :: acc
       else if KernelEnv.hasNamePrefixIn instSet nm ||
-              KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) then nm :: acc
+              KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) ||
+              isSimpRegistered env simpModSet nm then nm :: acc
       else
         match ci with
         | .defnInfo _ | .thmInfo _ => acc
@@ -246,7 +278,8 @@ def findDeadPrivateDeclEntries (env : Lean.Environment) (targetMods : List NonEm
           if !targetModSet.contains modNm.toString then acc
           else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux constMap nm || isNestedCompilerAux nm then acc
           else if KernelEnv.hasNamePrefixIn instSet nm ||
-                  KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) then acc
+                  KernelEnv.hasNamePrefixIn instUserSet (KernelEnv.userName nm) ||
+                  isSimpRegistered env simpModSet nm then acc
           else if liveReachable.contains nm || isLiveViaMutualAux constMap liveReachable ci then acc
           else
             match ci with
@@ -284,14 +317,15 @@ def findDeadPrivateDecls (env : Lean.Environment) (targetMods : List NonEmptyTex
 
 /-- Pure single-file discovery of unreferenced `private` user declaration names within an
     in-memory elaborated `newConstants` map (used by targeted post-shrink contraction so live
-    declarations are never probed). Shares `liveReachEdges` and `isLiveViaMutualAux` with
-    `findDeadPrivateDeclEntries`. -/
+    declarations are never probed). Shares `liveReachEdges`, `isLiveViaMutualAux`, and
+    `isSimpRegistered` with `findDeadPrivateDeclEntries`. -/
 def findDeadPrivateNamesInConsts (env : Lean.Environment)
     (newConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : Std.HashSet String :=
   let inConsts : Lean.Name → Bool := fun nm => newConsts.contains nm
   let liveRoots : List Lean.Name :=
     newConsts.fold (init := ([] : List Lean.Name)) fun acc nm ci =>
       if !Lean.isPrivateName nm then nm :: acc
+      else if isSimpRegistered env {} nm then nm :: acc
       else
         match ci with
         | .defnInfo dv =>
@@ -303,7 +337,8 @@ def findDeadPrivateNamesInConsts (env : Lean.Environment)
     KernelEnv.collectReachable newConsts (liveReachEdges newConsts inConsts) liveRoots
   newConsts.fold (init := {}) fun acc nm ci =>
     if !Lean.isPrivateName nm then acc
-    else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux newConsts nm || isNestedCompilerAux nm then acc
+    else if isStructuralAuxDecl env nm || KernelEnv.isCompilerParentInternalAux newConsts nm ||
+            isNestedCompilerAux nm || isSimpRegistered env {} nm then acc
     else if liveReachable.contains nm || isLiveViaMutualAux newConsts liveReachable ci then acc
     else
       let u := KernelEnv.userName nm
