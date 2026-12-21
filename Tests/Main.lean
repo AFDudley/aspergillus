@@ -4626,7 +4626,65 @@ private def runTemperBundleShrinkE2E (ops : HarnessOps)
     | .accepted =>
       return .error "ShrinkGate wrongly accepted native_decide candidate"
 
-    -- 8. Outer fixpoint termination driver (`INV-TEMP-07`).
+    -- 8. Correct-by-construction `planGoalTactics` & `selectWitnessedGoalSpans` checks
+    -- over real elaborated `InfoTree` / `Expr` `GoalProofClass` metadata.
+    let cbcSrc :=
+      "theorem oneStepRefl (n : Nat) : n = n := by rfl\n" ++
+      "theorem nonReflOpen (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n" ++
+      "  have h1 : p := hp\n" ++
+      "  have h2 : q := hq\n" ++
+      "  exact ⟨h1, h2⟩\n" ++
+      "theorem groundRefl : (2 + 2 : Nat) = 4 := by\n" ++
+      "  have h1 : (2 + 2 : Nat) = 4 := by decide\n" ++
+      "  have h2 : (1 : Nat) = 1 := rfl\n" ++
+      "  have _ := h2\n" ++
+      "  exact h1\n"
+    let cbcBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse cbcSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let cbcElab ← AspergillusV2Shell.TemperOps.elaborateCandidate env "CbcPlan.lean" cbcBytes
+    if !cbcElab.isAccepted then
+      return .error s!"CbcPlan.lean failed elaboration: {repr cbcElab.errors}"
+    -- Check 1-step clean proof (`oneStepRefl`) is excluded by `selectWitnessedGoalSpans`.
+    let oneStepEnd := ("theorem oneStepRefl (n : Nat) : n = n := by rfl\n").toUTF8.size
+    let oneStepSnaps := cbcElab.tactics.filter fun s => s.span.endByte.val ≤ oneStepEnd
+    if !(AspergillusV2.Temper.ShrinkProof.selectWitnessedGoalSpans oneStepSnaps false).isEmpty then
+      return .error s!"expected 1-step clean proof excluded, got {repr (AspergillusV2.Temper.ShrinkProof.selectWitnessedGoalSpans oneStepSnaps false)}"
+    -- Check non-reflexive open non-arith goal (`nonReflOpen`) omits rfl, decide, omega.
+    let nonReflStart := oneStepEnd
+    let nonReflEnd := nonReflStart +
+      ("theorem nonReflOpen (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  have h1 : p := hp\n  have h2 : q := hq\n  exact ⟨h1, h2⟩\n").toUTF8.size
+    let nonReflSnaps := (AspergillusV2.Temper.ShrinkProof.selectWitnessedGoalSpans
+      (cbcElab.tactics.filter fun s => nonReflStart ≤ s.span.startByte.val && s.span.endByte.val ≤ nonReflEnd)
+      false)
+    let some nonReflRoot := nonReflSnaps.head?
+      | return .error "expected witnessed goalRoot span for nonReflOpen"
+    let nonReflPlan := AspergillusV2.Temper.ShrinkProof.ShrinkTactic.planGoalTactics nonReflRoot 60
+    if nonReflPlan.contains .rflTac then
+      return .error s!"non-reflexive goal must omit .rflTac, got {repr nonReflPlan}"
+    if nonReflPlan.contains .decideTac then
+      return .error s!"open goal must omit .decideTac, got {repr nonReflPlan}"
+    if nonReflPlan.contains .omegaTac then
+      return .error s!"non-arithmetic goal must omit .omegaTac, got {repr nonReflPlan}"
+    -- Check nestedStep omits .grindTac and .aesopTac even for small cmdCstNodes.
+    let nestedSnaps := cbcElab.tactics.filter fun s =>
+      s.isClosedContained && s.goalClass.spanRole == .nestedStep
+    let some nestedSnap := nestedSnaps.head?
+      | return .error "expected at least one closed nestedStep snapshot in CbcPlan.lean"
+    let nestedPlan := AspergillusV2.Temper.ShrinkProof.ShrinkTactic.planGoalTactics nestedSnap 10
+    if nestedPlan.contains .grindTac || nestedPlan.contains .aesopTac then
+      return .error s!"nestedStep must omit grind/aesop, got {repr nestedPlan}"
+    -- Check ground reflexive arithmetic goal (`groundRefl`) includes rfl, decide, omega.
+    let groundSnaps := AspergillusV2.Temper.ShrinkProof.selectWitnessedGoalSpans
+      (cbcElab.tactics.filter fun s => nonReflEnd ≤ s.span.startByte.val) false
+    let some groundRoot := groundSnaps.head?
+      | return .error "expected witnessed goalRoot span for groundRefl"
+    let groundPlan := AspergillusV2.Temper.ShrinkProof.ShrinkTactic.planGoalTactics groundRoot 60
+    if !groundPlan.contains .rflTac || !groundPlan.contains .decideTac || !groundPlan.contains .omegaTac then
+      return .error s!"expected groundRefl plan to include rfl/decide/omega, got {repr groundPlan}"
+
+    -- 9. Outer fixpoint termination driver (`INV-TEMP-07`).
     let initRank : AspergillusV2.Temper.ShrinkProof.TemperFixpointRank :=
       { openFindingsAndClusters := mkFc 2, totalCstNodes := mkFc 50, totalSourceBytes := mkFc 500 }
     let fxStep : (cur : AspergillusV2.Temper.ShrinkProof.TemperFixpointRank) →

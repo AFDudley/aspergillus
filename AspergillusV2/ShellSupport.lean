@@ -688,6 +688,66 @@ inductive MVarEscapeState where
   | escaping
   deriving Repr, BEq, DecidableEq
 
+/-- Whether a closed goal's head (after peeling `mdata` and leading `forallE` binders) is
+    `Eq`, `Iff`, or `HEq`. -/
+inductive ReflexiveHeadClass where
+  | reflexive
+  | nonReflexive
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether a closed goal type has zero free variables and zero expression metavariables. -/
+inductive GoalGroundness where
+  | groundClosed
+  | hasFreeVars
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether a closed goal type or any non-implementation-detail local hypothesis mentions
+    linear arithmetic carriers or operations. -/
+inductive ArithPresence where
+  | hasLinearArith
+  | noLinearArith
+  deriving Repr, BEq, DecidableEq
+
+/-- Structural role of a tactic syntax node inside a proof block. -/
+inductive TacticSpanRole where
+  | goalRoot
+  | branchRoot
+  | nestedStep
+  deriving Repr, BEq, DecidableEq
+
+/-- Whether a subproof term contains an unused `letE` or unused beta-redex binding. -/
+inductive UnusedLetState where
+  | hasUnusedLet
+  | noUnusedLet
+  deriving Repr, BEq, DecidableEq
+
+/-- Closed proof-class metadata extracted directly from Lean `TacticInfo`, `MetavarContext`,
+    `LocalContext`, and assigned subproof `Expr` (zero raw primitives). -/
+structure GoalProofClass where
+  reflexiveHead      : ReflexiveHeadClass
+  groundness         : GoalGroundness
+  arithPresence      : ArithPresence
+  spanRole           : TacticSpanRole
+  stepCount          : FiniteCount
+  hasUnusedProofLet  : UnusedLetState
+  subproofUsedLemmas : List NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
+namespace GoalProofClass
+
+/-- Default conservative classification when no single closed goal is available. -/
+def empty (spanRole : TacticSpanRole := .nestedStep) (stepCount : FiniteCount := FiniteCount.zero) :
+    GoalProofClass :=
+  { reflexiveHead      := .nonReflexive
+    groundness         := .hasFreeVars
+    arithPresence      := .noLinearArith
+    spanRole           := spanRole
+    stepCount          := stepCount
+    hasUnusedProofLet  := .noUnusedLet
+    subproofUsedLemmas := [] }
+
+end GoalProofClass
+
 /-- Snapshot of a single elaborated tactic step extracted from `InfoTree` (zero raw primitives). -/
 structure TacticSnapshot where
   span        : ByteSpan
@@ -696,6 +756,7 @@ structure TacticSnapshot where
   goalsAfter  : FiniteCount
   closure     : GoalClosureState
   mvarEscape  : MVarEscapeState
+  goalClass   : GoalProofClass
   deriving Repr, BEq
 
 /-- Closed acceptance outcome for an in-process candidate elaboration & kernel replay. -/
@@ -799,6 +860,219 @@ def applyCommandPatches (src : SourceBytes) (patches : List RawSpanPatch) :
   let disjoint ← DisjointPatches.fromList patches
   applyDisjointPatchesSourceChecked src disjoint
 
+/-- True iff `nm` is a linear arithmetic carrier, relation, or operator recognized by `omega`. -/
+private def isLinearArithName (nm : Lean.Name) : Bool :=
+  nm == ``Nat || nm == ``Int || nm == ``Fin ||
+  nm == ``UInt8 || nm == ``UInt16 || nm == ``UInt32 || nm == ``UInt64 ||
+  nm == ``USize || nm == ``BitVec ||
+  nm == ``LE.le || nm == ``LT.lt ||
+  nm == ``HAdd.hAdd || nm == ``HSub.hSub || nm == ``HMul.hMul ||
+  nm == ``HDiv.hDiv || nm == ``HMod.hMod || nm == ``OfNat.ofNat
+
+/-- Classify whether `instGoalType` has a reflexive head (`Eq`, `Iff`, or `HEq`), reusing the
+    authoritative `AspergillusV2.KernelEnv.returnTypeOf` helper. -/
+private def classifyReflexiveHead (instGoalType : Lean.Expr) : ReflexiveHeadClass :=
+  match (AspergillusV2.KernelEnv.returnTypeOf instGoalType).getAppFn with
+  | .const nm _ =>
+    if nm == ``Eq || nm == ``Iff || nm == ``HEq then .reflexive else .nonReflexive
+  | _ => .nonReflexive
+
+/-- Classify whether `instGoalType` is completely ground (zero free vars, zero expr mvars). -/
+private def classifyGoalGroundness (instGoalType : Lean.Expr) : GoalGroundness :=
+  if !instGoalType.hasFVar && !instGoalType.hasExprMVar then .groundClosed else .hasFreeVars
+
+/-- True iff `e` references any linear arithmetic carrier, relation, or operator. -/
+private def exprHasLinearArith (e : Lean.Expr) : Bool :=
+  e.getUsedConstantsAsSet.any isLinearArithName
+
+/-- Classify linear arithmetic presence from `instGoalType` and all non-implementation-detail
+    local hypotheses in `lctx`. -/
+private def classifyArithPresence (mctx : Lean.MetavarContext) (lctx : Lean.LocalContext)
+    (instGoalType : Lean.Expr) : ArithPresence :=
+  if exprHasLinearArith instGoalType then
+    .hasLinearArith
+  else
+    let inLocal := lctx.decls.any fun decl? =>
+      match decl? with
+      | none => false
+      | some decl =>
+        if decl.isImplementationDetail then false
+        else
+          let (instTy, _) := Lean.instantiateMVarsCore mctx decl.type
+          if exprHasLinearArith instTy then true
+          else
+            match decl.value? with
+            | none => false
+            | some v =>
+              let (instVal, _) := Lean.instantiateMVarsCore mctx v
+              exprHasLinearArith instVal
+    if inLocal then .hasLinearArith else .noLinearArith
+
+/-- Structurally classify a tactic syntax node's role from its `SyntaxNodeKind`. -/
+def classifyTacticSpanRole (k : Lean.SyntaxNodeKind) : TacticSpanRole :=
+  if k == ``Lean.Parser.Term.byTactic ||
+     k == ``Lean.Parser.Tactic.tacticSeq ||
+     k == ``Lean.Parser.Tactic.tacticSeq1Indented ||
+     k == ``Lean.Parser.Tactic.tacticSeqBracketed then
+    .goalRoot
+  else if k == ``Lean.cdot ||
+          k == ``Lean.cdotTk ||
+          k == ``Lean.Parser.Tactic.inductionAlt ||
+          k == ``Lean.Parser.Tactic.case ||
+          k == ``Lean.Parser.Tactic.case' then
+    .branchRoot
+  else
+    .nestedStep
+
+private def isTacticSeqItem (s : Lean.Syntax) : Bool :=
+  match s with
+  | .missing => false
+  | .atom _ _ => false
+  | _ => true
+
+private def countSepListSteps (args : Array Lean.Syntax) : Nat :=
+  let items := args.toList.filter isTacticSeqItem
+  items.length
+
+/-- Structural count of tactic steps inside `stx` (returns `1` for an atomic tactic). -/
+def countTacticSteps (stx : Lean.Syntax) : Nat :=
+  match stx with
+  | .node _ kind args =>
+    if kind == ``Lean.Parser.Term.byTactic then
+      match _h1 : args[1]? with
+      | some child => countTacticSteps child
+      | none => 1
+    else if kind == ``Lean.Parser.Tactic.tacticSeq then
+      match _h0 : args[0]? with
+      | some child => countTacticSteps child
+      | none => 1
+    else if kind == ``Lean.Parser.Tactic.tacticSeq1Indented then
+      match args[0]? with
+      | some (Lean.Syntax.node _ _ items) => Nat.max 1 (countSepListSteps items)
+      | _ => 1
+    else if kind == ``Lean.Parser.Tactic.tacticSeqBracketed then
+      match args[1]? with
+      | some (Lean.Syntax.node _ _ items) =>
+        let seqChild := items.find? fun a =>
+          a.getKind == ``Lean.Parser.Tactic.tacticSeq ||
+          a.getKind == ``Lean.Parser.Tactic.tacticSeq1Indented
+        match seqChild with
+        | some sc =>
+          Nat.max 1 (countSepListSteps sc.getArgs)
+        | none => Nat.max 1 (countSepListSteps items)
+      | _ => 1
+    else if kind == ``Lean.cdot ||
+            kind == ``Lean.Parser.Tactic.inductionAlt ||
+            kind == ``Lean.Parser.Tactic.case ||
+            kind == ``Lean.Parser.Tactic.case' then
+      let nested := args.attach.foldl (init := 0) fun acc ⟨a, _⟩ =>
+        let ak := a.getKind
+        if ak == ``Lean.Parser.Tactic.tacticSeq ||
+           ak == ``Lean.Parser.Tactic.tacticSeq1Indented ||
+           ak == ``Lean.Parser.Tactic.tacticSeqBracketed then
+          acc + countTacticSteps a
+        else acc
+      Nat.max 1 nested
+    else
+      1
+  | _ => 1
+termination_by sizeOf stx
+decreasing_by
+  · have hmem : child ∈ args := Array.mem_of_getElem? _h1
+    have := Array.sizeOf_lt_of_mem hmem
+    simp_wf; omega
+  · have hmem : child ∈ args := Array.mem_of_getElem? _h0
+    have := Array.sizeOf_lt_of_mem hmem
+    simp_wf; omega
+  · have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf; omega
+
+/-- True iff `e` contains an unused `letE` binding or unused beta-redex `(fun _ => body) arg`. -/
+private def exprHasUnusedProofLet : Lean.Expr → Bool
+  | .letE _ t v body _ =>
+    !body.hasLooseBVar 0 || exprHasUnusedProofLet t || exprHasUnusedProofLet v || exprHasUnusedProofLet body
+  | .app (.lam _ d body _) a =>
+    !body.hasLooseBVar 0 || exprHasUnusedProofLet d || exprHasUnusedProofLet body || exprHasUnusedProofLet a
+  | .app f a =>
+    exprHasUnusedProofLet f || exprHasUnusedProofLet a
+  | .lam _ d body _ =>
+    exprHasUnusedProofLet d || exprHasUnusedProofLet body
+  | .forallE _ d body _ =>
+    exprHasUnusedProofLet d || exprHasUnusedProofLet body
+  | .mdata _ inner =>
+    exprHasUnusedProofLet inner
+  | .proj _ _ inner =>
+    exprHasUnusedProofLet inner
+  | _ => false
+
+/-- True iff `nm` is an extractable non-auxiliary, non-recursor, non-constructor theorem or
+    equational lemma suitable for `simp only [...]`. -/
+private def isExtractableSubproofLemma (env : Lean.Environment) (nm : Lean.Name) : Bool :=
+  if nm.isInternal || nm.hasMacroScopes then false
+  else if nm == ``Eq.refl || nm == ``Eq.symm || nm == ``Eq.trans ||
+          nm == ``Eq.ndrec || nm == ``Eq.rec || nm == ``Eq.subst ||
+          nm == ``Eq.mp || nm == ``Eq.mpr ||
+          nm == ``congrArg || nm == ``congrFun || nm == ``congr ||
+          nm == ``propext || nm == ``funext || nm == ``id ||
+          nm == ``Iff.intro || nm == ``Iff.mp || nm == ``Iff.mpr ||
+          nm == ``of_eq_true || nm == ``eq_true || nm == ``eq_false ||
+          nm == ``of_decide_eq_true || nm == ``eq_self then false
+  else
+    match env.find? nm with
+    | some (.thmInfo _) =>
+      !Lean.isAuxRecursor env nm &&
+      !Lean.isNoConfusion env nm &&
+      !env.isProjectionFn nm &&
+      !AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm
+    | _ => false
+
+/-- Extract deduplicated, deterministically sorted (capped at 16) theorem/equational constants
+    referenced inside a single subgoal's assigned proof expression. -/
+private def extractSubproofUsedLemmas (env : Lean.Environment) (subproofExpr : Lean.Expr) :
+    List NonEmptyText :=
+  let names := subproofExpr.getUsedConstantsAsSet.foldl (init := ([] : List String)) fun acc nm =>
+    if isExtractableSubproofLemma env nm then nm.toString :: acc else acc
+  let deduped := dedupList names
+  let sorted := (deduped.mergeSort (· ≤ ·)).take 16
+  sorted.filterMap fun s =>
+    match NonEmptyText.parse s with
+    | .ok ne => some ne
+    | .error _ => none
+
+/-- Derive the closed `GoalProofClass` directly from `TacticInfo` for a closed single-goal step.
+    Short-circuits immediately on `nestedStep` nodes so `mctx`/`Expr` extraction only runs on
+    selectable `goalRoot` and `branchRoot` spans. -/
+private def classifyGoalProofClass (env : Lean.Environment) (ti : Lean.Elab.TacticInfo)
+    (g : Lean.MVarId) : GoalProofClass :=
+  let role := classifyTacticSpanRole ti.stx.getKind
+  let steps := FiniteCount.saturate (countTacticSteps ti.stx)
+  if role == .nestedStep then
+    GoalProofClass.empty .nestedStep steps
+  else
+    let (reflHead, groundness, arith) : ReflexiveHeadClass × GoalGroundness × ArithPresence :=
+      match ti.mctxBefore.findDecl? g with
+      | none => (.nonReflexive, .hasFreeVars, .noLinearArith)
+      | some mdecl =>
+        let (instGoalType, _) := Lean.instantiateMVarsCore ti.mctxBefore mdecl.type
+        (classifyReflexiveHead instGoalType,
+         classifyGoalGroundness instGoalType,
+         classifyArithPresence ti.mctxBefore mdecl.lctx instGoalType)
+    let (unusedLet, usedLemmas) : UnusedLetState × List NonEmptyText :=
+      match ti.mctxAfter.getExprAssignmentCore? g with
+      | none => (.noUnusedLet, [])
+      | some assigned =>
+        let (instSubproof, _) := Lean.instantiateMVarsCore ti.mctxAfter assigned
+        let ul := if exprHasUnusedProofLet instSubproof then .hasUnusedLet else .noUnusedLet
+        let lemmas := extractSubproofUsedLemmas env instSubproof
+        (ul, lemmas)
+    { reflexiveHead      := reflHead
+      groundness         := groundness
+      arithPresence      := arith
+      spanRole           := role
+      stepCount          := steps
+      hasUnusedProofLet  := unusedLet
+      subproofUsedLemmas := usedLemmas }
+
 /-- Check whether any goal metavariable from `ti.goalsBefore` has an unassigned metavariable
     remaining inside its instantiated assignment in `ti.mctxAfter`. -/
 def tacticHasEscapingMVar (ti : Lean.Elab.TacticInfo) : MVarEscapeState :=
@@ -816,17 +1090,17 @@ def tacticHasEscapingMVar (ti : Lean.Elab.TacticInfo) : MVarEscapeState :=
 
 mutual
 /-- Structurally walk an `InfoTree` (and its `PersistentArray` children) to extract
-    `TacticSnapshot`s with verified byte spans (zero fuel, zero `partial`). -/
-def collectNodeTactics (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
+    `TacticSnapshot`s with verified byte spans and `GoalProofClass` metadata (zero fuel, zero `partial`). -/
+def collectNodeTactics (env : Lean.Environment) (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
     (node : Lean.PersistentArrayNode Lean.Elab.InfoTree) (cur : List TacticSnapshot) :
     List TacticSnapshot :=
   match node with
   | .node cs =>
     cs.attach.foldl (init := cur) fun c ⟨child, _⟩ =>
-      collectNodeTactics maxBytes fileValid child c
+      collectNodeTactics env maxBytes fileValid child c
   | .leaf vs =>
     vs.attach.foldl (init := cur) fun c ⟨t, _⟩ =>
-      collectTreeTactics maxBytes fileValid t c
+      collectTreeTactics env maxBytes fileValid t c
 termination_by sizeOf node
 decreasing_by
   all_goals
@@ -834,11 +1108,11 @@ decreasing_by
     simp_wf
     omega
 
-def collectTreeTactics (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
+def collectTreeTactics (env : Lean.Environment) (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
     (tree : Lean.Elab.InfoTree) (acc : List TacticSnapshot) : List TacticSnapshot :=
   match tree with
   | .context _ inner =>
-    collectTreeTactics maxBytes fileValid inner acc
+    collectTreeTactics env maxBytes fileValid inner acc
   | .hole _ => acc
   | .node info children =>
     let acc1 :=
@@ -857,6 +1131,12 @@ def collectTreeTactics (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
             let gAfter := ti.goalsAfter.length
             let closure : GoalClosureState :=
               if gBefore == 1 && gAfter == 0 then .closedSingleGoal else .openOrMultiGoal
+            let goalClass : GoalProofClass :=
+              match ti.goalsBefore, ti.goalsAfter with
+              | [g], [] => classifyGoalProofClass env ti g
+              | _, _ =>
+                GoalProofClass.empty (classifyTacticSpanRole ti.stx.getKind)
+                  (FiniteCount.saturate (countTacticSteps ti.stx))
             let snap : TacticSnapshot := {
               span        := span
               syntaxKind  := ti.stx.getKind
@@ -864,14 +1144,15 @@ def collectTreeTactics (maxBytes : Nat) (fileValid : maxBytes ≤ maxFileBytes)
               goalsAfter  := FiniteCount.saturate gAfter
               closure     := closure
               mvarEscape  := tacticHasEscapingMVar ti
+              goalClass   := goalClass
             }
             snap :: acc
           else acc
         | _, _ => acc
       | _ => acc
-    let acc2 := collectNodeTactics maxBytes fileValid children.root acc1
+    let acc2 := collectNodeTactics env maxBytes fileValid children.root acc1
     children.tail.attach.foldl (init := acc2) fun c ⟨t, _⟩ =>
-      collectTreeTactics maxBytes fileValid t c
+      collectTreeTactics env maxBytes fileValid t c
 termination_by sizeOf tree
 decreasing_by
   · simp_wf; omega
@@ -941,6 +1222,9 @@ def selectTemperTargetModules (snap : BuildGraphSnapshot) (checkedModules : List
     (snap.libs.filter fun l =>
       testLibName? != some l.name.raw && shellLibName? != some l.name.raw).flatMap (·.modules)
   if pureMods.isEmpty then checkedModules else pureMods
+
+/-- Deterministic bounded worker pool size for parallel isolated `temper` workers. -/
+def maxParallelTemperWorkers : Nat := 8
 
 /-- Deterministic topological sort of `(moduleName, localImports)` entries (dependencies first,
     ties broken lexicographically). Terminates strictly on `rem.length` (zero fuel, zero `partial`). -/

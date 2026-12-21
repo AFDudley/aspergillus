@@ -60,47 +60,6 @@ def proofMetricsOf (cstNodes : Nat) (res : ElabCandidateResult) : ProofMetrics :
     heartbeats := res.heartbeats
     axioms     := axiomsVerdictOf res }
 
-def collectExprConstRefs (e : Expr) (acc : Std.HashSet Lean.Name) :
-    Std.HashSet Lean.Name :=
-  match e with
-  | .const nm _ => acc.insert nm
-  | .app f a => collectExprConstRefs a (collectExprConstRefs f acc)
-  | .lam _ d b _ => collectExprConstRefs b (collectExprConstRefs d acc)
-  | .forallE _ d b _ => collectExprConstRefs b (collectExprConstRefs d acc)
-  | .letE _ t v b _ => collectExprConstRefs b (collectExprConstRefs v (collectExprConstRefs t acc))
-  | .mdata _ inner => collectExprConstRefs inner acc
-  | .proj _ _ inner => collectExprConstRefs inner acc
-  | _ => acc
-
-def extractUsedLemmaNames (env : Environment)
-    (newConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
-    (targetDecl? : Option Lean.Name) : List NonEmptyText :=
-  let refs :=
-    match targetDecl? with
-    | some nm =>
-      match newConsts[nm]? with
-      | some (ci : ConstantInfo) =>
-        match ci.value? with
-        | some v => collectExprConstRefs v {}
-        | none => {}
-      | none => {}
-    | none =>
-      newConsts.fold (init := ({} : Std.HashSet Lean.Name)) fun acc _ (ci : ConstantInfo) =>
-        match ci.value? with
-        | some v => collectExprConstRefs v acc
-        | none => acc
-  let names := refs.fold (init := ([] : List String)) fun acc (nm : Lean.Name) =>
-    if nm.isInternal || nm.hasMacroScopes then acc
-    else
-      match env.find? nm with
-      | some (.thmInfo _) => nm.toString :: acc
-      | _ => acc
-  let sorted := (names.mergeSort (· ≤ ·)).take 16
-  sorted.filterMap fun s =>
-    match NonEmptyText.parse s with
-    | .ok ne => some ne
-    | .error _ => none
-
 def commandDeclName? (cmd : ParsedCommand) : Option Lean.Name :=
   let rec findIdent (stx : Lean.Syntax) : Option Lean.Name :=
     match stx with
@@ -151,8 +110,15 @@ def collectExistingDeclNames (env : Environment) : Std.HashSet Lean.Name :=
 private def lineIndent (line : String) : Nat :=
   (line.toList.takeWhile fun c => c == ' ' || c == '\t').length
 
-/-- Fast zero-elaboration source scan detecting whether a file may contain a multi-step or
-    non-trivial `by` tactic block eligible for proof shrinking. -/
+private def containsSubstring (haystack needle : String) : Bool :=
+  (haystack.splitOn needle).length > 1
+
+private def hasMultiStepInlineProof (after : String) : Bool :=
+  let t := after.trimAscii.toString
+  containsSubstring t ";" || containsSubstring t "·" || containsSubstring t "have "
+
+/-- Fast zero-elaboration source scan detecting whether a file may contain a multi-step `by`
+    tactic block eligible for `GoalProofClass`-witnessed proof shrinking. -/
 def hasPotentialMultiStepProofSource (src : SourceBytes) : Bool :=
   match String.fromUTF8? src.raw with
   | none => false
@@ -168,7 +134,7 @@ def hasPotentialMultiStepProofSource (src : SourceBytes) : Bool :=
           let hasByEnd := trimmed.endsWith ":= by" || trimmed.endsWith " by" || trimmed == "by"
           let inlineHit :=
             match trimmed.splitOn ":= by " with
-            | _ :: after :: _ => isShrinkableTacticSlice after
+            | _ :: after :: _ => hasMultiStepInlineProof after
             | _ => false
           if inlineHit then true
           else if hasByEnd then
@@ -181,10 +147,8 @@ def hasPotentialMultiStepProofSource (src : SourceBytes) : Bool :=
                 let lt := l.trimAscii.toString
                 !lt.isEmpty && !lt.startsWith "--"
             match nonEmpty with
-            | [] => go rest
-            | [only] =>
-              if isShrinkableTacticSlice only then true else go rest
             | _ :: _ :: _ => true
+            | _ => go rest
           else
             go rest
     go lines
@@ -255,7 +219,7 @@ def moduleNeedsLocalPass (env : Environment) (modName : String) (src : SourceByt
   if envHasLocal then true
   else
     match String.fromUTF8? src.raw with
-    | some s => hasSubstr s "else if"
+    | some s => containsSubstring s "else if"
     | none   => false
 
 /-- Pure fast-path predicate: true iff module `modName` has at least one real `Temper` candidate

@@ -512,7 +512,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
     (runHoist : Bool := true)
     (preElab? : Option ElabCandidateResult := none)
     (preCmds? : Option (List ParsedCommand) := none) :
-    IO (Except String (SourceBytes × FiniteCount × ElabCandidateResult × List ParsedCommand)) := do
+    IO (Except String (SourceBytes × FiniteCount × ElabCandidateResult × List ParsedCommand × Std.HashSet String)) := do
   let mut cur := src
   let mut curElab ←
     match preElab? with
@@ -528,6 +528,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
       | .ok (_, cs) => pure cs
       | .error _    => pure []
   let mut edits : Nat := 0
+  let mut rewrittenNames : Std.HashSet String := {}
   let initCmdCount := curCmds.length
   let reparse := fun (sb : SourceBytes) (fallback : List ParsedCommand) => do
     match ← parseCommandsWithSpans baseEnv fileName sb with
@@ -540,18 +541,25 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
       if next != cur then
         cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
         edits := edits + plan.deleted.length
+        for cs in plan.rewritten do
+          rewrittenNames := rewrittenNames.insert cs.callerName.toString
     | .error _ => pure ()
     match ← applyAliasCleanup baseEnv fileName cur protectedRoots (some curElab) (some curCmds) with
     | .ok (next, resList, elabRes) =>
       if next != cur then
         cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
-        edits := edits + (resList.filter (fun r => r.outcome != .failClosedIndexedInduction)).length
+        let applied := resList.filter (fun r => r.outcome != .failClosedIndexedInduction)
+        edits := edits + applied.length
+        for r in applied do
+          rewrittenNames := rewrittenNames.insert r.spec.declName.toString
     | .error _ => pure ()
     match ← applyScalarIfChainLowering baseEnv fileName cur protectedRoots 3 (some curElab) (some curCmds) with
     | .ok (next, cands, elabRes) =>
       if next != cur then
         cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
         edits := edits + cands.length
+        for c in cands do
+          rewrittenNames := rewrittenNames.insert c.declName.toString
     | .error _ => pure ()
     if runHoist then
       match ← applyHoistPass baseEnv moduleName fileName cur protectedRoots availableMods [] (some curElab) (some curCmds) with
@@ -559,9 +567,12 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
         if next != cur then
           cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
           edits := edits + rep.accepted.length
+          for plan in rep.accepted do
+            for edit in plan.memberEdits do
+              rewrittenNames := rewrittenNames.insert edit.member.declName.raw
       | .error _ => pure ()
     if cur == start then
       break
-  return .ok (cur, FiniteCount.saturate edits, curElab, curCmds)
+  return .ok (cur, FiniteCount.saturate edits, curElab, curCmds, rewrittenNames)
 
 end AspergillusV2Shell.TemperLocalHoistOps

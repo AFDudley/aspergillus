@@ -128,12 +128,40 @@ def patchCommandWithSyntax (env : Environment) (target : ParsedCommand) (newCmd 
   | .error e => return .error e
   | .ok bytes => return .ok { anchor := target.anchor, replacement := bytes }
 
-/-- Elaborate candidate Lean source in-memory against `baseEnv`, extract `InfoTree` tactic
-    snapshots, measure deterministic `IO.getNumHeartbeats`, replay all new constants through
+/-- Check newly declared constants in a kernel-replayed environment for any direct or
+    transitively reachable non-standard axiom using `Lean.collectAxioms` (avoids copying
+    the entire 100k+ imported `envConstMap` on every candidate probe). -/
+def collectBadAxiomsInEnv (rEnv : Environment)
+    (newConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : IO (List BadAxiomUsage) := do
+  if newConsts.isEmpty then
+    return []
+  let ctx : Core.Context := { fileName := "<axiom-check>", fileMap := FileMap.ofString "" }
+  let mut bad : List BadAxiomUsage := []
+  for (nm, ci) in newConsts.toList do
+    match ci with
+    | .axiomInfo _ =>
+      if !isStandardAxiom nm then
+        bad := { declName := nm, axiomName := nm } :: bad
+    | _ =>
+      let act : CoreM (Array Lean.Name) := Lean.collectAxioms nm
+      match ← (act.run' ctx { env := rEnv }).toBaseIO with
+      | .ok axs =>
+        for ax in axs do
+          if !isStandardAxiom ax then
+            bad := { declName := nm, axiomName := ax } :: bad
+      | .error _ =>
+        bad := { declName := nm, axiomName := `axiomCheckFailed } :: bad
+  return bad.mergeSort fun a b =>
+    a.declName.toString < b.declName.toString ||
+      (a.declName.toString == b.declName.toString && a.axiomName.toString ≤ b.axiomName.toString)
+
+/-- Elaborate candidate Lean source in-memory against `baseEnv`, optionally extract `InfoTree`
+    tactic snapshots, measure deterministic `IO.getNumHeartbeats`, replay all new constants through
     `Lean.Kernel.Environment.replay`, and fail closed on any error, replay rejection, or
     non-standard axiom (`sorryAx`, `Lean.ofReduceBool`, custom axioms). -/
 def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : SourceBytes)
-    (opts : Lean.Options := {}) (maxHeartbeats : Nat := 200000) : IO ElabCandidateResult := do
+    (opts : Lean.Options := {}) (maxHeartbeats : Nat := 200000)
+    (collectInfoTrees : Bool := true) : IO ElabCandidateResult := do
   let failClosed (msg : String) (hb : Nat := 0) (postEnv : Environment := baseEnv) :
       ElabCandidateResult := {
     status            := .rejected
@@ -162,7 +190,7 @@ def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : Source
         hdrErrs := (← msg.toString) :: hdrErrs
     return failClosed s!"header parse error in '{fileName}': {String.intercalate "; " hdrErrs.reverse}"
   let cmdState0 := Elab.Command.mkState baseEnv {} effOpts
-  let cmdState := { cmdState0 with infoState := { cmdState0.infoState with enabled := true } }
+  let cmdState := { cmdState0 with infoState := { cmdState0.infoState with enabled := collectInfoTrees } }
   let hb0 ← IO.getNumHeartbeats
   let st ←
     match ← (Elab.IO.processCommands inputCtx initParserSt cmdState).toBaseIO with
@@ -183,9 +211,13 @@ def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : Source
     | .information => pure ()
   errors := errors.reverse
   warnings := warnings.reverse
-  let tacticsRaw := st.commandState.infoState.trees.foldl (init := ([] : List TacticSnapshot))
-    fun acc tree => collectTreeTactics src.size src.valid tree acc
-  let tactics := sortTacticSnapshots tacticsRaw
+  let tactics : List TacticSnapshot :=
+    if collectInfoTrees then
+      let tacticsRaw := st.commandState.infoState.trees.foldl (init := ([] : List TacticSnapshot))
+        fun acc tree => collectTreeTactics st.commandState.env src.size src.valid tree acc
+      sortTacticSnapshots tacticsRaw
+    else
+      []
   let postEnv := st.commandState.env
   -- Fast path: `processCommands` inserts newly elaborated constants into `map₂`, leaving the
   -- imported `map₁` untouched. Avoid scanning 100k+ imported constants on every probe.
@@ -196,37 +228,19 @@ def elaborateCandidate (baseEnv : Environment) (fileName : String) (src : Source
     else
       collectNewConstants (envConstMap baseEnv) (envConstMap postEnv)
   -- Replay all newly introduced constants independently through the Lean kernel.
-  let (replayStatus, replayedMap) ← do
+  let (replayStatus, badAxioms) ← do
     if newConsts.isEmpty then
-      pure (ReplayStatus.clean, ({} : Std.HashMap Lean.Name Lean.ConstantInfo))
+      pure (ReplayStatus.clean, ([] : List BadAxiomUsage))
     else
       match ← (Lean.Kernel.Environment.replay newConsts baseEnv.toKernelEnv).toBaseIO with
       | .ok kEnv =>
         let rEnv := Environment.ofKernelEnv kEnv
-        pure (ReplayStatus.clean, envConstMap rEnv)
+        let bad ← collectBadAxiomsInEnv rEnv newConsts
+        pure (ReplayStatus.clean, bad)
       | .error e =>
+        let bad ← collectBadAxiomsInEnv postEnv newConsts
         pure (ReplayStatus.failed (NonEmptyText.ofOr "kernel replay failed" s!"kernel replay failed: {e}"),
-          envConstMap postEnv)
-  -- Reject any newly declared or transitively reachable non-standard axiom in one single shared
-  -- graph traversal; only attribute per-declaration blame on the rare failure path.
-  let mut badAxioms : List BadAxiomUsage := []
-  if !newConsts.isEmpty then
-    let seeds := newConsts.toList.map (·.1)
-    let badFound := collectNonStandardAxiomsFromSeeds replayedMap seeds
-    if !badFound.isEmpty then
-      for (nm, ci) in newConsts.toList do
-        match ci with
-        | .axiomInfo _ =>
-          if !isStandardAxiom nm then
-            badAxioms := { declName := nm, axiomName := nm } :: badAxioms
-        | _ =>
-          let reachable := collectReachableAxioms replayedMap nm
-          for ax in reachable do
-            if !isStandardAxiom ax then
-              badAxioms := { declName := nm, axiomName := ax } :: badAxioms
-  badAxioms := badAxioms.mergeSort fun a b =>
-    a.declName.toString < b.declName.toString ||
-      (a.declName.toString == b.declName.toString && a.axiomName.toString ≤ b.axiomName.toString)
+          bad)
   let replayOk := match replayStatus with | .clean => true | .failed _ => false
   let status : ElabStatus :=
     if errors.isEmpty && replayOk && badAxioms.isEmpty then .accepted else .rejected

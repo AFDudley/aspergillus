@@ -205,6 +205,26 @@ decreasing_by
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
 
+/-- Attempt to apply and verify a batch of disjoint `SpanEdit`s in a single `verify` call. -/
+private def tryBatchDeleteEdits (curSrc : SourceBytes) (verify : SourceBytes → IO Bool)
+    (edits : List SpanEdit) : IO (Option SourceBytes) := do
+  if edits.isEmpty then
+    return none
+  let patches : List AspergillusV2.SyntaxPatch.RawSpanPatch := edits.map fun e =>
+    { anchor := e.anchor, replacement := SourceBytes.empty }
+  match AspergillusV2.SyntaxPatch.DisjointPatches.fromList patches with
+  | .error _ => return none
+  | .ok dp =>
+    match AspergillusV2.SyntaxPatch.applyDisjointPatchesSourceChecked curSrc dp with
+    | .error _ => return none
+    | .ok batchSrc =>
+      if batchSrc.size < curSrc.size then
+        match ← (verify batchSrc).toBaseIO with
+        | .ok true => return some batchSrc
+        | _ => return none
+      else
+        return none
+
 /-- Deterministically contract a Lean source buffer in memory using `env` directly, probing ONLY
     statically dead private declarations and orphaned/modified `have`/`let` statements. Performs
     ZERO `verify` calls on clean buffers. -/
@@ -224,8 +244,50 @@ def contractTargetedSourceWith (env : Lean.Environment) (fileName : String)
       acceptedEdits := []
       rejectedEdits := []
     })
-  contractTargetedLoop env fileName deadPrivateNames modifiedSpans verify initOffset initSrc
-    initCandidates [] []
+  -- Fast path: batch top-level dead private deletions and nested `have`/`let` deletions
+  -- separately so a single implicit-hyp `have` never defeats batching all dead private decls.
+  let topCands := initCandidates.filter fun e =>
+    isRemovableTopLevelKind e.anchor.nodeKind.raw.toName
+  let nestedCands := initCandidates.filter fun e =>
+    !isRemovableTopLevelKind e.anchor.nodeKind.raw.toName
+  let mut curSrc := initSrc
+  let mut batchAccepted : List SpanEdit := []
+  let mut fallbackCands : List SpanEdit := []
+  if topCands.length > 1 then
+    match ← tryBatchDeleteEdits curSrc verify topCands with
+    | some nextSrc =>
+      curSrc := nextSrc
+      batchAccepted := topCands
+    | none =>
+      fallbackCands := topCands
+  else
+    fallbackCands := topCands
+  if nestedCands.length > 1 && fallbackCands.isEmpty then
+    match ← tryBatchDeleteEdits curSrc verify nestedCands with
+    | some nextSrc =>
+      curSrc := nextSrc
+      batchAccepted := batchAccepted ++ nestedCands
+    | none =>
+      fallbackCands := nestedCands
+  else
+    fallbackCands := fallbackCands ++ nestedCands
+  if fallbackCands.isEmpty then
+    return .ok (curSrc, {
+      beforeBytes   := initOffset
+      afterBytes    := ByteOffset.ofProof curSrc.size curSrc.valid
+      acceptedEdits := batchAccepted
+      rejectedEdits := []
+    })
+  if curSrc.raw != initSrc.raw then
+    -- Refresh byte spans after an accepted batch before falling back to sequential contraction.
+    match ← harvestTargetedCandidateEditsWithEnv env fileName deadPrivateNames [] curSrc with
+    | .ok refreshed =>
+      contractTargetedLoop env fileName deadPrivateNames [] verify initOffset curSrc
+        refreshed batchAccepted []
+    | .error e => return .error e
+  else
+    contractTargetedLoop env fileName deadPrivateNames modifiedSpans verify initOffset curSrc
+      fallbackCands batchAccepted []
 
 private def writeFileBytes (filePath : System.FilePath) (bs : ByteArray) : IO (Except String Unit) := do
   match ← (IO.FS.writeBinFile filePath bs).toBaseIO with

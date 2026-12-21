@@ -4,11 +4,16 @@ import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
 
 /-!
-  Pure `InfoTree`-sliced deterministic proof shrinking and outer fixpoint termination
+  Pure `InfoTree`- and `Expr`-driven deterministic proof shrinking and outer fixpoint termination
   (`AspergillusV2.Temper.ShrinkProof`, `INV-TEMP-07`).
 
-  - Fixed deterministic tactic lattice in strict cost order:
-    `rfl`, `decide`, `simp only [<used-lemmas>]`, `simp`, `omega`, `grind`, `aesop`.
+  - Correct-by-construction tactic planner (`planGoalTactics`) derived strictly from each closed
+    single-goal `TacticSnapshot.goalClass` (`ReflexiveHeadClass`, `GoalGroundness`,
+    `ArithPresence`, `TacticSpanRole`, `UnusedLetState`, `subproofUsedLemmas`) and command CST size:
+    `rfl`, `decide`, `simp only [<subproof-used-lemmas>]`, `simp`, `omega`, `grind`, `aesop`.
+  - Witnessed goal/branch selection (`selectWitnessedGoalSpans`) restricting candidates strictly
+    to closed, metavariable-contained `goalRoot`/`branchRoot` spans carrying a structural
+    `ShrinkTargetWitness` (zero string-scraping heuristics, zero `nestedStep` probing).
   - Strict structural acceptance gate (`ShrinkGateHolds` / `evaluateShrinkGate`):
     1. Standard axioms only (refuses `sorryAx`, `Lean.ofReduceBool`, custom axioms).
     2. Strictly fewer CST syntax nodes (`afterCstNodes < beforeCstNodes`).
@@ -67,15 +72,152 @@ def render : ShrinkTactic → NonEmptyText
   | .grindTac      => NonEmptyText.ofLiteral "grind"
   | .aesopTac      => NonEmptyText.ofLiteral "aesop"
 
-/-- Full deterministic tactic lattice in strict ascending cost order. -/
-def baseLattice (usedLemmas : List NonEmptyText) : List ShrinkTactic :=
-  let simpOnly := if usedLemmas.isEmpty then [] else [.simpOnlyTac usedLemmas]
-  [.rflTac, .decideTac] ++ simpOnly ++ [.simpTac, .omegaTac, .grindTac, .aesopTac]
+/-- Correct-by-construction tactic plan derived strictly from `snap.goalClass` and `cmdCstNodes`,
+    emitted in strict ascending `costRank` order.
+    - `.rflTac` iff `reflexiveHead == .reflexive`.
+    - `.decideTac` iff `groundness == .groundClosed`.
+    - `.simpOnlyTac subproofUsedLemmas` iff `!subproofUsedLemmas.isEmpty`.
+    - `.simpTac` iff `!subproofUsedLemmas.isEmpty || reflexiveHead == .reflexive`.
+    - `.omegaTac` iff `arithPresence == .hasLinearArith`.
+    - `.grindTac` and `.aesopTac` strictly on `goalRoot`/`branchRoot` with `cmdCstNodes ≤ 200`. -/
+def planGoalTactics (snap : TacticSnapshot) (cmdCstNodes : Nat) : List ShrinkTactic :=
+  let gc := snap.goalClass
+  let rflPart := if gc.reflexiveHead == .reflexive then [ShrinkTactic.rflTac] else []
+  let decidePart := if gc.groundness == .groundClosed then [ShrinkTactic.decideTac] else []
+  let simpOnlyPart :=
+    if !gc.subproofUsedLemmas.isEmpty then [ShrinkTactic.simpOnlyTac gc.subproofUsedLemmas] else []
+  let simpPart :=
+    if !gc.subproofUsedLemmas.isEmpty || gc.reflexiveHead == .reflexive then [ShrinkTactic.simpTac]
+    else []
+  let omegaPart := if gc.arithPresence == .hasLinearArith then [ShrinkTactic.omegaTac] else []
+  let heavyPart :=
+    if (gc.spanRole == .goalRoot || gc.spanRole == .branchRoot) && cmdCstNodes ≤ 200 then
+      [ShrinkTactic.grindTac, ShrinkTactic.aesopTac]
+    else []
+  rflPart ++ decidePart ++ simpOnlyPart ++ simpPart ++ omegaPart ++ heavyPart
 
-theorem baseLattice_cost_sorted (usedLemmas : List NonEmptyText) :
-    (baseLattice usedLemmas).Pairwise (fun a b => a.costRank < b.costRank) := by
-  unfold baseLattice
-  split <;> simp [costRank]
+private theorem pairwise_append_strict {α : Type} (r : α → α → Prop) {xs ys : List α}
+    (hx : xs.Pairwise r) (hy : ys.Pairwise r) (hcross : ∀ a ∈ xs, ∀ b ∈ ys, r a b) :
+    (xs ++ ys).Pairwise r :=
+  List.pairwise_append.mpr ⟨hx, hy, hcross⟩
+
+/-- Every tactic plan emitted by `planGoalTactics` is strictly sorted by ascending `costRank`.
+    Enforces: INV-TEMP-07 -/
+theorem planGoalTactics_cost_sorted (snap : TacticSnapshot) (cmdCstNodes : Nat) :
+    (planGoalTactics snap cmdCstNodes).Pairwise (fun a b => a.costRank < b.costRank) := by
+  unfold planGoalTactics
+  let gc := snap.goalClass
+  have h0 : (if gc.reflexiveHead == .reflexive then [ShrinkTactic.rflTac] else []).Pairwise
+      (fun a b => a.costRank < b.costRank) := by split <;> simp
+  have h1 : (if gc.groundness == .groundClosed then [ShrinkTactic.decideTac] else []).Pairwise
+      (fun a b => a.costRank < b.costRank) := by split <;> simp
+  have h2 : (if !gc.subproofUsedLemmas.isEmpty then [ShrinkTactic.simpOnlyTac gc.subproofUsedLemmas] else []).Pairwise
+      (fun a b => a.costRank < b.costRank) := by split <;> simp
+  have h3 : (if !gc.subproofUsedLemmas.isEmpty || gc.reflexiveHead == .reflexive then [ShrinkTactic.simpTac] else []).Pairwise
+      (fun a b => a.costRank < b.costRank) := by split <;> simp
+  have h4 : (if gc.arithPresence == .hasLinearArith then [ShrinkTactic.omegaTac] else []).Pairwise
+      (fun a b => a.costRank < b.costRank) := by split <;> simp
+  have h5 : (if (gc.spanRole == .goalRoot || gc.spanRole == .branchRoot) && cmdCstNodes ≤ 200 then
+      [ShrinkTactic.grindTac, ShrinkTactic.aesopTac] else []).Pairwise
+      (fun a b => a.costRank < b.costRank) := by split <;> simp [ShrinkTactic.costRank]
+  have h01 := pairwise_append_strict _ h0 h1 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
+  have h23 := pairwise_append_strict _ h2 h3 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
+  have h45 := pairwise_append_strict _ h4 h5 (by
+    intro a ha b hb
+    split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank]
+    rcases hb with rfl | rfl <;> decide)
+  have h0123 := pairwise_append_strict _ h01 h23 (by
+    intro a ha b hb
+    rcases List.mem_append.mp ha with ha | ha <;> rcases List.mem_append.mp hb with hb | hb <;>
+      (split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank]))
+  have hAll := pairwise_append_strict _ h0123 h45 (by
+    intro a ha b hb
+    have haLt : a.costRank ≤ 3 := by
+      rcases List.mem_append.mp ha with ha | ha <;> rcases List.mem_append.mp ha with ha | ha <;>
+        (split at ha <;> simp_all [ShrinkTactic.costRank])
+    have hbGe : 4 ≤ b.costRank := by
+      rcases List.mem_append.mp hb with hb | hb <;>
+        (split at hb <;> simp_all [ShrinkTactic.costRank]) <;>
+        rcases hb with rfl | rfl <;> decide
+    omega)
+  simpa only [List.append_assoc] using hAll
+
+private theorem not_mem_ite_list {α : Type} {c : Prop} [Decidable c] {x : α} {xs : List α}
+    (h : x ∉ xs) : x ∉ (if c then xs else []) := by
+  split <;> simp [h]
+
+/-- Non-reflexive goals never receive `.rflTac`.
+    Enforces: INV-TEMP-07 -/
+theorem planGoalTactics_no_rfl_of_nonReflexive (snap : TacticSnapshot) (cmdCstNodes : Nat)
+    (h : snap.goalClass.reflexiveHead = .nonReflexive) :
+    ShrinkTactic.rflTac ∉ planGoalTactics snap cmdCstNodes := by
+  have hNe : (snap.goalClass.reflexiveHead == .reflexive) = false := by rw [h]; rfl
+  simp only [planGoalTactics, hNe, Bool.false_eq_true, ↓reduceIte, List.mem_append,
+    List.not_mem_nil, false_or]
+  rintro ((((h1 | h2) | h3) | h4) | h5)
+  · exact not_mem_ite_list (by simp) h1
+  · exact not_mem_ite_list (by simp) h2
+  · exact not_mem_ite_list (by simp) h3
+  · exact not_mem_ite_list (by simp) h4
+  · exact not_mem_ite_list (by simp) h5
+
+/-- Open goals with free variables or metavariables never receive `.decideTac`.
+    Enforces: INV-TEMP-07 -/
+theorem planGoalTactics_no_decide_of_open (snap : TacticSnapshot) (cmdCstNodes : Nat)
+    (h : snap.goalClass.groundness = .hasFreeVars) :
+    ShrinkTactic.decideTac ∉ planGoalTactics snap cmdCstNodes := by
+  have hNe : (snap.goalClass.groundness == .groundClosed) = false := by rw [h]; rfl
+  simp only [planGoalTactics, hNe, Bool.false_eq_true, ↓reduceIte, List.mem_append,
+    List.not_mem_nil, or_false]
+  rintro ((((h1 | h2) | h3) | h4) | h5)
+  · exact not_mem_ite_list (by simp) h1
+  · exact not_mem_ite_list (by simp) h2
+  · exact not_mem_ite_list (by simp) h3
+  · exact not_mem_ite_list (by simp) h4
+  · exact not_mem_ite_list (by simp) h5
+
+/-- Non-arithmetic goals (with no arithmetic local hypotheses) never receive `.omegaTac`.
+    Enforces: INV-TEMP-07 -/
+theorem planGoalTactics_no_omega_of_nonArith (snap : TacticSnapshot) (cmdCstNodes : Nat)
+    (h : snap.goalClass.arithPresence = .noLinearArith) :
+    ShrinkTactic.omegaTac ∉ planGoalTactics snap cmdCstNodes := by
+  have hNe : (snap.goalClass.arithPresence == .hasLinearArith) = false := by rw [h]; rfl
+  simp only [planGoalTactics, hNe, Bool.false_eq_true, ↓reduceIte, List.mem_append,
+    List.not_mem_nil, or_false]
+  rintro ((((h1 | h2) | h3) | h4) | h5)
+  · exact not_mem_ite_list (by simp) h1
+  · exact not_mem_ite_list (by simp) h2
+  · exact not_mem_ite_list (by simp) h3
+  · exact not_mem_ite_list (by simp) h4
+  · exact not_mem_ite_list (by simp) h5
+
+/-- Heavy search tactics (`.grindTac`, `.aesopTac`) are never planned for `nestedStep` spans.
+    Enforces: INV-TEMP-07 -/
+theorem planGoalTactics_no_heavy_on_nested (snap : TacticSnapshot) (cmdCstNodes : Nat)
+    (h : snap.goalClass.spanRole = .nestedStep) :
+    ShrinkTactic.grindTac ∉ planGoalTactics snap cmdCstNodes ∧
+    ShrinkTactic.aesopTac ∉ planGoalTactics snap cmdCstNodes := by
+  have hG : (snap.goalClass.spanRole == .goalRoot) = false := by rw [h]; rfl
+  have hB : (snap.goalClass.spanRole == .branchRoot) = false := by rw [h]; rfl
+  constructor <;>
+  · simp only [planGoalTactics, hG, hB, Bool.false_or, Bool.false_and, Bool.false_eq_true,
+      ↓reduceIte, List.append_nil, List.mem_append]
+    rintro ((((h1 | h2) | h3) | h4) | h5)
+    · exact not_mem_ite_list (by simp) h1
+    · exact not_mem_ite_list (by simp) h2
+    · exact not_mem_ite_list (by simp) h3
+    · exact not_mem_ite_list (by simp) h4
+    · exact not_mem_ite_list (by simp) h5
+
+/-- Strict deterministic per-tactic heartbeat cap for candidate probing:
+    cheap tactics get up to `max 25000 (origHb * 2)`, while heavy search tactics (`grind`, `aesop`)
+    are tightly capped at `min 25000 (max 10000 (origHb * 11 / 10 + 2000))`. -/
+def probeHeartbeatCap (tac : ShrinkTactic) (origHb maxHeartbeatsPerProbe : Nat) : Nat :=
+  match tac with
+  | .grindTac | .aesopTac =>
+    Nat.min 25000 (Nat.max 10000 ((origHb * 11) / 10 + 2000))
+  | .rflTac | .decideTac | .simpOnlyTac _ | .simpTac | .omegaTac =>
+    Nat.min maxHeartbeatsPerProbe (Nat.max 25000 (origHb * 2))
 
 end ShrinkTactic
 
@@ -276,43 +418,57 @@ theorem selectClosedTacticSpans_all_closedContained (snaps : List TacticSnapshot
   exact dedupTacticSpans_all_imp (fun t => t.isClosedContained = true) _
     (fun t ht => (List.mem_filter.mp ht).2) s hmem
 
-/-- True iff `needle` occurs as a substring of `haystack`. -/
-def hasSubstr (haystack needle : String) : Bool :=
-  (haystack.splitOn needle).length > 1
+/-- Structural witness justifying probing a closed `goalRoot` or `branchRoot` tactic span. -/
+inductive ShrinkTargetWitness where
+  | rewrittenByEarlierPass
+  | proofBloatHotspot
+  | unusedProofLet
+  | multiStepBlock
+  deriving Repr, BEq, DecidableEq
 
-/-- True iff `rhs` (trimmed) is empty or already a single-token terminal tactic. -/
-def isTrivialLatticeTactic (rhs : String) : Bool :=
-  let t := rhs.trimAscii.toString
-  t.isEmpty || t == "rfl" || t == "decide" || t == "simp" ||
-    t == "omega" || t == "grind" || t == "aesop" ||
-    t == "trivial" || t == "assumption" || t == "contradiction"
-
-/-- True iff a tactic source slice is non-trivial enough to be worth probing in the shrink
-    lattice (skips empty slices, already-terminal single-token lattice tactics such as
-    `rfl`, `decide`, `simp`, `omega`, `grind`, `aesop`, and tiny single-step rewrites like
-    `rw [h]` that cannot meaningfully shrink without slowing compilation). -/
-def isShrinkableTacticSlice (slice : String) : Bool :=
-  let t := slice.trimAscii.toString
-  if isTrivialLatticeTactic t then false
+/-- Classify whether a closed `goalRoot`/`branchRoot` tactic snapshot carries a structural
+    `ShrinkTargetWitness` worth probing:
+    - Always rejects `nestedStep` and 1-step proofs (`stepCount < 2`).
+    - Accepts `stepCount ≥ 2` when the subproof has an unused `letE`/beta-redex or the enclosing
+      declaration was rewritten by an earlier pass / flagged as a `proofBloatHotspot`.
+    - Accepts `stepCount ≥ 3` otherwise. -/
+def classifyShrinkWitness (snap : TacticSnapshot) (declRewrittenOrBloated : Bool)
+    (isBloatHotspot : Bool := false) : Option ShrinkTargetWitness :=
+  let gc := snap.goalClass
+  if gc.spanRole == .nestedStep then none
+  else if gc.hasUnusedProofLet == .hasUnusedLet && gc.stepCount.val ≥ 2 then
+    some .unusedProofLet
+  else if declRewrittenOrBloated && gc.stepCount.val ≥ 2 then
+    some (if isBloatHotspot then .proofBloatHotspot else .rewrittenByEarlierPass)
+  else if gc.stepCount.val ≥ 3 then
+    some .multiStepBlock
   else
-    hasSubstr t "\n" || hasSubstr t ";" || hasSubstr t "·" ||
-      hasSubstr t "have" || hasSubstr t "calc" || t.utf8ByteSize ≥ 20
+    none
 
-/-- Filter `selectClosedTacticSpans` down to multi-step / non-trivial proof spans that can
-    strictly shrink under the tactic lattice. -/
-def selectShrinkableTacticSpans (src : SourceBytes) (snaps : List TacticSnapshot) :
+/-- Filter `selectClosedTacticSpans` strictly down to closed, metavariable-contained
+    `goalRoot` and `branchRoot` spans carrying a structural `ShrinkTargetWitness`.
+    Never selects `nestedStep` spans or 1-step proofs. -/
+def selectWitnessedGoalSpans (snaps : List TacticSnapshot) (declRewrittenOrBloated : Bool) :
     List TacticSnapshot :=
   (selectClosedTacticSpans snaps).filter fun s =>
-    let sliceBytes := src.raw.extract s.span.startByte.val s.span.endByte.val
-    match String.fromUTF8? sliceBytes with
-    | some str => isShrinkableTacticSlice str
-    | none     => false
+    (classifyShrinkWitness s declRewrittenOrBloated).isSome
 
-theorem selectShrinkableTacticSpans_all_closedContained (src : SourceBytes)
-    (snaps : List TacticSnapshot) :
-    ∀ s ∈ selectShrinkableTacticSpans src snaps, s.isClosedContained = true := by
+/-- Every span selected by `selectWitnessedGoalSpans` is closed, metavariable-contained, and
+    strictly a `goalRoot` or `branchRoot` (never `nestedStep`).
+    Enforces: INV-TEMP-07 -/
+theorem selectWitnessedGoalSpans_all_closed_roots (snaps : List TacticSnapshot)
+    (declRewrittenOrBloated : Bool) :
+    ∀ s ∈ selectWitnessedGoalSpans snaps declRewrittenOrBloated,
+      s.isClosedContained = true ∧ s.goalClass.spanRole ≠ .nestedStep := by
   intro s hs
-  exact selectClosedTacticSpans_all_closedContained snaps s (List.mem_filter.mp hs).1
+  obtain ⟨hClosedMem, hWit⟩ := List.mem_filter.mp hs
+  refine ⟨selectClosedTacticSpans_all_closedContained snaps s hClosedMem, ?_⟩
+  intro hNested
+  unfold classifyShrinkWitness at hWit
+  dsimp only at hWit
+  rw [hNested] at hWit
+  have hSelf : (TacticSpanRole.nestedStep == TacticSpanRole.nestedStep) = true := rfl
+  simp [hSelf] at hWit
 
 /-! ### Section 4: Outer Fixpoint Termination (`INV-TEMP-07`) -/
 
