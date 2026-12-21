@@ -4,6 +4,7 @@ import Std.Data.HashSet
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
 import AspergillusV2.TestHarnessSpec
+import AspergillusV2.CounterexampleGen
 
 /-!
   Standalone parallel, template-caching E2E test harness (`AspergillusV2Shell.TestHarness`).
@@ -30,6 +31,7 @@ namespace AspergillusV2Shell.TestHarness
 
 open AspergillusV2.Types.Values
 open AspergillusV2.TestHarnessSpec
+open AspergillusV2.CounterexampleGen
 
 export AspergillusV2.TestHarnessSpec
   (E2ECaseKind CaseResult CaseOutcome PlanSummary TemplateFile TemplateRepoSpec)
@@ -138,12 +140,14 @@ private def copyFileBytes (src dst : System.FilePath) : IO (Except String Unit) 
     | .error e => return .error s!"failed writing '{dst}': {e}"
     | .ok () => return .ok ()
 
-/-- Hardlink `src` to `dst`, falling back to a byte copy if hardlinking is unsupported
-    (e.g., cross-device link or filesystem restriction). -/
+/-- Hardlink `src` to `dst`, falling back to a byte copy strictly on unsupported-operation
+    (`EXDEV`, `ENOSYS`, `EOPNOTSUPP`, ...) or link-limit (`EMLINK`) errors, and failing closed on
+    unexpected filesystem errors. -/
 private def hardLinkOrCopy (src dst : System.FilePath) : IO (Except String Unit) := do
   match ← (IO.FS.hardLink src dst).toBaseIO with
   | .ok () => return .ok ()
-  | .error _ => copyFileBytes src dst
+  | .error (.unsupportedOperation ..) | .error (.resourceExhausted ..) => copyFileBytes src dst
+  | .error e => return .error s!"failed hardlinking '{src}' to '{dst}': {e}"
 
 /-- Structural depth-bounded recursive directory cloner (zero `partial`). -/
 private def cloneDirRec (rem : Nat) (parentWasLake inLakeBuild : Bool)
@@ -218,6 +222,44 @@ def applyCaseEdits (caseDir : System.FilePath) (removedFiles : List String)
     match ← writeFixtureFile caseDir rel content with
     | .ok () => pure ()
     | .error e => return .error e
+  return .ok ()
+
+/-- Apply every edit in a pure `CounterexamplePlan` inside `caseDir` using `lstat` probing
+    (`probePathType`, zero `pathExists`) and copy-on-write unlinking (`writeFixtureFile`) so
+    hardlinked template inodes are never mutated in place. -/
+def runCounterexamplePlan (caseDir : System.FilePath) (plan : CounterexamplePlan) :
+    IO (Except String Unit) := do
+  for edit in plan.edits do
+    let rel := edit.relPath.raw
+    match validateRelPath rel with
+    | .error e => return .error e
+    | .ok () =>
+      let dst := caseDir / rel
+      match edit.kind with
+      | .deleteFile =>
+        match ← removePathIfPresent dst with
+        | .ok () => pure ()
+        | .error e => return .error e
+      | .writeFile =>
+        match ← writeFixtureFile caseDir rel edit.content.raw with
+        | .ok () => pure ()
+        | .error e => return .error e
+      | .appendFile =>
+        match ← probePathType dst with
+        | .error e => return .error e
+        | .ok none =>
+          return .error s!"cannot append to missing counterexample target '{dst}'"
+        | .ok (some .dir) =>
+          return .error s!"cannot append to directory '{dst}'"
+        | .ok (some .other) =>
+          return .error s!"cannot append to special file '{dst}'"
+        | .ok (some .file) | .ok (some .symlink) =>
+          match ← (IO.FS.readFile dst).toBaseIO with
+          | .error e => return .error s!"failed reading '{dst}' for append: {e}"
+          | .ok old =>
+            match ← writeFixtureFile caseDir rel (old ++ edit.content.raw) with
+            | .ok () => pure ()
+            | .error e => return .error e
   return .ok ()
 
 /-- Materialize and build a single `TemplateRepoSpec` into `templateDir` via `ops.runCmd`. -/

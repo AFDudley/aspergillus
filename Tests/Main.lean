@@ -19,6 +19,8 @@ import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2.Temper.CacheKey
+import AspergillusV2.TestHarnessSpec
+import AspergillusV2.CounterexampleGen
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperLocalHoistOps
@@ -49,7 +51,7 @@ open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
 open AspergillusV2.TypeDoctrine
-open AspergillusV2Shell.TestHarness (CmdResult HarnessOps cloneTemplateDir runJobsBounded)
+open AspergillusV2Shell.TestHarness (CmdResult HarnessOps cloneTemplateDir runCounterexamplePlan runJobsBounded)
 
 /-- Single capability-bundle adapter wiring `IO.Process.output` into the `IO.Process`-free
     `AspergillusV2Shell.TestHarness.HarnessOps`. All subprocesses in `Tests.Main` route through
@@ -6156,6 +6158,106 @@ private def runTemperCacheCliE2E (ops : HarnessOps) (bin template scratch : Syst
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runCounterexampleGenE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let strictOpt (k v : String) (hk : k ≠ "" := by decide) (hv : v ≠ "" := by decide) : DecodedLeanOption :=
+    { key := NonEmptyText.ofLiteral k hk, value := NonEmptyText.ofLiteral v hv }
+  let mkLib (name : String) (h : name ≠ "" := by decide) : LibTargetSnapshot :=
+    let nm := NonEmptyText.ofLiteral name h
+    { name := nm, roots := [nm], modules := [nm] }
+  let mkExe (name root : String) (hn : name ≠ "" := by decide) (hr : root ≠ "" := by decide) : ExeTargetSnapshot :=
+    let rn := NonEmptyText.ofLiteral root hr
+    { name := NonEmptyText.ofLiteral name hn, root := rn, modules := [rn] }
+  let snap : BuildGraphSnapshot := {
+    packageName    := .named (NonEmptyText.ofLiteral "fixture")
+    defaultTargets := [
+      NonEmptyText.ofLiteral "FixtureDomain",
+      NonEmptyText.ofLiteral "FixtureInspect",
+      NonEmptyText.ofLiteral "FixtureShell",
+      NonEmptyText.ofLiteral "fixture_app",
+      NonEmptyText.ofLiteral "fixture_tests"
+    ]
+    testDriver     := .named (NonEmptyText.ofLiteral "fixture_tests")
+    exophial       := {
+      inspectionLib := .named (NonEmptyText.ofLiteral "FixtureInspect")
+      shellLib      := .named (NonEmptyText.ofLiteral "FixtureShell")
+    }
+    buildConfig    := {
+      leanOptions := [
+        strictOpt "autoImplicit" "false",
+        strictOpt "relaxedAutoImplicit" "false",
+        strictOpt "warningAsError" "true"
+      ]
+    }
+    libs           := [mkLib "FixtureDomain", mkLib "FixtureInspect", mkLib "FixtureShell"]
+    exes           := [mkExe "fixture_app" "FixtureMain", mkExe "fixture_tests" "Tests.Main"]
+  }
+  let plans := AspergillusV2.CounterexampleGen.generateAllCounterexamplePlans snap
+  if plans.length != ViolationTag.all.length then
+    return .error s!"expected {ViolationTag.all.length} generated plans, got {plans.length}"
+  for tag in ViolationTag.all do
+    if !(plans.any fun p => p.tag == tag) then
+      return .error s!"missing generated counterexample plan for {tag.code}"
+  let planCodes := plans.map fun p => p.tag.code
+  if planCodes.eraseDups.length != planCodes.length then
+    return .error "generated counterexample plans contain duplicate tags"
+  for p in plans do
+    match p.expectation with
+    | .binary =>
+      if p.edits.isEmpty then
+        return .error s!"binary counterexample plan for {p.tag.code} has empty edits"
+    | .environmentOnly _ =>
+      if !p.edits.isEmpty then
+        return .error s!"environmentOnly counterexample plan for {p.tag.code} must have empty edits"
+  let binaryPlans := plans.filter fun p =>
+    match p.expectation with
+    | .binary => true
+    | .environmentOnly _ => false
+  let samplePlans := binaryPlans.take 3
+  if samplePlans.length != 3 then
+    return .error s!"expected at least 3 binary counterexample plans, got {samplePlans.length}"
+  for (plan, idx) in samplePlans.zipIdx do
+    let dir := scratch / s!"ce-gen-{idx}"
+    try
+      freshCopy template dir
+      match ← runCounterexamplePlan dir plan with
+      | .error e => return .error s!"runCounterexamplePlan({plan.tag.code}) failed: {e}"
+      | .ok () =>
+        let built ← runIn ops dir "lake" #["build"] lakeEnv
+        if built.exitCode != 0 then
+          return .error (failureText s!"generated counterexample '{plan.tag.code}' does not compile cleanly" built)
+        match ← runCheck ops bin dir lakeEnv with
+        | .error e => return .error e
+        | .ok v =>
+          match expectRefusal plan.tag v with
+          | .error e => return .error s!"generated counterexample '{plan.tag.code}' failed check: {e}"
+          | .ok () => pure ()
+    catch e => return .error s!"IO error in counterexample-gen ({plan.tag.code}): {e}"
+    finally
+      let _ ← (IO.FS.removeDirAll dir).toBaseIO
+  -- Fail-closed check: appending to a missing target file must return `.error`.
+  match samplePlans with
+  | [] => return .error "expected non-empty samplePlans"
+  | firstPlan :: _ =>
+    let missingDir := scratch / "ce-gen-missing-target"
+    try
+      IO.FS.createDirAll missingDir
+      let missingPlan : AspergillusV2.CounterexampleGen.CounterexamplePlan := {
+        tag         := firstPlan.tag
+        label       := NonEmptyText.ofLiteral "missing-target"
+        expectation := .binary
+        edits       := [{
+          relPath := NonEmptyText.ofLiteral "DoesNotExist.lean"
+          kind    := .appendFile
+          content := NonEmptyText.ofLiteral "\ndef neverWritten : Nat := 0\n"
+        }]
+      }
+      match ← runCounterexamplePlan missingDir missingPlan with
+      | .ok () => return .error "expected runCounterexamplePlan to fail closed when appending to a missing file"
+      | .error _ => return .ok ()
+    finally
+      let _ ← (IO.FS.removeDirAll missingDir).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -6250,7 +6352,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("temper-par-shared / planSharedBaseBatches, --module A,B shared-base batch worker, intra-file parallel probe determinism & idempotence",
       runTemperParSharedE2E ops bin template scratch searchPathMutex lakeEnv),
     ("temper-cache-cli / module + decl content-addressed cache stamps, cold/cached speedup, byte-identity & 1-byte invalidation",
-      runTemperCacheCliE2E ops bin template scratch lakeEnv)]
+      runTemperCacheCliE2E ops bin template scratch lakeEnv),
+    ("counterexample-gen / pure CounterexampleGen covers ViolationTag.all and runs representative plans E2E",
+      runCounterexampleGenE2E ops bin template scratch lakeEnv)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
   let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs

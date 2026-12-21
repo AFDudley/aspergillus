@@ -32,6 +32,7 @@ import AspergillusV2.Temper.Hoist
 import AspergillusV2.Cli
 import AspergillusV2.Machine.Slice0
 import AspergillusV2.TestHarnessSpec
+import AspergillusV2.CounterexampleGen
 import AspergillusV2.ShellSupport
 
 /-!
