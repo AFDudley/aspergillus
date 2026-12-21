@@ -122,24 +122,28 @@ structure TemperSummary where
   dedupeTheoremClones   : FiniteCount
   stitchAbstractions    : FiniteCount
   cstCloneGroups        : FiniteCount
-  proofBloatHotspots    : FiniteCount
-  contractionCandidates : FiniteCount
-  protectedRoots        : FiniteCount
-  certVerdict           : CertVerdict
+  proofBloatHotspots      : FiniteCount
+  proofBloatHotspotsTotal : FiniteCount
+  contractionCandidates   : FiniteCount
+  protectedRoots          : FiniteCount
+  certVerdict             : CertVerdict
+  diagnostics             : List NonEmptyText
   deriving Repr
 
 namespace TemperSummary
 
 def empty (pkg : PackageName) : TemperSummary :=
-  { packageName           := pkg
-    dedupeDefClones       := FiniteCount.zero
-    dedupeTheoremClones   := FiniteCount.zero
-    stitchAbstractions    := FiniteCount.zero
-    cstCloneGroups        := FiniteCount.zero
-    proofBloatHotspots    := FiniteCount.zero
-    contractionCandidates := FiniteCount.zero
-    protectedRoots        := FiniteCount.zero
-    certVerdict           := .unchangedExact }
+  { packageName             := pkg
+    dedupeDefClones         := FiniteCount.zero
+    dedupeTheoremClones     := FiniteCount.zero
+    stitchAbstractions      := FiniteCount.zero
+    cstCloneGroups          := FiniteCount.zero
+    proofBloatHotspots      := FiniteCount.zero
+    proofBloatHotspotsTotal := FiniteCount.zero
+    contractionCandidates   := FiniteCount.zero
+    protectedRoots          := FiniteCount.zero
+    certVerdict             := .unchangedExact
+    diagnostics             := [] }
 
 end TemperSummary
 
@@ -657,15 +661,17 @@ private def sampleViolations : NonEmpty ViolationKind :=
   .singleton ⟨.sorryInDeclaration, NonEmptyText.ofLiteral "t", NonEmptyText.ofLiteral "d"⟩
 
 private def sampleTemperSummary : TemperSummary :=
-  { packageName           := .unnamed
-    dedupeDefClones       := FiniteCount.zero
-    dedupeTheoremClones   := FiniteCount.zero
-    stitchAbstractions    := FiniteCount.zero
-    cstCloneGroups        := FiniteCount.zero
-    proofBloatHotspots    := FiniteCount.zero
-    contractionCandidates := FiniteCount.zero
-    protectedRoots        := FiniteCount.zero
-    certVerdict           := .unchangedExact }
+  { packageName             := .unnamed
+    dedupeDefClones         := FiniteCount.zero
+    dedupeTheoremClones     := FiniteCount.zero
+    stitchAbstractions      := FiniteCount.zero
+    cstCloneGroups          := FiniteCount.zero
+    proofBloatHotspots      := FiniteCount.zero
+    proofBloatHotspotsTotal := FiniteCount.zero
+    contractionCandidates   := FiniteCount.zero
+    protectedRoots          := FiniteCount.zero
+    certVerdict             := .unchangedExact
+    diagnostics             := [] }
 
 private def sampleTemperFindings : NonEmpty TemperFinding :=
   .singleton ⟨.duplicateDef, NonEmptyText.ofLiteral "d", NonEmptyText.ofLiteral "dup"⟩

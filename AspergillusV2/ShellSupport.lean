@@ -51,6 +51,10 @@ def dedupList {α : Type} [BEq α] [Hashable α] (xs : List α) : List α :=
   (xs.foldl (init := (({} : Std.HashSet α), ([] : List α))) fun (seen, acc) x =>
     if seen.contains x then (seen, acc) else (seen.insert x, x :: acc)).2.reverse
 
+/-- Format a prefixed non-empty diagnostic string for shell surfaces. -/
+def mkDiag (prefixStr msg : String) : NonEmptyText :=
+  NonEmptyText.ofOr "diag" s!"{prefixStr}{msg}"
+
 def trimNonEmpty? (s : String) : Option String :=
   let t := s.trimAscii.toString
   if t.isEmpty then none else some t
@@ -516,36 +520,131 @@ private def matchesDeadPrivateName (deadPrivNames : Std.HashSet String) (curNs :
          fullStr == rawStr || fullStr.endsWith ("." ++ rawStr)
      | _ => false)
 
-/-- True iff `stx` contains a tactic that implicitly consumes local hypotheses (`omega`, `grind`,
-    `aesop`, `simp_all`, `assumption`, `contradiction`, `trivial`), making identifier-absence
-    insufficient to prove a `have`/`let` binding unused. -/
-private def usesImplicitHypTactic (stx : Lean.Syntax) : Bool :=
+/-- True iff `k` is a `simp` / `simp_all` / `dsimp` tactic node whose bracketed argument list can
+    be pruned item-by-item. -/
+def isSimpLikeTacticKind (k : Lean.SyntaxNodeKind) : Bool :=
+  k == `Lean.Parser.Tactic.simp ||
+  k == `Lean.Parser.Tactic.simpAll ||
+  k == `Lean.Parser.Tactic.dsimp
+
+/-- True iff `k` is an individual tactic step eligible for redundant-step deletion inside a
+    multi-step `tacticSeq1Indented` block. -/
+def isRemovableTacticStepKind (k : Lean.SyntaxNodeKind) : Bool :=
+  k == `Lean.Parser.Tactic.rwSeq ||
+  k == `Lean.Parser.Tactic.rewriteSeq ||
+  k == `Lean.Parser.Tactic.dsimp ||
+  k == `Lean.Parser.Tactic.tacticTry_ ||
+  k == `Lean.Parser.Tactic.skip
+
+/-- Build an exact (non-line-snapped) `SubtreeAnchor` for `[rawStart, rawEnd)` inside `src`. -/
+private def mkExactSpanAnchor? (src : SourceBytes) (kindLabel : String) (rawStart rawEnd : Nat) :
+    Option SubtreeAnchor :=
+  if hBounds : rawStart ≤ rawEnd ∧ rawEnd ≤ src.raw.size then
+    have hEndMax : rawEnd ≤ maxFileBytes := Nat.le_trans hBounds.2 src.valid
+    have hStartMax : rawStart ≤ maxFileBytes := Nat.le_trans hBounds.1 hEndMax
+    let span := ByteSpan.ofProof
+      (ByteOffset.ofProof rawStart hStartMax)
+      (ByteOffset.ofProof rawEnd hEndMax) hBounds.1
+    match NonEmptyText.parse kindLabel with
+    | .ok ne => some { nodeKind := ne, span := span }
+    | .error _ => none
+  else none
+
+/-- True iff `arg` is a comma separator atom inside a `sepBy` syntax node. -/
+private def isCommaAtom : Lean.Syntax → Bool
+  | .atom _ "," => true
+  | _           => false
+
+/-- True iff `arg` is a bracketed `simp` / `simp_all` / `dsimp` argument item. -/
+private def isSimpArgNode (arg : Lean.Syntax) : Bool :=
+  let k := arg.getKind
+  k == `Lean.Parser.Tactic.simpLemma ||
+  k == `Lean.Parser.Tactic.simpErase ||
+  k == `Lean.Parser.Tactic.simpStar
+
+/-- Extract comma-aware inline deletion anchors for every argument item inside a `sepBy` node
+    containing `simpLemma` / `simpErase` / `simpStar` children. -/
+private def harvestSimpSepListAnchors (src : SourceBytes) (args : Array Lean.Syntax) :
+    List SubtreeAnchor :=
+  let listArgs := args.toList
+  let indexed := listArgs.zipIdx
+  let hasSimpArg := listArgs.any isSimpArgNode
+  if !hasSimpArg then []
+  else
+    indexed.filterMap fun (item, idx) =>
+      if !isSimpArgNode item then none
+      else
+        match item.getPos?, item.getTailPos? with
+        | some p, some q =>
+          let nextPair? :=
+            match listArgs[idx + 1]? with
+            | some sep =>
+              if isCommaAtom sep then
+                match listArgs[idx + 2]? with
+                | some nxt =>
+                  match nxt.getPos? with
+                  | some np => some (p.byteIdx, np.byteIdx)
+                  | none    => (sep.getTailPos?).map fun stp => (p.byteIdx, stp.byteIdx)
+                | none => (sep.getTailPos?).map fun stp => (p.byteIdx, stp.byteIdx)
+              else none
+            | none => none
+          let prevPair? :=
+            if idx > 0 then
+              match listArgs[idx - 1]? with
+              | some sep =>
+                if isCommaAtom sep then
+                  (sep.getPos?).map fun sp => (sp.byteIdx, q.byteIdx)
+                else none
+              | none => none
+            else none
+          let (delStart, delEnd) :=
+            match nextPair? with
+            | some pr => pr
+            | none =>
+              match prevPair? with
+              | some pr => pr
+              | none    => (p.byteIdx, q.byteIdx)
+          if delStart < delEnd then
+            mkExactSpanAnchor? src "simpArg" delStart delEnd
+          else none
+        | _, _ => none
+
+/-- Walk a `simp` / `simp_all` / `dsimp` tactic's bracketed argument group (handling Lean's
+    `null` wrapper nodes around `"["`, `sepBy`, `"]"`) and emit comma-aware inline deletion
+    anchors for each argument item. -/
+private def collectSimpArgAnchors (src : SourceBytes) (stx : Lean.Syntax) : List SubtreeAnchor :=
   match stx with
-  | .node _ kind args =>
-    let hit :=
-      kind == `Lean.Parser.Tactic.omega ||
-      kind == `Lean.Parser.Tactic.grind ||
-      kind == `Lean.Parser.Tactic.simpAll ||
-      kind == `Lean.Parser.Tactic.assumption ||
-      kind == `Lean.Parser.Tactic.contradiction ||
-      kind == `Lean.Parser.Tactic.trivial ||
-      kind == `Aesop.Frontend.Parser.aesopTactic
-    hit || args.attach.any fun ⟨a, _⟩ => usesImplicitHypTactic a
-  | .atom _ s =>
-    s == "omega" || s == "grind" || s == "simp_all" || s == "aesop" ||
-      s == "assumption" || s == "contradiction"
-  | _ => false
+  | .node _ _ args =>
+    let direct := harvestSimpSepListAnchors src args
+    if !direct.isEmpty then direct
+    else
+      (args.attach.toList.map fun ⟨a, _⟩ => collectSimpArgAnchors src a).flatten
+  | _ => []
 termination_by sizeOf stx
 decreasing_by
   have := Array.sizeOf_lt_of_mem ‹_›
   simp_wf
   omega
 
-/-- Structurally collect only targeted `have`/`let` anchors inside `cmd`: those binding an
-    explicit identifier unused elsewhere in `cmd` (skipping commands that use implicit-hypothesis
-    tactics where deleting a live `have` would trigger expensive broken-proof elaboration). -/
+/-- Extract removable `simp` argument items inside a `simp` / `simp_all` / `dsimp` node,
+    strictly looking inside its optional `[ ... ]` bracketed section. -/
+private def collectSimpTacticArgAnchors (src : SourceBytes) (args : Array Lean.Syntax) :
+    List SubtreeAnchor :=
+  args.toList.foldl (init := []) fun acc a =>
+    match a with
+    | .node _ _ subArgs =>
+      let hasBracket := subArgs.any fun x => match x with | .atom _ "[" => true | _ => false
+      if hasBracket then acc ++ collectSimpArgAnchors src a else acc
+    | _ => acc
+
+/-- Structurally collect targeted contraction anchors inside `cmd`:
+    1. Explicit `have`/`let` bindings whose identifier is unused elsewhere in `cmd` (even when
+       `cmd` uses implicit-hyp tactics — single-command elaboration verifies soundness!).
+    2. Individual `simp` / `simp_all` / `dsimp` argument items inside `[...]`.
+    3. Redundant tactic steps (`rw`, `rewrite`, `dsimp`, `try`, `skip`) inside multi-step
+       `tacticSeq1Indented` sequences (`≥ 2` steps). -/
 def collectTargetedNestedAnchors (src : SourceBytes) (cmd : Lean.Syntax)
-    (_modifiedSpans : List ByteSpan) (stx : Lean.Syntax) : List SubtreeAnchor :=
+    (stx : Lean.Syntax) : List SubtreeAnchor :=
   match stx with
   | .node _ kind args =>
     let here :=
@@ -557,9 +656,23 @@ def collectTargetedNestedAnchors (src : SourceBytes) (cmd : Lean.Syntax)
             if !identOccursOutsideSpan cmd p.byteIdx q.byteIdx bn then [anc] else []
           | none => []
         | _, _, _ => []
+      else if isSimpLikeTacticKind kind then
+        collectSimpTacticArgAnchors src args
+      else if kind == `Lean.Parser.Tactic.tacticSeq1Indented then
+        match args[0]? with
+        | some (Lean.Syntax.node _ _ items) =>
+          let stepCount := (items.toList.filter fun it =>
+            match it with | .missing => false | .atom _ _ => false | _ => true).length
+          if stepCount ≥ 2 then
+            items.toList.filterMap fun it =>
+              if isRemovableTacticStepKind it.getKind then
+                mkAnchor? src it.getKind it
+              else none
+          else []
+        | _ => []
       else []
     let children := (args.attach.toList.map fun ⟨a, _⟩ =>
-      collectTargetedNestedAnchors src cmd _modifiedSpans a).flatten
+      collectTargetedNestedAnchors src cmd a).flatten
     here ++ children
   | _ => []
 termination_by sizeOf stx
@@ -568,21 +681,35 @@ decreasing_by
   simp_wf
   omega
 
-/-- Collect orphaned explicit `have`/`let` anchors inside a single parsed command `cmd`,
-    skipping commands that invoke implicit-hypothesis tactics (`omega`, `grind`, `simp_all`,
-    `aesop`, `assumption`, `contradiction`, `trivial`). -/
+/-- Fast zero-parse substring check indicating whether a Lean command or file may contain
+    targeted nested contraction candidates (`have`, `let`, `simp`, `dsimp`, `rw`, `rewrite`,
+    `try`, `skip`). -/
+def hasPotentialNestedContractionSource (s : String) : Bool :=
+  (s.splitOn "have ").length > 1 ||
+  (s.splitOn "let ").length > 1 ||
+  (s.splitOn "simp").length > 1 ||
+  (s.splitOn "dsimp").length > 1 ||
+  (s.splitOn "rw ").length > 1 ||
+  (s.splitOn "rw[").length > 1 ||
+  (s.splitOn "rewrite ").length > 1 ||
+  (s.splitOn "try ").length > 1 ||
+  (s.splitOn "skip").length > 1
+
+/-- Collect targeted nested contraction anchors inside a single parsed command `cmd`
+    (explicitly unused `have`/`let`, `simp`/`simp_all`/`dsimp` lemma arguments, and removable
+    tactic steps inside multi-step `tacticSeq1Indented` blocks — verified strictly by
+    single-command elaboration, with zero blanket skip on implicit-hyp tactics). -/
 def harvestOrphanedHaveLetAnchorsInCmd (src : SourceBytes) (cmd : Lean.Syntax) :
     List SubtreeAnchor :=
-  if usesImplicitHypTactic cmd then []
-  else dedupAnchorsBySpan (collectTargetedNestedAnchors src cmd [] cmd)
+  dedupAnchorsBySpan (collectTargetedNestedAnchors src cmd cmd)
 
-/-- Harvest strictly shrinking deletion `SpanEdit`s ONLY for orphaned explicit `have`/`let`
-    bindings inside a single parsed command (zero parsing, zero elaboration). -/
+/-- Harvest strictly shrinking deletion `SpanEdit`s for targeted nested contraction candidates
+    inside a single parsed command (zero parsing, zero elaboration). -/
 def harvestHaveLetEditsInCmd (cmdSrc : SourceBytes) (cmd : Lean.Syntax) : List SpanEdit :=
   match String.fromUTF8? cmdSrc.raw with
   | none => []
   | some s =>
-    if (s.splitOn "have ").length ≤ 1 && (s.splitOn "let ").length ≤ 1 then []
+    if !hasPotentialNestedContractionSource s then []
     else
       let anchors := harvestOrphanedHaveLetAnchorsInCmd cmdSrc cmd
       let edits := anchors.filterMap fun anchor =>
@@ -626,7 +753,7 @@ def mkCmdReplacePatch? (totalBytes lineStart rawEnd : Nat) (fileValid : totalByt
     Live public declarations and referenced private declarations are NEVER harvested. -/
 def harvestTargetedAnchorsPure (env : Lean.Environment) (inputCtx : Lean.Parser.InputContext)
     (src : SourceBytes) (initSt : Lean.Parser.ModuleParserState)
-    (deadPrivateNames : Std.HashSet String) (modifiedSpans : List ByteSpan)
+    (deadPrivateNames : Std.HashSet String)
     (includeNested : Bool := true) :
     List SubtreeAnchor :=
   let pmctx : Lean.Parser.ParserModuleContext := { env := env, options := {} }
@@ -666,8 +793,8 @@ def harvestTargetedAnchorsPure (env : Lean.Environment) (inputCtx : Lean.Parser.
                 | none => []
               else []
             let nested :=
-              if !includeNested || usesImplicitHypTactic cmd then []
-              else collectTargetedNestedAnchors src cmd modifiedSpans cmd
+              if !includeNested then []
+              else collectTargetedNestedAnchors src cmd cmd
             top ++ nested
         let acc' := harvested.reverse ++ acc
         if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
@@ -1074,10 +1201,13 @@ private def exprHasUnusedProofLet : Lean.Expr → Bool
     exprHasUnusedProofLet inner
   | _ => false
 
-/-- True iff `nm` is an extractable non-auxiliary, non-recursor, non-constructor theorem or
-    equational lemma suitable for `simp only [...]`. -/
-private def isExtractableSubproofLemma (env : Lean.Environment) (nm : Lean.Name) : Bool :=
-  if nm.isInternal || nm.hasMacroScopes then false
+/-- Return the surface-usable lemma name if `nm` is an extractable non-auxiliary theorem,
+    non-auxiliary definition/projection unfolding equation, or constructor suitable for
+    `simp only [...]` (skipping internal kernel/recursor/compiler auxes and `private` names
+    from other modules). -/
+private def extractableSubproofLemmaName? (env : Lean.Environment) (nm : Lean.Name) :
+    Option Lean.Name :=
+  if nm.hasMacroScopes then none
   else if nm == ``Eq.refl || nm == ``Eq.symm || nm == ``Eq.trans ||
           nm == ``Eq.ndrec || nm == ``Eq.rec || nm == ``Eq.subst ||
           nm == ``Eq.mp || nm == ``Eq.mpr ||
@@ -1085,22 +1215,43 @@ private def isExtractableSubproofLemma (env : Lean.Environment) (nm : Lean.Name)
           nm == ``propext || nm == ``funext || nm == ``id ||
           nm == ``Iff.intro || nm == ``Iff.mp || nm == ``Iff.mpr ||
           nm == ``of_eq_true || nm == ``eq_true || nm == ``eq_false ||
-          nm == ``of_decide_eq_true || nm == ``eq_self then false
+          nm == ``of_decide_eq_true || nm == ``eq_self then none
   else
-    match env.find? nm with
-    | some (.thmInfo _) =>
-      !Lean.isAuxRecursor env nm &&
-      !Lean.isNoConfusion env nm &&
-      !env.isProjectionFn nm &&
-      !AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm
-    | _ => false
+    let surface? : Option Lean.Name :=
+      if Lean.isPrivateName nm then
+        match env.getModuleIdxFor? nm with
+        | some _ => none
+        | none =>
+          let u := AspergillusV2.KernelEnv.userName nm
+          if u.isInternal || u.hasMacroScopes then none else some u
+      else if nm.isInternal then none
+      else some nm
+    match surface? with
+    | none => none
+    | some surf =>
+      match env.find? nm with
+      | some (.thmInfo _) | some (.defnInfo _) =>
+        if !Lean.isAuxRecursor env nm &&
+           !Lean.isNoConfusion env nm &&
+           !AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm then
+          some surf
+        else none
+      | some (.ctorInfo _) =>
+        if !Lean.isNoConfusion env nm &&
+           !AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm then
+          some surf
+        else none
+      | _ => none
 
-/-- Extract deduplicated, deterministically sorted (capped at 16) theorem/equational constants
-    referenced inside a single subgoal's assigned proof expression. -/
+/-- Extract deduplicated, deterministically sorted (capped at 16) theorem, definition unfolding,
+    projection, and constructor constants referenced inside a single subgoal's assigned proof
+    expression. -/
 private def extractSubproofUsedLemmas (env : Lean.Environment) (subproofExpr : Lean.Expr) :
     List NonEmptyText :=
   let names := subproofExpr.getUsedConstantsAsSet.foldl (init := ([] : List String)) fun acc nm =>
-    if isExtractableSubproofLemma env nm then nm.toString :: acc else acc
+    match extractableSubproofLemmaName? env nm with
+    | some surf => surf.toString :: acc
+    | none      => acc
   let deduped := dedupList names
   let sorted := (deduped.mergeSort (· ≤ ·)).take 16
   sorted.filterMap fun s =>

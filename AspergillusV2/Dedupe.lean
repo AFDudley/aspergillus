@@ -180,7 +180,8 @@ structure DedupeReport where
   exactTheoremClones : List ExactTheoremCloneGroup
   nearMissClusters   : List MdlCluster
   stitchAbstractions : List StitchAbstraction
-  proofBloatHotspots : List ProofBloatHotspot
+  proofBloatHotspots      : List ProofBloatHotspot
+  proofBloatHotspotsTotal : FiniteCount
   deriving Repr
 
 instance : BEq DedupeReport := ⟨fun a b =>
@@ -190,7 +191,8 @@ instance : BEq DedupeReport := ⟨fun a b =>
   a.exactTheoremClones == b.exactTheoremClones &&
   a.nearMissClusters == b.nearMissClusters &&
   a.stitchAbstractions == b.stitchAbstractions &&
-  a.proofBloatHotspots == b.proofBloatHotspots⟩
+  a.proofBloatHotspots == b.proofBloatHotspots &&
+  a.proofBloatHotspotsTotal == b.proofBloatHotspotsTotal⟩
 
 /-! ### Section 2: Internal Closed Enums & Hashing Helpers (Zero Raw Primitives) -/
 
@@ -1890,7 +1892,8 @@ def analyzeDedupe
     exactTheoremClones := thmGroups
     nearMissClusters   := auReport.clusters
     stitchAbstractions := stitchReport.abstractions
-    proofBloatHotspots := hotspots }
+    proofBloatHotspots      := hotspots
+    proofBloatHotspotsTotal := FiniteCount.saturate bloatList.length }
 
 private def renderCloneMembers (ms : List CloneMember) : String :=
   ", ".intercalate (ms.map fun m => s!"{m.moduleName.raw}.{m.declName.raw}")

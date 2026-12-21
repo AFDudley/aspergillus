@@ -98,6 +98,57 @@ def allPublicDeclsPreserved (baselineConsts candConsts : Std.HashMap Lean.Name L
       | none => false
       | some cci => alphaEqExpr ci.type cci.type
 
+/-- Check that every public declaration AND every explicitly protected declaration (even if
+    `private`) preserves its exact α-equal type. -/
+def allPublicAndProtectedPreserved (protectedNames : Std.HashSet String)
+    (baselineConsts candConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : Bool :=
+  if !allPublicDeclsPreserved baselineConsts candConsts then false
+  else if protectedNames.isEmpty then true
+  else
+    baselineConsts.fold (init := true) fun ok nm ci =>
+      if !ok then false
+      else if protectedNames.contains (AspergillusV2.KernelEnv.userName nm).toString ||
+              protectedNames.contains nm.toString then
+        match candConsts[nm]? with
+        | none => false
+        | some cci => alphaEqExpr ci.type cci.type
+      else true
+
+/-- True iff a command introduces any non-theorem declaration whose name is in
+    `protectedDefNames` (such definitions/inductives must never be altered because
+    `Certificate` checks α-identity of their values). -/
+def cmdTouchesProtectedDef (protectedDefNames : Std.HashSet String)
+    (origConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : Bool :=
+  !protectedDefNames.isEmpty &&
+  origConsts.toList.any fun (nm, ci) =>
+    match ci with
+    | .thmInfo _ => false
+    | _ =>
+      protectedDefNames.contains (AspergillusV2.KernelEnv.userName nm).toString ||
+      protectedDefNames.contains nm.toString
+
+/-- Partition protected declarations into:
+    - `closureNames`: all protected members (including theorems), kept for `Bundle` / dead-private
+      protection and type/axiom preservation.
+    - `defNames`: non-theorem declarations (`defnInfo`, `inductInfo`, `opaqueInfo`, etc.) whose
+      values must remain α-identical in `Certificate.verifyProtectedClosure` (NEVER shrunk).
+      Protected theorems are excluded from `defNames` so `ShrinkProof` can shrink their proof
+      bodies while preserving their types and `afterAxioms ⊆ beforeAxioms`. -/
+def splitProtectedDefNames (env : Lean.Environment)
+    (membersAndCone : List Lean.Name) (extStructs : List Lean.Name) :
+    List Lean.Name × Std.HashSet String :=
+  let allNames := (membersAndCone.map AspergillusV2.KernelEnv.userName) ++ extStructs
+  let nonThmDefs : Std.HashSet String :=
+    let base := membersAndCone.foldl (init := ({} : Std.HashSet String)) fun s nm =>
+      match env.find? nm with
+      | some (.thmInfo _) => s
+      | some _            =>
+        (s.insert nm.toString).insert (AspergillusV2.KernelEnv.userName nm).toString
+      | none              =>
+        (s.insert nm.toString).insert (AspergillusV2.KernelEnv.userName nm).toString
+    extStructs.foldl (init := base) fun s nm => s.insert nm.toString
+  (allNames, nonThmDefs)
+
 def parseSpanPatch (span : ByteSpan) (replacementText : String) :
     Except String RawSpanPatch := do
   let bytes ← SourceBytes.parse replacementText.toUTF8

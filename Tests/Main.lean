@@ -4574,18 +4574,34 @@ private def runTemperBundleShrinkE2E (ops : HarnessOps)
     if !shrinkIdemp.accepted.isEmpty || shrinkIdemp.afterSource.raw != shrinkRep1.afterSource.raw then
       return .error s!"ShrinkProof not idempotent: accepted={shrinkIdemp.accepted.length}, bytesChanged={shrinkIdemp.afterSource.raw != shrinkRep1.afterSource.raw}"
 
-    -- 7. ShrinkGate negative controls:
+    -- 7. ShrinkGate checks (bounded non-explosion DAG gate + heartbeat + axioms):
     let baseM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
       { cstNodes := mkFc 40, dagNodes := mkFc 20, heartbeats := mkFc 1000, axioms := .standardOnly }
-    -- (a) Proof-DAG explosion rejected.
-    let dagBadM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
+    -- (a) ≥50% CST shrink (40 -> 10) with ≤25% DAG overhead (20 -> 21, +5%) is ACCEPTED.
+    let dagSmallOverheadM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
       { cstNodes := mkFc 10, dagNodes := mkFc 21, heartbeats := mkFc 900, axioms := .standardOnly }
-    match AspergillusV2.Temper.ShrinkProof.evaluateShrinkGate baseM dagBadM with
+    match AspergillusV2.Temper.ShrinkProof.evaluateShrinkGate baseM dagSmallOverheadM with
+    | .accepted => pure ()
+    | .rejected rs =>
+      return .error s!"ShrinkGate wrongly rejected ≥50% CST shrink with +5% DAG overhead: {repr rs}"
+    -- (a2) >25% DAG explosion (20 -> 26, +30%) is REJECTED even with 75% CST shrink.
+    let dagBadOver25M : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
+      { cstNodes := mkFc 10, dagNodes := mkFc 26, heartbeats := mkFc 900, axioms := .standardOnly }
+    match AspergillusV2.Temper.ShrinkProof.evaluateShrinkGate baseM dagBadOver25M with
     | .rejected rs =>
       if !rs.contains .dagExploded then
-        return .error s!"expected .dagExploded, got {repr rs}"
+        return .error s!"expected .dagExploded for +30% DAG growth, got {repr rs}"
     | .accepted =>
-      return .error "ShrinkGate wrongly accepted proof-DAG explosion"
+      return .error "ShrinkGate wrongly accepted >25% proof-DAG explosion"
+    -- (a3) <50% CST shrink (40 -> 30) with DAG growth (20 -> 21) is REJECTED.
+    let dagBadLowCstM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
+      { cstNodes := mkFc 30, dagNodes := mkFc 21, heartbeats := mkFc 900, axioms := .standardOnly }
+    match AspergillusV2.Temper.ShrinkProof.evaluateShrinkGate baseM dagBadLowCstM with
+    | .rejected rs =>
+      if !rs.contains .dagExploded then
+        return .error s!"expected .dagExploded for <50% CST shrink with DAG growth, got {repr rs}"
+    | .accepted =>
+      return .error "ShrinkGate wrongly accepted DAG growth without ≥50% CST shrink"
     -- (b) Heartbeat ceiling (> 1.10x) rejected.
     let hbBadM : AspergillusV2.Temper.ShrinkProof.ProofMetrics :=
       { cstNodes := mkFc 10, dagNodes := mkFc 15, heartbeats := mkFc 1101, axioms := .standardOnly }
@@ -4697,7 +4713,90 @@ private def runTemperBundleShrinkE2E (ops : HarnessOps)
       { groundRoot with goalClass := { groundRoot.goalClass with aesop := .aesopImported } }
     let aesopImportedPlan := AspergillusV2.Temper.ShrinkProof.ShrinkTactic.planGoalTactics aesopImportedRoot 60
     if !aesopImportedPlan.contains .aesopTac then
-      return .error s!"expected .aesopTac included when Aesop is imported and cmdCstNodes ≤ 200, got {repr aesopImportedPlan}"
+      return .error s!"expected .aesopTac included when Aesop is imported, got {repr aesopImportedPlan}"
+    -- Large CST proofs (> 200 nodes) still receive `.grindTac` / `.aesopTac` on branch/goal roots.
+    let largeAesopPlan := AspergillusV2.Temper.ShrinkProof.ShrinkTactic.planGoalTactics aesopImportedRoot 500
+    if !largeAesopPlan.contains .grindTac || !largeAesopPlan.contains .aesopTac then
+      return .error s!"expected grind/aesop on large root (cmdCstNodes=500), got {repr largeAesopPlan}"
+
+    -- 8b. RCA Item 4 & 5 E2E checks:
+    -- (i) Protected theorem proof body shrinks while preserving statement & `afterAxioms ⊆ beforeAxioms`,
+    --     passing `Certificate.verifyProtectedClosure` (`unchangedExact`).
+    let protSrcStr :=
+      "def protectedHelperVal (x : Nat) : Nat := x + 0\n" ++
+      "theorem protectedShrinkThm (a b : Nat) : (a + 0) + b = b + a := by\n" ++
+      "  have h1 : a + 0 = a := Nat.add_zero a\n" ++
+      "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
+      "  rw [h1]\n" ++
+      "  exact h2\n"
+    let protBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse protSrcStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let protElabPre ← AspergillusV2Shell.TemperOps.elaborateCandidate env "ProtShrink.lean" protBytes
+    if !protElabPre.isAccepted then
+      return .error s!"ProtShrink.lean baseline failed: {repr protElabPre.errors}"
+    let protNames : Std.HashSet String :=
+      (({} : Std.HashSet String).insert "protectedShrinkThm").insert "protectedHelperVal"
+    let protDefNames : Std.HashSet String :=
+      ({} : Std.HashSet String).insert "protectedHelperVal"
+    let protRep ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPassWithEnv env "ProtShrink.lean"
+          protBytes 200000 true protNames {} true 1 none protDefNames with
+      | .ok (r, _) => pure r
+      | .error e => return .error s!"protected theorem ShrinkProof failed: {e}"
+    let some protAfterStr := String.fromUTF8? protRep.afterSource.raw
+      | return .error "ProtShrink output is not valid UTF-8"
+    if hasSub protAfterStr "have h1 : a + 0 = a" then
+      return .error s!"expected protected theorem proof body to shrink, got:\n{protAfterStr}"
+    let protElabPost ← AspergillusV2Shell.TemperOps.elaborateCandidate env "ProtShrink.lean" protRep.afterSource
+    if !protElabPost.isAccepted then
+      return .error s!"ProtShrink.lean post-shrink failed: {repr protElabPost.errors}"
+    let protRoot : AspergillusV2.Certificate.ProtectedRoot :=
+      { name := `protectedShrinkThm, reason := .specModule }
+    let protClosure := AspergillusV2.Certificate.computeProtectedClosure protElabPre.postEnv [protRoot]
+    match AspergillusV2.Certificate.verifyProtectedClosure protElabPre.postEnv protElabPost.postEnv protClosure with
+    | .unchangedExact => pure ()
+    | other =>
+      return .error s!"expected Certificate .unchangedExact for shrunk protected theorem, got {repr other}"
+
+    -- (ii) Expanded `ContractionOps` prunes unused `simp only [a, unused, b]` argument even in a
+    --      command using `omega` (zero blanket implicit-hyp skip!).
+    let simpArgSrc :=
+      "theorem simpOnlyUnused (n : Nat) : (n + 0) ≤ n + 1 := by\n" ++
+      "  simp only [Nat.add_zero, Nat.mul_one]\n" ++
+      "  omega\n"
+    let simpArgBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse simpArgSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let simpArgRep ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass env "SimpArg.lean" simpArgBytes with
+      | .ok r => pure r
+      | .error e => return .error s!"SimpArg.lean ShrinkProof failed: {e}"
+    let some simpArgAfter := String.fromUTF8? simpArgRep.afterSource.raw
+      | return .error "SimpArg output is not valid UTF-8"
+    if hasSub simpArgAfter "Nat.mul_one" then
+      return .error s!"expected ContractionOps to prune unused Nat.mul_one from simp only, got:\n{simpArgAfter}"
+
+    -- (iii) `simp_all` shrinks a multi-step proof via `Meta.simpAll`.
+    let simpAllSrc :=
+      "theorem simpAllTarget (p q : Prop) (hp : p) (hq : p → q) : q := by\n" ++
+      "  have h1 : p := hp\n" ++
+      "  have h2 : q := hq h1\n" ++
+      "  exact h2\n"
+    let simpAllBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse simpAllSrc.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let simpAllRep ←
+      match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPass env "SimpAll.lean" simpAllBytes with
+      | .ok r => pure r
+      | .error e => return .error s!"SimpAll.lean ShrinkProof failed: {e}"
+    let some simpAllAfter := String.fromUTF8? simpAllRep.afterSource.raw
+      | return .error "SimpAll output is not valid UTF-8"
+    if !hasSub simpAllAfter "simp_all" then
+      return .error s!"expected simp_all to shrink simpAllTarget via Meta.simpAll, got:\n{simpAllAfter}"
 
     -- 9. Outer fixpoint termination driver (`INV-TEMP-07`).
     let initRank : AspergillusV2.Temper.ShrinkProof.TemperFixpointRank :=
@@ -5878,17 +5977,34 @@ private def runTemperCacheKeyE2E (scratch : System.FilePath) : IO (Except String
     if d56.raw != exp56 then
       return .error s!"sha256(56-byte NIST vector) mismatch: got {d56.raw}, expected {exp56}"
 
-    -- 2. Self binary digest succeeds and is deterministic (plus cached IO.Ref variant).
+    -- 2. Self binary digest succeeds, is fast (< 1s), and is deterministic (plus cached IO.Ref variant).
+    let binT0 ← IO.monoMsNow
     let binDig1 ←
       match ← AspergillusV2Shell.TemperCacheOps.computeSelfBinaryDigest with
       | .ok d => pure d
       | .error e => return .error s!"computeSelfBinaryDigest (1) failed: {e}"
+    let binT1 ← IO.monoMsNow
+    if binT1 - binT0 ≥ 1000 then
+      return .error s!"computeSelfBinaryDigest took {binT1 - binT0}ms (expected < 1000ms)"
     let binDig2 ←
       match ← AspergillusV2Shell.TemperCacheOps.computeSelfBinaryDigest with
       | .ok d => pure d
       | .error e => return .error s!"computeSelfBinaryDigest (2) failed: {e}"
     if binDig1 != binDig2 then
       return .error s!"computeSelfBinaryDigest non-deterministic: {binDig1.raw} vs {binDig2.raw}"
+    -- Verify sysroot `.olean`s (`Init`, `Lean`) are skipped cleanly and fast (< 1s).
+    let sysDir := oleanDir / "lib" / "lean"
+    IO.FS.createDirAll sysDir
+    IO.FS.writeBinFile (sysDir / "Init.olean") "fake-sysroot-init".toUTF8
+    IO.FS.writeBinFile (sysDir / "Lean.olean") "fake-sysroot-lean".toUTF8
+    let sysT0 ← IO.monoMsNow
+    let sysDeps ← AspergillusV2Shell.TemperCacheOps.computeImportsOleanDigests [sysDir]
+      #[{ module := `Init }, { module := `Lean }]
+    let sysT1 ← IO.monoMsNow
+    if !sysDeps.isEmpty then
+      return .error s!"expected sysroot .olean modules (Init, Lean) to be skipped, got {repr sysDeps}"
+    if sysT1 - sysT0 ≥ 1000 then
+      return .error s!"sysroot .olean check took {sysT1 - sysT0}ms (expected < 1000ms)"
     let ref ← IO.mkRef (none : Option ContentDigest)
     let binDigC1 ←
       match ← AspergillusV2Shell.TemperCacheOps.computeSelfBinaryDigestCached ref with

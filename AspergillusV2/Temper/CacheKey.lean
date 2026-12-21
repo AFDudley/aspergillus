@@ -556,6 +556,15 @@ def computeModuleEnvDigest (binDigest tcDigest glossaryDigest : ContentDigest)
 /-- Subdirectory under Lake's decoded `buildDir` holding temper cache stamps. -/
 def temperCacheSubdirName : String := "aspergillus-temper-cache"
 
+/-- Format tag for the fast `aspergillus` binary identity tuple digest. -/
+def selfBinaryDigestFormatVersion : String := "aspergillus-bin-id-v1"
+
+/-- True iff `nm` belongs to a Lean sysroot library (`Init`, `Std`, `Lean`, `Lake`), already
+    uniquely determined by `leanToolchainDigest`. -/
+def isSysrootModuleName (nm : Lean.Name) : Bool :=
+  let r := nm.getRoot
+  r == `Init || r == `Std || r == `Lean || r == `Lake
+
 /-- Stamp filename for a module-level cache key. -/
 def moduleStampFileName (key : ContentDigest) : String :=
   s!"mod-{key.raw}.stamp"

@@ -40,14 +40,19 @@ def hashFileBytes (p : System.FilePath) : IO (Except String ContentDigest) := do
     catch e =>
       return .error s!"failed reading file bytes from {p}: {e}"
 
-/-- Hash the currently executing `aspergillus` binary (`IO.appPath`). -/
+/-- Compute a fast deterministic identity digest of the currently executing `aspergillus` binary
+    (`IO.appPath`) from `(formatVersion, canonicalPath, byteSize, modified.sec, modified.nsec)`
+    without reading or SHA-256-hashing a 200+ MB executable on every parent and worker process. -/
 def computeSelfBinaryDigest : IO (Except String ContentDigest) := do
   try
     let appPath ← IO.appPath
     let canon ← IO.FS.realPath appPath
-    hashFileBytes canon
+    let md ← canon.metadata
+    let tuple :=
+      s!"{selfBinaryDigestFormatVersion}\x00{canon}\x00{md.byteSize}\x00{md.modified.sec}\x00{md.modified.nsec}"
+    return .ok (sha256 tuple.toUTF8)
   catch e =>
-    return .error s!"failed resolving IO.appPath for self binary digest: {e}"
+    return .error s!"failed resolving IO.appPath metadata for self binary digest: {e}"
 
 /-- Hash the currently executing `aspergillus` binary at most once per process `IO.Ref`. -/
 def computeSelfBinaryDigestCached (cacheRef : IO.Ref (Option ContentDigest)) :
@@ -64,19 +69,48 @@ def computeSelfBinaryDigestCached (cacheRef : IO.Ref (Option ContentDigest)) :
 def computeLeanToolchainDigest (repoRoot : System.FilePath) : IO (Except String ContentDigest) :=
   hashFileBytes (repoRoot / "lean-toolchain")
 
-/-- Hash each imported module's `.olean` file resolved from `searchPath` (zero mutation of global
-    `Lean.searchPathRef`), returning deterministically sorted `DepDigestEntry` records. -/
+private def isSysrootOleanPath (modName : Lean.Name) (oleanPath : System.FilePath) : IO Bool := do
+  if !isSysrootModuleName modName then
+    return false
+  let pStr := oleanPath.toString
+  if (pStr.splitOn ".lake/build").length > 1 then
+    return false
+  if let some sr ← IO.getEnv "LEAN_SYSROOT" then
+    if pStr.startsWith sr then
+      return true
+  return (pStr.splitOn "/lib/lean/").length > 1
+
+/-- Hash one non-sysroot imported module's Lake `.trace` file (when present) or its `.olean`
+    file bytes directly. Returns `none` for sysroot `.olean`s already pinned by
+    `leanToolchainDigest`. -/
+private def hashImportArtifact (modName : Lean.Name) (oleanPath : System.FilePath) :
+    IO (Option (String × ContentDigest)) := do
+  if ← isSysrootOleanPath modName oleanPath then
+    return none
+  let tracePath := oleanPath.withExtension "trace"
+  let targetPath ←
+    match ← probePath tracePath with
+    | .ok .regularFile | .ok .symlink => pure tracePath
+    | _ => pure oleanPath
+  match ← hashFileBytes targetPath with
+  | .ok dig => return some (targetPath.toString, dig)
+  | .error _ => return none
+
+/-- Hash each non-sysroot imported module's `.trace` (preferred) or `.olean` file resolved from
+    `searchPath` (zero mutation of global `Lean.searchPathRef`), skipping sysroot `.olean`s
+    (`Init`, `Std`, `Lean`, `Lake`) already pinned by `leanToolchainDigest`, and returning
+    deterministically sorted `DepDigestEntry` records. -/
 def computeImportsOleanDigests (searchPath : Lean.SearchPath) (imports : Array Lean.Import) :
     IO (List DepDigestEntry) := do
   let mut entries : List DepDigestEntry := []
   for imp in imports do
     if let .ok modNe := NonEmptyText.parse imp.module.toString then
       if let some oleanPath ← searchPath.findModuleWithExt "olean" imp.module then
-        if let .ok dig ← hashFileBytes oleanPath then
+        if let some (_, dig) ← hashImportArtifact imp.module oleanPath then
           entries := { moduleName := modNe, oleanDigest := dig } :: entries
   return sortDepDigests entries
 
-/-- Same as `computeImportsOleanDigests`, memoizing each `.olean` file's SHA-256 digest in
+/-- Same as `computeImportsOleanDigests`, memoizing each hashed artifact's SHA-256 digest in
     `memoRef` for the duration of a single phase (never reuse across a `lake build`). -/
 def computeImportsOleanDigestsMemo (memoRef : IO.Ref (Std.HashMap String ContentDigest))
     (searchPath : Lean.SearchPath) (imports : Array Lean.Import) :
@@ -85,13 +119,20 @@ def computeImportsOleanDigestsMemo (memoRef : IO.Ref (Std.HashMap String Content
   for imp in imports do
     if let .ok modNe := NonEmptyText.parse imp.module.toString then
       if let some oleanPath ← searchPath.findModuleWithExt "olean" imp.module then
-        let key := oleanPath.toString
+        if ← isSysrootOleanPath imp.module oleanPath then
+          continue
+        let tracePath := oleanPath.withExtension "trace"
+        let targetPath ←
+          match ← probePath tracePath with
+          | .ok .regularFile | .ok .symlink => pure tracePath
+          | _ => pure oleanPath
+        let key := targetPath.toString
         let memo ← memoRef.get
         match memo[key]? with
         | some dig =>
           entries := { moduleName := modNe, oleanDigest := dig } :: entries
         | none =>
-          if let .ok dig ← hashFileBytes oleanPath then
+          if let .ok dig ← hashFileBytes targetPath then
             memoRef.set (memo.insert key dig)
             entries := { moduleName := modNe, oleanDigest := dig } :: entries
   return sortDepDigests entries

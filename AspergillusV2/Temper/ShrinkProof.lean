@@ -10,14 +10,15 @@ import AspergillusV2.ShellSupport
   - Correct-by-construction tactic planner (`planGoalTactics`) derived strictly from each closed
     single-goal `TacticSnapshot.goalClass` (`ReflexiveHeadClass`, `GoalGroundness`,
     `ArithPresence`, `TacticSpanRole`, `UnusedLetState`, `subproofUsedLemmas`) and command CST size:
-    `rfl`, `decide`, `simp only [<subproof-used-lemmas>]`, `simp`, `omega`, `grind`, `aesop`.
+    `rfl`, `decide`, `simp only [<subproof-used-lemmas>]`, `simp`, `simp_all`, `omega`, `grind`, `aesop`.
   - Witnessed goal/branch selection (`selectWitnessedGoalSpans`) restricting candidates strictly
     to closed, metavariable-contained `goalRoot`/`branchRoot` spans carrying a structural
     `ShrinkTargetWitness` (zero string-scraping heuristics, zero `nestedStep` probing).
   - Strict structural acceptance gate (`ShrinkGateHolds` / `evaluateShrinkGate`):
     1. Standard axioms only (refuses `sorryAx`, `Lean.ofReduceBool`, custom axioms).
     2. Strictly fewer CST syntax nodes (`afterCstNodes < beforeCstNodes`).
-    3. Non-increasing `DedupeIR` proof-DAG nodes (`afterDagNodes ≤ beforeDagNodes`).
+    3. Bounded non-explosion `DedupeIR` proof-DAG gate:
+       `afterDagNodes ≤ beforeDagNodes ∨ (afterCstNodes * 2 ≤ beforeCstNodes ∧ afterDagNodes * 100 ≤ beforeDagNodes * 125)`.
     4. Deterministic heartbeat ceiling (`afterHeartbeats * 100 ≤ beforeHeartbeats * 110`).
   - Pure outer fixpoint termination (`INV-TEMP-07`) over the well-founded lexicographic rank
     `(openFindingsAndClusters, totalCstNodes, totalSourceBytes)` with zero fuel and zero `partial`.
@@ -43,6 +44,7 @@ inductive ShrinkTactic where
   | decideTac
   | simpOnlyTac (usedLemmas : List NonEmptyText)
   | simpTac
+  | simpAllTac
   | omegaTac
   | grindTac
   | aesopTac
@@ -56,9 +58,10 @@ def costRank : ShrinkTactic → Nat
   | .decideTac     => 1
   | .simpOnlyTac _ => 2
   | .simpTac       => 3
-  | .omegaTac      => 4
-  | .grindTac      => 5
-  | .aesopTac      => 6
+  | .simpAllTac    => 4
+  | .omegaTac      => 5
+  | .grindTac      => 6
+  | .aesopTac      => 7
 
 /-- Render the exact surface tactic syntax for in-process candidate probing. -/
 def render : ShrinkTactic → NonEmptyText
@@ -68,6 +71,7 @@ def render : ShrinkTactic → NonEmptyText
     let body := String.intercalate ", " (ls.map (·.raw))
     NonEmptyText.ofOr "simp only []" s!"simp only [{body}]"
   | .simpTac       => NonEmptyText.ofLiteral "simp"
+  | .simpAllTac    => NonEmptyText.ofLiteral "simp_all"
   | .omegaTac      => NonEmptyText.ofLiteral "omega"
   | .grindTac      => NonEmptyText.ofLiteral "grind"
   | .aesopTac      => NonEmptyText.ofLiteral "aesop"
@@ -78,11 +82,13 @@ def render : ShrinkTactic → NonEmptyText
     - `.decideTac` iff `groundness == .groundClosed`.
     - `.simpOnlyTac subproofUsedLemmas` iff `!subproofUsedLemmas.isEmpty`.
     - `.simpTac` iff `!subproofUsedLemmas.isEmpty || reflexiveHead == .reflexive`.
+    - `.simpAllTac` on `goalRoot`/`branchRoot`.
     - `.omegaTac` iff `arithPresence == .hasLinearArith`.
-    - `.grindTac` on `goalRoot`/`branchRoot` with `cmdCstNodes ≤ 200`;
-      `.aesopTac` strictly when `gc.aesop == .aesopImported` as well. -/
-def planGoalTactics (snap : TacticSnapshot) (cmdCstNodes : Nat) : List ShrinkTactic :=
+    - `.grindTac` on `goalRoot`/`branchRoot` (no CST size cap; tightly heartbeat-capped by
+      `probeHeartbeatCap`); `.aesopTac` strictly when `gc.aesop == .aesopImported` as well. -/
+def planGoalTactics (snap : TacticSnapshot) (_cmdCstNodes : Nat) : List ShrinkTactic :=
   let gc := snap.goalClass
+  let isRoot := gc.spanRole == .goalRoot || gc.spanRole == .branchRoot
   let rflPart := if gc.reflexiveHead == .reflexive then [ShrinkTactic.rflTac] else []
   let decidePart := if gc.groundness == .groundClosed then [ShrinkTactic.decideTac] else []
   let simpOnlyPart :=
@@ -90,15 +96,16 @@ def planGoalTactics (snap : TacticSnapshot) (cmdCstNodes : Nat) : List ShrinkTac
   let simpPart :=
     if !gc.subproofUsedLemmas.isEmpty || gc.reflexiveHead == .reflexive then [ShrinkTactic.simpTac]
     else []
+  let simpAllPart := if isRoot then [ShrinkTactic.simpAllTac] else []
   let omegaPart := if gc.arithPresence == .hasLinearArith then [ShrinkTactic.omegaTac] else []
   let heavyPart :=
-    if (gc.spanRole == .goalRoot || gc.spanRole == .branchRoot) && cmdCstNodes ≤ 200 then
+    if isRoot then
       if gc.aesop == .aesopImported then
         [ShrinkTactic.grindTac, ShrinkTactic.aesopTac]
       else
         [ShrinkTactic.grindTac]
     else []
-  rflPart ++ decidePart ++ simpOnlyPart ++ simpPart ++ omegaPart ++ heavyPart
+  rflPart ++ decidePart ++ simpOnlyPart ++ simpPart ++ simpAllPart ++ omegaPart ++ heavyPart
 
 private theorem pairwise_append_strict {α : Type} (r : α → α → Prop) {xs ys : List α}
     (hx : xs.Pairwise r) (hy : ys.Pairwise r) (hcross : ∀ a ∈ xs, ∀ b ∈ ys, r a b) :
@@ -111,6 +118,7 @@ theorem planGoalTactics_cost_sorted (snap : TacticSnapshot) (cmdCstNodes : Nat) 
     (planGoalTactics snap cmdCstNodes).Pairwise (fun a b => a.costRank < b.costRank) := by
   unfold planGoalTactics
   let gc := snap.goalClass
+  let isRoot := gc.spanRole == .goalRoot || gc.spanRole == .branchRoot
   have h0 : (if gc.reflexiveHead == .reflexive then [ShrinkTactic.rflTac] else []).Pairwise
       (fun a b => a.costRank < b.costRank) := by split <;> simp
   have h1 : (if gc.groundness == .groundClosed then [ShrinkTactic.decideTac] else []).Pairwise
@@ -119,9 +127,11 @@ theorem planGoalTactics_cost_sorted (snap : TacticSnapshot) (cmdCstNodes : Nat) 
       (fun a b => a.costRank < b.costRank) := by split <;> simp
   have h3 : (if !gc.subproofUsedLemmas.isEmpty || gc.reflexiveHead == .reflexive then [ShrinkTactic.simpTac] else []).Pairwise
       (fun a b => a.costRank < b.costRank) := by split <;> simp
+  have h3a : (if isRoot then [ShrinkTactic.simpAllTac] else []).Pairwise
+      (fun a b => a.costRank < b.costRank) := by split <;> simp
   have h4 : (if gc.arithPresence == .hasLinearArith then [ShrinkTactic.omegaTac] else []).Pairwise
       (fun a b => a.costRank < b.costRank) := by split <;> simp
-  have h5 : (if (gc.spanRole == .goalRoot || gc.spanRole == .branchRoot) && cmdCstNodes ≤ 200 then
+  have h5 : (if isRoot then
       (if gc.aesop == .aesopImported then [ShrinkTactic.grindTac, ShrinkTactic.aesopTac]
        else [ShrinkTactic.grindTac]) else []).Pairwise
       (fun a b => a.costRank < b.costRank) := by
@@ -130,24 +140,32 @@ theorem planGoalTactics_cost_sorted (snap : TacticSnapshot) (cmdCstNodes : Nat) 
     · simp
   have h01 := pairwise_append_strict _ h0 h1 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
   have h23 := pairwise_append_strict _ h2 h3 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
-  have h45 := pairwise_append_strict _ h4 h5 (by
+  have h3a4 := pairwise_append_strict _ h3a h4 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
+  have h3a45 := pairwise_append_strict _ h3a4 h5 (by
     intro a ha b hb
-    split at ha <;> split at hb <;> simp_all
-    · split at hb <;> simp_all [ShrinkTactic.costRank]
-      rcases hb with rfl | rfl <;> decide)
+    have haLt : a.costRank ≤ 5 := by
+      rcases List.mem_append.mp ha with ha | ha <;>
+        (split at ha <;> simp_all [ShrinkTactic.costRank])
+    have hbGe : 6 ≤ b.costRank := by
+      split at hb <;> simp_all
+      split at hb <;> simp_all [ShrinkTactic.costRank]
+      rcases hb with rfl | rfl <;> decide
+    omega)
   have h0123 := pairwise_append_strict _ h01 h23 (by
     intro a ha b hb
     rcases List.mem_append.mp ha with ha | ha <;> rcases List.mem_append.mp hb with hb | hb <;>
       (split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank]))
-  have hAll := pairwise_append_strict _ h0123 h45 (by
+  have hAll := pairwise_append_strict _ h0123 h3a45 (by
     intro a ha b hb
     have haLt : a.costRank ≤ 3 := by
       rcases List.mem_append.mp ha with ha | ha <;> rcases List.mem_append.mp ha with ha | ha <;>
         (split at ha <;> simp_all [ShrinkTactic.costRank])
     have hbGe : 4 ≤ b.costRank := by
-      rcases List.mem_append.mp hb with hb | hb <;>
-        (split at hb <;> simp_all [ShrinkTactic.costRank])
+      rcases List.mem_append.mp hb with hb | hb
+      · rcases List.mem_append.mp hb with hb | hb <;>
+          (split at hb <;> simp_all [ShrinkTactic.costRank])
       · split at hb <;> simp_all
+        split at hb <;> simp_all [ShrinkTactic.costRank]
         rcases hb with rfl | rfl <;> decide
     omega)
   simpa only [List.append_assoc] using hAll
@@ -164,10 +182,11 @@ theorem planGoalTactics_no_rfl_of_nonReflexive (snap : TacticSnapshot) (cmdCstNo
   have hNe : (snap.goalClass.reflexiveHead == .reflexive) = false := by rw [h]; rfl
   simp only [planGoalTactics, hNe, Bool.false_eq_true, ↓reduceIte, List.mem_append,
     List.not_mem_nil, false_or]
-  rintro ((((h1 | h2) | h3) | h4) | h5)
+  rintro (((((h1 | h2) | h3) | h3a) | h4) | h5)
   · exact not_mem_ite_list (by simp) h1
   · exact not_mem_ite_list (by simp) h2
   · exact not_mem_ite_list (by simp) h3
+  · exact not_mem_ite_list (by simp) h3a
   · exact not_mem_ite_list (by simp) h4
   · exact not_mem_ite_list (by split <;> simp) h5
 
@@ -179,10 +198,11 @@ theorem planGoalTactics_no_decide_of_open (snap : TacticSnapshot) (cmdCstNodes :
   have hNe : (snap.goalClass.groundness == .groundClosed) = false := by rw [h]; rfl
   simp only [planGoalTactics, hNe, Bool.false_eq_true, ↓reduceIte, List.mem_append,
     List.not_mem_nil, or_false]
-  rintro ((((h1 | h2) | h3) | h4) | h5)
+  rintro (((((h1 | h2) | h3) | h3a) | h4) | h5)
   · exact not_mem_ite_list (by simp) h1
   · exact not_mem_ite_list (by simp) h2
   · exact not_mem_ite_list (by simp) h3
+  · exact not_mem_ite_list (by simp) h3a
   · exact not_mem_ite_list (by simp) h4
   · exact not_mem_ite_list (by split <;> simp) h5
 
@@ -194,10 +214,11 @@ theorem planGoalTactics_no_omega_of_nonArith (snap : TacticSnapshot) (cmdCstNode
   have hNe : (snap.goalClass.arithPresence == .hasLinearArith) = false := by rw [h]; rfl
   simp only [planGoalTactics, hNe, Bool.false_eq_true, ↓reduceIte, List.mem_append,
     List.not_mem_nil, or_false]
-  rintro ((((h1 | h2) | h3) | h4) | h5)
+  rintro (((((h1 | h2) | h3) | h3a) | h4) | h5)
   · exact not_mem_ite_list (by simp) h1
   · exact not_mem_ite_list (by simp) h2
   · exact not_mem_ite_list (by simp) h3
+  · exact not_mem_ite_list (by simp) h3a
   · exact not_mem_ite_list (by simp) h4
   · exact not_mem_ite_list (by split <;> simp) h5
 
@@ -210,7 +231,7 @@ theorem planGoalTactics_no_heavy_on_nested (snap : TacticSnapshot) (cmdCstNodes 
   have hG : (snap.goalClass.spanRole == .goalRoot) = false := by rw [h]; rfl
   have hB : (snap.goalClass.spanRole == .branchRoot) = false := by rw [h]; rfl
   constructor <;>
-  · simp only [planGoalTactics, hG, hB, Bool.false_or, Bool.false_and, Bool.false_eq_true,
+  · simp only [planGoalTactics, hG, hB, Bool.false_or, Bool.false_eq_true,
       ↓reduceIte, List.append_nil, List.mem_append]
     rintro ((((h1 | h2) | h3) | h4) | h5)
     · exact not_mem_ite_list (by simp) h1
@@ -226,22 +247,23 @@ theorem planGoalTactics_no_aesop_of_unimported (snap : TacticSnapshot) (cmdCstNo
     ShrinkTactic.aesopTac ∉ planGoalTactics snap cmdCstNodes := by
   have hNo : (snap.goalClass.aesop == .aesopImported) = false := by rw [h]; rfl
   simp only [planGoalTactics, hNo, Bool.false_eq_true, ↓reduceIte, List.mem_append]
-  rintro (((((h1 | h2) | h3) | h4) | h5) | h6)
+  rintro ((((((h1 | h2) | h3) | h3a) | h4) | h5) | h6)
   · exact not_mem_ite_list (by simp) h1
   · exact not_mem_ite_list (by simp) h2
   · exact not_mem_ite_list (by simp) h3
+  · exact not_mem_ite_list (by simp) h3a
   · exact not_mem_ite_list (by simp) h4
   · exact not_mem_ite_list (by simp) h5
   · exact not_mem_ite_list (by simp) h6
 
 /-- Strict deterministic per-tactic heartbeat cap for candidate probing:
     cheap tactics get up to `max 25000 (origHb * 2)`, while heavy search tactics (`grind`, `aesop`)
-    are tightly capped at `min 25000 (max 10000 (origHb * 11 / 10 + 2000))`. -/
+    are tightly capped at `min 35000 (max 10000 (origHb * 11 / 10 + 2000))`. -/
 def probeHeartbeatCap (tac : ShrinkTactic) (origHb maxHeartbeatsPerProbe : Nat) : Nat :=
   match tac with
   | .grindTac | .aesopTac =>
-    Nat.min 25000 (Nat.max 10000 ((origHb * 11) / 10 + 2000))
-  | .rflTac | .decideTac | .simpOnlyTac _ | .simpTac | .omegaTac =>
+    Nat.min 35000 (Nat.max 10000 ((origHb * 11) / 10 + 2000))
+  | .rflTac | .decideTac | .simpOnlyTac _ | .simpTac | .simpAllTac | .omegaTac =>
     Nat.min maxHeartbeatsPerProbe (Nat.max 25000 (origHb * 2))
 
 end ShrinkTactic
@@ -270,15 +292,26 @@ inductive ShrinkRejectionReason where
   | heartbeatExceeded
   deriving Repr, BEq, DecidableEq
 
+/-- Bounded non-explosion proof-DAG gate: accepts non-increasing DAG node counts, OR ≥50% CST
+    collapse with ≤25% DAG overhead. -/
+def dagGateHolds (before after : ProofMetrics) : Prop :=
+  after.dagNodes.val ≤ before.dagNodes.val ∨
+    (after.cstNodes.val * 2 ≤ before.cstNodes.val ∧
+     after.dagNodes.val * 100 ≤ before.dagNodes.val * 125)
+
+instance decDagGateHolds (before after : ProofMetrics) :
+    Decidable (dagGateHolds before after) :=
+  inferInstanceAs (Decidable (_ ∨ (_ ∧ _)))
+
 /-- Exact four-part acceptance predicate for `Temper.ShrinkProof`:
     1. Standard axioms only (`after.axioms = .standardOnly`).
     2. Strictly fewer CST syntax nodes (`after.cstNodes < before.cstNodes`).
-    3. Non-increasing `DedupeIR` proof-DAG nodes (`after.dagNodes ≤ before.dagNodes`).
+    3. Bounded non-explosion `DedupeIR` proof-DAG gate (`dagGateHolds before after`).
     4. Deterministic `1.10x` heartbeat bound (`after.heartbeats * 100 ≤ before.heartbeats * 110`). -/
 def ShrinkGateHolds (before after : ProofMetrics) : Prop :=
   after.axioms = .standardOnly ∧
   after.cstNodes.val < before.cstNodes.val ∧
-  after.dagNodes.val ≤ before.dagNodes.val ∧
+  dagGateHolds before after ∧
   after.heartbeats.val * 100 ≤ before.heartbeats.val * 110
 
 instance decShrinkGateHolds (before after : ProofMetrics) :
@@ -295,7 +328,7 @@ inductive ShrinkGateVerdict where
 def shrinkViolations (before after : ProofMetrics) : List ShrinkRejectionReason :=
   let r1 := match after.axioms with | .standardOnly => [] | .nonStandard _ => [.nonStandardAxiom]
   let r2 := if after.cstNodes.val < before.cstNodes.val then [] else [.cstNotStrictlySmaller]
-  let r3 := if after.dagNodes.val ≤ before.dagNodes.val then [] else [.dagExploded]
+  let r3 := if dagGateHolds before after then [] else [.dagExploded]
   let r4 := if after.heartbeats.val * 100 ≤ before.heartbeats.val * 110 then [] else [.heartbeatExceeded]
   r1 ++ r2 ++ r3 ++ r4
 
@@ -309,7 +342,7 @@ theorem evaluateShrinkGate_accepted_iff (before after : ProofMetrics) :
   unfold evaluateShrinkGate ShrinkGateHolds shrinkViolations
   cases after.axioms <;>
     by_cases hCst : after.cstNodes.val < before.cstNodes.val <;>
-    by_cases hDag : after.dagNodes.val ≤ before.dagNodes.val <;>
+    by_cases hDag : dagGateHolds before after <;>
     by_cases hHb : after.heartbeats.val * 100 ≤ before.heartbeats.val * 110 <;>
     simp [hCst, hDag, hHb]
 
@@ -339,12 +372,16 @@ theorem evaluateShrinkGate_refuses_non_shrinking_cst (before after : ProofMetric
   exact ⟨shrinkViolations before after, evaluateShrinkGate_of_mem_violations before after _ hr, hr⟩
 
 theorem evaluateShrinkGate_refuses_dag_explosion (before after : ProofMetrics)
-    (hDag : before.dagNodes.val < after.dagNodes.val) :
+    (hDag : ¬ dagGateHolds before after) :
     ∃ rs, evaluateShrinkGate before after = .rejected rs ∧ .dagExploded ∈ rs := by
-  have hNotLe : ¬ after.dagNodes.val ≤ before.dagNodes.val := by omega
   have hr : .dagExploded ∈ shrinkViolations before after := by
-    unfold shrinkViolations; cases after.axioms <;> simp [hNotLe]
+    unfold shrinkViolations; cases after.axioms <;> simp [hDag]
   exact ⟨shrinkViolations before after, evaluateShrinkGate_of_mem_violations before after _ hr, hr⟩
+
+theorem evaluateShrinkGate_refuses_dag_over_25pct (before after : ProofMetrics)
+    (hDag : before.dagNodes.val * 125 < after.dagNodes.val * 100) :
+    ∃ rs, evaluateShrinkGate before after = .rejected rs ∧ .dagExploded ∈ rs :=
+  evaluateShrinkGate_refuses_dag_explosion before after (by unfold dagGateHolds; omega)
 
 theorem evaluateShrinkGate_refuses_heartbeat_excess (before after : ProofMetrics)
     (hHb : before.heartbeats.val * 110 < after.heartbeats.val * 100) :

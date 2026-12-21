@@ -131,8 +131,58 @@ def probeCandidateReplacement (baseEnv : Environment) (fileName : String)
   let verdict := evaluateShrinkGate beforeMetrics afterMetrics
   return .ok (verdict, beforeMetrics, afterMetrics, candSrc)
 
+/-- Collect the transitive axiom set of every declaration in `consts` inside `env` using
+    `Lean.collectAxioms`. -/
+private def collectDeclAxiomsMap (env : Environment)
+    (consts : Std.HashMap Lean.Name Lean.ConstantInfo) :
+    IO (Std.HashMap Lean.Name (Std.HashSet Lean.Name)) := do
+  if consts.isEmpty then
+    return {}
+  let ctx : Core.Context := { fileName := "<axiom-snapshot>", fileMap := FileMap.ofString "" }
+  let mut out : Std.HashMap Lean.Name (Std.HashSet Lean.Name) := {}
+  for (nm, ci) in consts.toList do
+    match ci with
+    | .axiomInfo _ =>
+      out := out.insert nm (({} : Std.HashSet Lean.Name).insert nm)
+    | _ =>
+      let act : CoreM (Array Lean.Name) := Lean.collectAxioms nm
+      match ← (act.run' ctx { env := env }).toBaseIO with
+      | .ok axs =>
+        let s := axs.foldl (init := ({} : Std.HashSet Lean.Name)) fun acc a => acc.insert a
+        out := out.insert nm s
+      | .error _ => pure ()
+  return out
+
+/-- Verify that every declaration in `beforeAxioms` exists in `rEnv` and satisfies
+    `afterAxioms(nm) ⊆ beforeAxioms(nm)` (never introducing `Classical.choice` or any other
+    axiom absent from the baseline proof). -/
+private def checkAxiomsSubset (rEnv : Environment)
+    (beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name)) :
+    IO (List BadAxiomUsage) := do
+  if beforeAxioms.isEmpty then
+    return []
+  let ctx : Core.Context := { fileName := "<axiom-subset>", fileMap := FileMap.ofString "" }
+  let mut violations : List BadAxiomUsage := []
+  for (nm, baseSet) in beforeAxioms.toList do
+    if !rEnv.contains nm then
+      violations := { declName := nm, axiomName := `missingDecl } :: violations
+    else
+      let act : CoreM (Array Lean.Name) := Lean.collectAxioms nm
+      match ← (act.run' ctx { env := rEnv }).toBaseIO with
+      | .ok axs =>
+        for ax in axs do
+          if !baseSet.contains ax then
+            violations := { declName := nm, axiomName := ax } :: violations
+      | .error _ =>
+        violations := { declName := nm, axiomName := `axiomCheckFailed } :: violations
+  return violations
+
+/-- Verify kernel replay, standard axioms only, and (when `beforeAxioms` is non-empty)
+    `afterAxioms ⊆ beforeAxioms` per declaration. -/
 private def checkCmdAxiomsAndReplay (baseEnv : Environment)
-    (newConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : IO ProofAxiomVerdict := do
+    (newConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name) := {}) :
+    IO ProofAxiomVerdict := do
   if newConsts.isEmpty then
     return .standardOnly
   match ← (Lean.Kernel.Environment.replay newConsts baseEnv.toKernelEnv).toBaseIO with
@@ -141,7 +191,10 @@ private def checkCmdAxiomsAndReplay (baseEnv : Environment)
   | .ok kEnv =>
     let rEnv := Environment.ofKernelEnv kEnv
     let bad ← collectBadAxiomsInEnv rEnv newConsts
-    return if bad.isEmpty then .standardOnly else .nonStandard bad
+    if !bad.isEmpty then
+      return .nonStandard bad
+    let introduced ← checkAxiomsSubset rEnv beforeAxioms
+    return if introduced.isEmpty then .standardOnly else .nonStandard introduced
 
 /-- Direct `MetaM` subgoal pre-filter executed against the exact `TacticInfo` `(mctxBefore,
     goalMVarId)` snapshot. Returns `true` iff the candidate tactic closes `goalMVarId` in `MetaM`
@@ -217,6 +270,16 @@ private def probeGoalInMetaM (fileName : String) (env : Environment)
         return mvarId?.isNone
       catch _ =>
         return false
+    | .simpAllTac =>
+      try
+        let thms ← Meta.getSimpTheorems
+        let congrThms ← Meta.getSimpCongrTheorems
+        let simprocs ← Meta.Simp.getSimprocs
+        let ctx ← Meta.Simp.mkContext {} #[thms] congrThms
+        let (mvarId?, _) ← Meta.simpAll g ctx #[simprocs]
+        return mvarId?.isNone
+      catch _ =>
+        return false
     | .omegaTac =>
       try
         if ← Meta.withReducibleAndInstances g.assumptionCore then
@@ -282,6 +345,8 @@ private def elabSingleCommandWithState (fileName : String) (cmdSrc : SourceBytes
 private def tryProbeCommandLattice (fileName : String)
     (preCmdState : Elab.Command.State)
     (initCmdConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (protectedNames : Std.HashSet String)
+    (beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name))
     (origHb : Nat)
     (curCmdSrc : SourceBytes) (curMetrics : ProofMetrics)
     (curProbes : Std.HashMap (Nat × Nat) GoalProbeContext)
@@ -324,9 +389,9 @@ private def tryProbeCommandLattice (fileName : String)
     if !ok then
       continue
     let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
-    if !allPublicDeclsPreserved initCmdConsts candConsts then
+    if !allPublicAndProtectedPreserved protectedNames initCmdConsts candConsts then
       continue
-    let axVerdict ← checkCmdAxiomsAndReplay preCmdState.env candConsts
+    let axVerdict ← checkCmdAxiomsAndReplay preCmdState.env candConsts beforeAxioms
     -- Prevent `1.10^k` compounding of compile time across many shrinks inside one command.
     if hbDelta.val * 100 > origHb * 110 then
       continue
@@ -368,6 +433,8 @@ private def tryProbeCommandLattice (fileName : String)
 private def shrinkCommandFixpoint (fileName : String)
     (preCmdState : Elab.Command.State)
     (initCmdConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (protectedNames : Std.HashSet String)
+    (beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name))
     (origHb : Nat)
     (cmdStartMs : Nat)
     (maxHeartbeatsPerProbe : Nat)
@@ -381,17 +448,18 @@ private def shrinkCommandFixpoint (fileName : String)
   match remaining with
   | [] => return (curCmdSrc, curPostState, curMetrics, accepted, rejected)
   | snap :: rest =>
-    -- Per-command wall-time budget cap (5 s) so a pathological proof never stalls the repo.
+    -- Per-command wall-time budget cap (15 s) so huge multi-branch proofs get branch shrinking
+    -- without stalling the repository.
     let nowMs ← IO.monoMsNow
-    if nowMs - cmdStartMs > 5000 then
+    if nowMs - cmdStartMs > 15000 then
       return (curCmdSrc, curPostState, curMetrics, accepted, rejected)
     let spanKey := (snap.span.startByte.val, snap.span.endByte.val)
     if triedSpans.contains spanKey then
-      shrinkCommandFixpoint fileName preCmdState initCmdConsts origHb cmdStartMs maxHeartbeatsPerProbe
+      shrinkCommandFixpoint fileName preCmdState initCmdConsts protectedNames beforeAxioms origHb cmdStartMs maxHeartbeatsPerProbe
         declRewrittenOrBloated curCmdSrc curPostState curProbes curMetrics rest triedSpans accepted rejected
     else
       let (hit?, rejected') ← tryProbeCommandLattice fileName preCmdState initCmdConsts
-        origHb curCmdSrc curMetrics curProbes snap maxHeartbeatsPerProbe rejected
+        protectedNames beforeAxioms origHb curCmdSrc curMetrics curProbes snap maxHeartbeatsPerProbe rejected
       match hit? with
       | some (accItem, candSrc, candState, candTactics, candProbes, afterMetrics) =>
         if _hShrink : afterMetrics.cstNodes.val < curMetrics.cstNodes.val then
@@ -411,13 +479,13 @@ private def shrinkCommandFixpoint (fileName : String)
           let shiftedTried := shiftedTried.insert (oldStart, newEnd)
           let fresh := (selectWitnessedGoalSpans candTactics declRewrittenOrBloated).filter fun s =>
             !shiftedTried.contains (s.span.startByte.val, s.span.endByte.val)
-          shrinkCommandFixpoint fileName preCmdState initCmdConsts origHb cmdStartMs maxHeartbeatsPerProbe
+          shrinkCommandFixpoint fileName preCmdState initCmdConsts protectedNames beforeAxioms origHb cmdStartMs maxHeartbeatsPerProbe
             declRewrittenOrBloated candSrc candState candProbes afterMetrics fresh shiftedTried (accItem :: accepted) rejected'
         else
-          shrinkCommandFixpoint fileName preCmdState initCmdConsts origHb cmdStartMs maxHeartbeatsPerProbe
+          shrinkCommandFixpoint fileName preCmdState initCmdConsts protectedNames beforeAxioms origHb cmdStartMs maxHeartbeatsPerProbe
             declRewrittenOrBloated curCmdSrc curPostState curProbes curMetrics rest (triedSpans.insert spanKey) accepted rejected'
       | none =>
-        shrinkCommandFixpoint fileName preCmdState initCmdConsts origHb cmdStartMs maxHeartbeatsPerProbe
+        shrinkCommandFixpoint fileName preCmdState initCmdConsts protectedNames beforeAxioms origHb cmdStartMs maxHeartbeatsPerProbe
           declRewrittenOrBloated curCmdSrc curPostState curProbes curMetrics rest (triedSpans.insert spanKey) accepted rejected'
 termination_by (curMetrics.cstNodes.val, remaining.length)
 decreasing_by
@@ -437,6 +505,7 @@ private structure DirtyCmdSnapshot where
   preCmdState            : Elab.Command.State
   postCmdState           : Elab.Command.State
   origConsts             : Std.HashMap Lean.Name Lean.ConstantInfo
+  beforeAxioms           : Std.HashMap Lean.Name (Std.HashSet Lean.Name)
   origCst                : Nat
   origDag                : Nat
   origHb                 : FiniteCount
@@ -452,10 +521,11 @@ private structure HaveLetCmdSnapshot where
   lineStart   : Nat
   rawEnd      : Nat
   cmdSrc      : SourceBytes
-  preCmdState : Elab.Command.State
-  origConsts  : Std.HashMap Lean.Name Lean.ConstantInfo
-  origHb      : Nat
-  declIdent?  : Option Lean.Name
+  preCmdState  : Elab.Command.State
+  origConsts   : Std.HashMap Lean.Name Lean.ConstantInfo
+  beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name)
+  origHb       : Nat
+  declIdent?   : Option Lean.Name
 
 /-- Deterministic per-command result produced by Phase B workers, merged in strict ascending
     `cmdIdx` order. -/
@@ -479,6 +549,8 @@ private structure CmdProbeOutcome where
 private def contractCmdHaveLetLoop (fileName : String)
     (preCmdState : Elab.Command.State)
     (origConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (protectedNames : Std.HashSet String)
+    (beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name))
     (hbCap : Nat) (curCmdSrc : SourceBytes) (rem : List AspergillusV2.Contraction.SpanEdit) :
     IO SourceBytes := do
   match rem with
@@ -490,18 +562,26 @@ private def contractCmdHaveLetLoop (fileName : String)
         elabSingleCommandWithState fileName shrunk preCmdState hbCap false
       if ok then
         let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
-        if allPublicDeclsPreserved origConsts candConsts then
-          let fresh :=
-            match parseSingleCmdFromSource preCmdState fileName shrunk with
-            | some stx => harvestHaveLetEditsInCmd shrunk stx
-            | none     => []
-          contractCmdHaveLetLoop fileName preCmdState origConsts hbCap shrunk fresh
+        if allPublicAndProtectedPreserved protectedNames origConsts candConsts then
+          let axOk ←
+            if beforeAxioms.isEmpty then pure true
+            else
+              let axV ← checkCmdAxiomsAndReplay preCmdState.env candConsts beforeAxioms
+              pure (axV == .standardOnly)
+          if axOk then
+            let fresh :=
+              match parseSingleCmdFromSource preCmdState fileName shrunk with
+              | some stx => harvestHaveLetEditsInCmd shrunk stx
+              | none     => []
+            contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap shrunk fresh
+          else
+            contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap curCmdSrc rest
         else
-          contractCmdHaveLetLoop fileName preCmdState origConsts hbCap curCmdSrc rest
+          contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap curCmdSrc rest
       else
-        contractCmdHaveLetLoop fileName preCmdState origConsts hbCap curCmdSrc rest
+        contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap curCmdSrc rest
     else
-      contractCmdHaveLetLoop fileName preCmdState origConsts hbCap curCmdSrc rest
+      contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap curCmdSrc rest
 termination_by (curCmdSrc.size, rem.length)
 decreasing_by
   all_goals simp_wf
@@ -509,12 +589,16 @@ decreasing_by
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
+  · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
 
-/-- Probe and delete orphaned explicit `have`/`let` bindings inside one command, trying a single
-    disjoint batch delete first and falling back to `contractCmdHaveLetLoop` on failure. -/
+/-- Probe and delete targeted nested contraction candidates (`have`/`let`, `simp` lemma args,
+    redundant tactic steps) inside one command, trying a single disjoint batch delete first and
+    falling back to `contractCmdHaveLetLoop` on failure. -/
 private def probeSingleCmdHaveLet (fileName : String)
     (preCmdState : Elab.Command.State)
     (origConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (protectedNames : Std.HashSet String)
+    (beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name))
     (origHb maxHeartbeatsPerProbe : Nat) (cmdSrc : SourceBytes) : IO SourceBytes := do
   let some stx := parseSingleCmdFromSource preCmdState fileName cmdSrc
     | return cmdSrc
@@ -529,19 +613,26 @@ private def probeSingleCmdHaveLet (fileName : String)
         elabSingleCommandWithState fileName batchSrc preCmdState hbCap false
       if ok then
         let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
-        if allPublicDeclsPreserved origConsts candConsts then
-          return batchSrc
+        if allPublicAndProtectedPreserved protectedNames origConsts candConsts then
+          let axOk ←
+            if beforeAxioms.isEmpty then pure true
+            else
+              let axV ← checkCmdAxiomsAndReplay preCmdState.env candConsts beforeAxioms
+              pure (axV == .standardOnly)
+          if axOk then
+            return batchSrc
     | none => pure ()
-  contractCmdHaveLetLoop fileName preCmdState origConsts hbCap cmdSrc edits
+  contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap cmdSrc edits
 
 /-- Phase A: single sequential baseline walk over commands `0..N-1`, producing the rolling
     `endState`, global baseline metrics, immutable `DirtyCmdSnapshot`s for parallel proof
-    shrinking, and `HaveLetCmdSnapshot`s for isolated single-command `have`/`let` probing.
+    shrinking, and `HaveLetCmdSnapshot`s for isolated single-command targeted contraction.
     Terminates strictly on `src.raw.size - parserState.pos.byteIdx` (zero fuel, zero `partial`). -/
 private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.InputContext)
     (src : SourceBytes) (maxHeartbeatsPerProbe : Nat)
     (runPostContraction : Bool)
     (protectedNames : Std.HashSet String)
+    (protectedDefNames : Std.HashSet String)
     (rewrittenOrBloatedNames : Std.HashSet String)
     (cmdIdx : Nat)
     (parserState : Lean.Parser.ModuleParserState) (cmdState : Elab.Command.State)
@@ -577,7 +668,6 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
             | .error _ => none
           else none
         | _, _ => none
-      let cmdT0 ← IO.monoMsNow
       let (ok, origHb, cmdTactics, cmdProbes, nextCmdState) ←
         match cmdBounds? with
         | some (_, _, cmdSrc) =>
@@ -588,18 +678,17 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
           match SourceBytes.parse (src.raw.extract p0 p1) with
           | .ok cs   => elabSingleCommandWithState fileName cs cmdState maxHeartbeatsPerProbe
           | .error _ => pure (false, FiniteCount.zero, [], {}, cmdState)
-      let cmdT1 ← IO.monoMsNow
-      let baselineElapsedMs := cmdT1 - cmdT0
-      let (nextDirty, nextHaveLet, bDag) :=
+      let (nextDirty, nextHaveLet, bDag) ←
         if !ok || !isDecl then
-          (dirtyRev, haveLetRev, 0)
+          pure (dirtyRev, haveLetRev, 0)
         else
           match cmdBounds? with
-          | none => (dirtyRev, haveLetRev, 0)
+          | none => pure (dirtyRev, haveLetRev, 0)
           | some (lineStart, rawEnd, cmdSrc) =>
             let origConsts := collectMap2Delta cmdState.env.constants.map₂ nextCmdState.env.constants.map₂
             let declIdent? := findCommandDeclIdent? cmd
-            let touchesProtected :=
+            let touchesProtectedDef := cmdTouchesProtectedDef protectedDefNames origConsts
+            let touchesProtectedThm :=
               !protectedNames.isEmpty &&
               origConsts.toList.any fun (nm, _) =>
                 protectedNames.contains (AspergillusV2.KernelEnv.userName nm).toString ||
@@ -614,10 +703,13 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
                | none => false)
             let relQueue := selectWitnessedGoalSpans cmdTactics declRewrittenOrBloated
             let canShrink :=
-              origHb.val * 2 ≤ maxHeartbeatsPerProbe && baselineElapsedMs ≤ 1500 &&
-              !relQueue.isEmpty && !touchesProtected && lineStart ≤ rawEnd && rawEnd ≤ src.raw.size
+              !relQueue.isEmpty && !touchesProtectedDef && lineStart ≤ rawEnd && rawEnd ≤ src.raw.size
             if canShrink then
               let origDag := countProofDagNodes origConsts
+              let beforeAxioms ←
+                if touchesProtectedThm then
+                  collectDeclAxiomsMap nextCmdState.env origConsts
+                else pure {}
               let snap : DirtyCmdSnapshot := {
                 cmdIdx                 := cmdIdx
                 lineStart              := lineStart
@@ -626,6 +718,7 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
                 preCmdState            := cmdState
                 postCmdState           := nextCmdState
                 origConsts             := origConsts
+                beforeAxioms           := beforeAxioms
                 origCst                := origCst
                 origDag                := origDag
                 origHb                 := origHb
@@ -634,31 +727,36 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
                 relQueue               := relQueue
                 cmdProbes              := cmdProbes
               }
-              (snap :: dirtyRev, haveLetRev, origDag)
-            else if runPostContraction && lineStart ≤ rawEnd && rawEnd ≤ src.raw.size &&
+              pure (snap :: dirtyRev, haveLetRev, origDag)
+            else if runPostContraction && !touchesProtectedDef && lineStart ≤ rawEnd && rawEnd ≤ src.raw.size &&
                     (match String.fromUTF8? cmdSrc.raw with
-                     | some s => (s.splitOn "have ").length > 1 || (s.splitOn "let ").length > 1
+                     | some s => hasPotentialNestedContractionSource s
                      | none   => false) &&
                     !(harvestHaveLetEditsInCmd cmdSrc
                         (match parseSingleCmdFromSource cmdState fileName cmdSrc with
                          | some stx => stx
                          | none     => cmd)).isEmpty then
+              let beforeAxioms ←
+                if touchesProtectedThm then
+                  collectDeclAxiomsMap nextCmdState.env origConsts
+                else pure {}
               let hSnap : HaveLetCmdSnapshot := {
-                cmdIdx      := cmdIdx
-                lineStart   := lineStart
-                rawEnd      := rawEnd
-                cmdSrc      := cmdSrc
-                preCmdState := cmdState
-                origConsts  := origConsts
-                origHb      := origHb.val
-                declIdent?  := declIdent?
+                cmdIdx       := cmdIdx
+                lineStart    := lineStart
+                rawEnd       := rawEnd
+                cmdSrc       := cmdSrc
+                preCmdState  := cmdState
+                origConsts   := origConsts
+                beforeAxioms := beforeAxioms
+                origHb       := origHb.val
+                declIdent?   := declIdent?
               }
-              (dirtyRev, hSnap :: haveLetRev, 0)
+              pure (dirtyRev, hSnap :: haveLetRev, 0)
             else
-              (dirtyRev, haveLetRev, 0)
+              pure (dirtyRev, haveLetRev, 0)
       if _hprog : parserState.pos.byteIdx < parserState'.pos.byteIdx then
         collectBaselineCommands fileName inputCtx src maxHeartbeatsPerProbe runPostContraction
-          protectedNames rewrittenOrBloatedNames (cmdIdx + 1) parserState' nextCmdState
+          protectedNames protectedDefNames rewrittenOrBloatedNames (cmdIdx + 1) parserState' nextCmdState
           nextDirty nextHaveLet (totalCst + origCst) (totalDag + bDag)
           (totalHb + origHb.val) (Nat.max maxCmdHb origHb.val)
       else
@@ -673,6 +771,7 @@ decreasing_by omega
     content-addressed declaration-level fixpoint stamps when `declCacheCtx?` is supplied. -/
 private def runDirtyCmdProbe (fileName : String) (totalBytes : Nat) (fileValid : totalBytes ≤ maxFileBytes)
     (maxHeartbeatsPerProbe : Nat) (runPostContraction : Bool)
+    (protectedNames : Std.HashSet String)
     (declCacheCtx? : Option (System.FilePath × ContentDigest)) (snap : DirtyCmdSnapshot) :
     IO CmdProbeOutcome := do
   let declKeyInfo? : Option (System.FilePath × ContentDigest × NonEmptyText × AspergillusV2.Temper.CacheKey.DeclCacheRole) :=
@@ -720,13 +819,13 @@ private def runDirtyCmdProbe (fileName : String) (totalBytes : Nat) (fileValid :
     axioms     := .standardOnly
   }
   let (shrunkSrc, _, finalMetrics, accRev, rejRev) ←
-    shrinkCommandFixpoint fileName snap.preCmdState snap.origConsts snap.origHb.val cmdStartMs
-      maxHeartbeatsPerProbe snap.declRewrittenOrBloated snap.cmdSrc snap.postCmdState
-      snap.cmdProbes origMetrics snap.relQueue {} [] []
+    shrinkCommandFixpoint fileName snap.preCmdState snap.origConsts protectedNames snap.beforeAxioms
+      snap.origHb.val cmdStartMs maxHeartbeatsPerProbe snap.declRewrittenOrBloated snap.cmdSrc
+      snap.postCmdState snap.cmdProbes origMetrics snap.relQueue {} [] []
   let finalCmdSrc ←
     if runPostContraction then
-      probeSingleCmdHaveLet fileName snap.preCmdState snap.origConsts snap.origHb.val
-        maxHeartbeatsPerProbe shrunkSrc
+      probeSingleCmdHaveLet fileName snap.preCmdState snap.origConsts protectedNames
+        snap.beforeAxioms snap.origHb.val maxHeartbeatsPerProbe shrunkSrc
     else
       pure shrunkSrc
   match declKeyInfo? with
@@ -804,7 +903,8 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
     (rewrittenOrBloatedNames : Std.HashSet String := {})
     (verifyDeadPrivatesWithElab : Bool := true)
     (maxIntraFileThreads : Nat := maxIntraFileProbeThreads)
-    (declCacheCtx? : Option (System.FilePath × ContentDigest) := none) :
+    (declCacheCtx? : Option (System.FilePath × ContentDigest) := none)
+    (protectedDefNames : Std.HashSet String := {}) :
     IO (Except String (ShrinkPassReport × Option Environment)) := do
   let some srcStr := String.fromUTF8? src.raw
     | return .error s!"file '{fileName}' is not valid UTF-8"
@@ -818,7 +918,7 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
   let initCmdState := Elab.Command.mkState baseEnv {} ({} : Lean.Options)
   let (endState, dirtyCmds, haveLetOnlyCmds, bCst, bDag, bHb, maxCmdHb) ←
     collectBaselineCommands fileName inputCtx src maxHeartbeatsPerProbe runPostContraction
-      protectedNames rewrittenOrBloatedNames 0 initParserSt initCmdState [] [] 0 0 0 0
+      protectedNames protectedDefNames rewrittenOrBloatedNames 0 initParserSt initCmdState [] [] 0 0 0 0
   -- Phase B: probe dirty commands concurrently across bounded `IO.asTask` pool.
   let emptyOutcome : CmdProbeOutcome := {
     cmdIdx := 0, patch? := none, declIdent? := none, accepted := [], rejected := [],
@@ -827,13 +927,14 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
   }
   let dirtyOutcomesArr ←
     mapBoundedParallel maxIntraFileThreads dirtyCmds.toArray emptyOutcome
-      (runDirtyCmdProbe fileName src.size src.valid maxHeartbeatsPerProbe runPostContraction declCacheCtx?)
+      (runDirtyCmdProbe fileName src.size src.valid maxHeartbeatsPerProbe runPostContraction
+        protectedNames declCacheCtx?)
   let haveLetOutcomesArr ←
     if runPostContraction then
       mapBoundedParallel maxIntraFileThreads haveLetOnlyCmds.toArray (none : Option (Nat × RawSpanPatch × Nat))
         fun hSnap => do
           let postSrc ← probeSingleCmdHaveLet fileName hSnap.preCmdState hSnap.origConsts
-            hSnap.origHb maxHeartbeatsPerProbe hSnap.cmdSrc
+            protectedNames hSnap.beforeAxioms hSnap.origHb maxHeartbeatsPerProbe hSnap.cmdSrc
           if postSrc.raw != hSnap.cmdSrc.raw then
             let saved := if postSrc.size < hSnap.cmdSrc.size then hSnap.cmdSrc.size - postSrc.size else 0
             match mkCmdReplacePatch? src.size hSnap.lineStart hSnap.rawEnd src.valid postSrc with
@@ -905,7 +1006,8 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
         if protectedNames.contains nm then s else s.insert nm
     if !deadPrivNames.isEmpty then
       match ← ContractionOps.harvestDeadPrivateEditsWithEnv baseEnv fileName deadPrivNames curSrc with
-      | .error _ => pure ()
+      | .error e =>
+        return .error s!"harvestDeadPrivateEdits failed on '{fileName}': {e}"
       | .ok [] => pure ()
       | .ok deadEdits =>
         if !verifyDeadPrivatesWithElab then
@@ -938,7 +1040,8 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
             | .ok (postSrc, rep) =>
               finalSrc := postSrc
               deadPrivSaved := rep.beforeBytes.val - rep.afterBytes.val
-            | .error _ => pure ()
+            | .error e =>
+              return .error s!"post-shrink targeted contraction failed on '{fileName}': {e}"
   let contractionSaved := haveLetSaved + deadPrivSaved
   -- Short-circuit when nothing changed after baseline: zero extra elaborations, exact `endState.env` valid!
   if finalSrc.raw == src.raw then
@@ -960,7 +1063,7 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
       let finalCst ←
         match ← parseCommandsWithSpans baseEnv fileName finalSrc with
         | .ok (_, cs) => pure (countCommandsCstNodes cs)
-        | .error _    => pure aCst
+        | .error e    => return .error s!"post-shrink parse failed on '{fileName}': {e}"
       pure ({ shrinkMetrics with cstNodes := FiniteCount.saturate finalCst }, none)
     else
       let finalCmds ←
@@ -996,10 +1099,12 @@ def runShrinkProofPass (baseEnv : Environment) (fileName : String) (src : Source
     (protectedNames : Std.HashSet String := {})
     (rewrittenOrBloatedNames : Std.HashSet String := {})
     (verifyDeadPrivatesWithElab : Bool := true)
-    (maxIntraFileThreads : Nat := maxIntraFileProbeThreads) :
+    (maxIntraFileThreads : Nat := maxIntraFileProbeThreads)
+    (protectedDefNames : Std.HashSet String := {}) :
     IO (Except String ShrinkPassReport) := do
   match ← runShrinkProofPassWithEnv baseEnv fileName src maxHeartbeatsPerProbe runPostContraction
-      protectedNames rewrittenOrBloatedNames verifyDeadPrivatesWithElab maxIntraFileThreads with
+      protectedNames rewrittenOrBloatedNames verifyDeadPrivatesWithElab maxIntraFileThreads
+      none protectedDefNames with
   | .ok (rep, _) => return .ok rep
   | .error e     => return .error e
 

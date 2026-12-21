@@ -153,7 +153,7 @@ def harvestDeadPrivateEditsWithEnv (env : Lean.Environment) (fileName : String)
     match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
     | .ok r => pure r
     | .error e => return .error s!"Lean.Parser.parseHeader failed on '{fileName}': {e}"
-  let anchors := harvestTargetedAnchorsPure env inputCtx src initSt deadPrivateNames [] false
+  let anchors := harvestTargetedAnchorsPure env inputCtx src initSt deadPrivateNames false
   let edits := anchors.filterMap fun anchor =>
     if hPos : 0 < anchor.span.len then some (SpanEdit.delete anchor hPos) else none
   return .ok (sortCandidatesDescending edits)
@@ -168,7 +168,7 @@ def harvestTargetedCandidateEditsWithEnv (env : Lean.Environment) (fileName : St
     match String.fromUTF8? src.raw with
     | none => return .error s!"file '{fileName}' is not valid UTF-8"
     | some s =>
-      if (s.splitOn "have ").length ≤ 1 && (s.splitOn "let ").length ≤ 1 then
+      if !hasPotentialNestedContractionSource s then
         return .ok []
   let some srcStr := String.fromUTF8? src.raw
     | return .error s!"file '{fileName}' is not valid UTF-8"
@@ -177,7 +177,7 @@ def harvestTargetedCandidateEditsWithEnv (env : Lean.Environment) (fileName : St
     match ← (Lean.Parser.parseHeader inputCtx).toBaseIO with
     | .ok r => pure r
     | .error e => return .error s!"Lean.Parser.parseHeader failed on '{fileName}': {e}"
-  let anchors := harvestTargetedAnchorsPure env inputCtx src initSt deadPrivateNames modifiedSpans
+  let anchors := harvestTargetedAnchorsPure env inputCtx src initSt deadPrivateNames
   let edits := anchors.filterMap fun anchor =>
     if hPos : 0 < anchor.span.len then some (SpanEdit.delete anchor hPos) else none
   return .ok (sortCandidatesDescending edits)
