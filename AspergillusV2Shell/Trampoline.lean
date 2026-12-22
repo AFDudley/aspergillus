@@ -565,7 +565,10 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     (protectedClosureNames.map (·.toString))
   let preActiveOrdered := orderedNames.filter activeMods.contains
   let preCheckMemoRef ← IO.mkRef ({} : Std.HashMap String ContentDigest)
-  let mut allPreCached := !isWorkerMode && cacheCtx?.isSome && deadPrivMods.isEmpty
+  let mut allPreCached :=
+    !isWorkerMode && cacheCtx?.isSome && deadPrivMods.isEmpty &&
+    dedupeRep.exactDefClones.isEmpty && dedupeRep.exactTheoremClones.isEmpty &&
+    !preActiveOrdered.isEmpty
   if allPreCached then
     match cacheCtx? with
     | some (cDir, binDig, tcDig, glossDig) =>

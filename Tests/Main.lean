@@ -5863,8 +5863,8 @@ private def runTemperPremiseBundleAutoE2E (ops : HarnessOps)
     "  constructor\n" ++
     "  · exact hPos\n" ++
     "  · omega\n\n" ++
-    "theorem termThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≠ 0 :=\n" ++
-    "  Nat.ne_of_gt hPos\n\n" ++
+    "theorem termThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : 0 < n ∧ n < 10 :=\n" ++
+    "  ⟨hPos, hBound⟩\n\n" ++
     "theorem calledThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≤ 10 := by\n" ++
     "  omega\n\n" ++
     "theorem callerOfCalled : 5 ≤ 10 :=\n" ++
@@ -5960,7 +5960,7 @@ private def runTemperPremiseBundleAutoE2E (ops : HarnessOps)
       return .error s!"thmB signature not rewritten to bundled Prop structure:\n{outPascal}"
     if !hasSub outPascal "theorem protectedThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n < 11 := by\n  omega" then
       return .error s!"protectedThm was modified:\n{outPascal}"
-    if !hasSub outPascal "theorem termThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≠ 0 :=\n  Nat.ne_of_gt hPos" then
+    if !hasSub outPascal "theorem termThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : 0 < n ∧ n < 10 :=\n  ⟨hPos, hBound⟩" then
       return .error s!"termThm was modified:\n{outPascal}"
     if !hasSub outPascal "theorem calledThm (n : Nat) (hPos : 0 < n) (hBound : n < 10) : n ≤ 10 := by\n  omega" then
       return .error s!"calledThm was modified:\n{outPascal}"
