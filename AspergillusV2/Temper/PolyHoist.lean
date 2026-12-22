@@ -541,7 +541,7 @@ def renderPolyHelperAndLemmaWithProof
   let lemSig :=
     if bindersStr.isEmpty then s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix}"
     else s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix} {bindersStr}"
-  let lemSrc := s!"{lemSig} :\n    {lhsApp} = {bodyText.raw} := {proofText}\n"
+  let lemSrc := s!"{lemSig} :\n    {lhsApp} = ({bodyText.raw}) := {proofText}\n"
   (NonEmptyText.ofOr "def" defSrc, NonEmptyText.ofOr "@[simp] theorem" lemSrc)
 
 /-- Render resilient candidate `(defText, simpLemmaText?)` variants in strict preference order:
@@ -570,14 +570,19 @@ def renderPolyHelperCandidates
     (implicit `{α}`, universe `.{u}`, and instance `[inst]` holes are inferred by Lean 4), matching
     `splitPolyHolesAroundBase` order exactly. -/
 def renderPolyDelegationCall (hoistedName : NonEmptyText)
-    (sortedHoles : List PolyHoleSpec) (memberIdx : Nat) (baseArgs : List NonEmptyText) :
-    NonEmptyText :=
+    (sortedHoles : List PolyHoleSpec) (memberIdx : Nat) (baseArgs : List NonEmptyText)
+    (firstBaseNames : List NonEmptyText := []) : NonEmptyText :=
   let termHoles := sortedHoles.filter (fun h => h.kind != .universeLevel)
   let (prefHoles, suffHoles) := splitPolyHolesAroundBase termHoles
+  let fmtArg (h : PolyHoleSpec) (a : NonEmptyText) : NonEmptyText :=
+    if h.boundVars.isEmpty then a
+    else NonEmptyText.ofOr "_" s!"fun {String.intercalate " " (h.boundVars.map fun bv =>
+      let m := match (firstBaseNames.idxOf? bv).bind (baseArgs[·]?) with | some b => b.raw | none => bv.raw
+      if a.raw == m || a.raw.startsWith (m ++ ".") || ["(" ++ m ++ ".", " " ++ m ++ ".", " " ++ m ++ ")", " " ++ m ++ " "].any (fun p => (a.raw.splitOn p).length > 1) then m else "_")} => {a.raw}"
   let explicitArgs (hs : List PolyHoleSpec) : List NonEmptyText :=
     hs.filterMap fun h =>
       match h.visibility with
-      | .explicit => h.argTexts[memberIdx]?
+      | .explicit => (h.argTexts[memberIdx]?).map (fmtArg h)
       | _         => none
   renderDelegationCall hoistedName (explicitArgs prefHoles ++ baseArgs ++ explicitArgs suffHoles)
 
@@ -598,6 +603,7 @@ structure AstTemplateResult where
   templateRetTyText : NonEmptyText
   holes             : List RawAstHole
   sharedNodes       : FiniteCount
+  templateBinders   : List NonEmptyText := []
   deriving Repr, BEq, DecidableEq
 
 /-- Extract the `idx`-th child from every `.node` in `ss` (for lockstep AST anti-unification). -/
@@ -801,7 +807,7 @@ private def collectCapturedLocalNames (stx : Lean.Syntax) (localBvars : List Non
   if localBvars.isEmpty then []
   else
     let idents := (collectAllIdentNames stx).map (·.toString)
-    localBvars.filter fun bv => idents.contains bv.raw
+    localBvars.filter fun bv => idents.any fun id => id == bv.raw || id.startsWith (bv.raw ++ ".")
 
 /-- Collect binder names introduced directly by `stx` for tracking local scope during AST walking. -/
 private def directBinderNames (stx : Lean.Syntax) : List NonEmptyText :=
@@ -871,7 +877,8 @@ private def tryAbstractAstHole (src0 : SourceBytes) (first : Lean.Syntax)
     either captures it cleanly (higher-order pattern) or returns `.nonPatternHoleApp`. -/
 private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Syntax)
     (holes : List RawAstHole) (localBvars : List NonEmptyText)
-    (canAbstractHere : Bool) (inExprList : Bool) :
+    (canAbstractHere : Bool) (inExprList : Bool)
+    (memberParams : List (List (NonEmptyText × Bool)) := []) :
     Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
   match srcs, stxs with
   | _, [] => .error .insufficientMembers
@@ -881,8 +888,14 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
     match texts with
     | [] => .error .insufficientMembers
     | t0 :: tRest =>
-      if tRest.all (· == t0) && (t0.isEmpty == false || first.isMissing ||
-          (match first with | .node _ `null args => args.isEmpty | _ => false)) then
+      let bareProj0 := match memberParams with | ps0 :: _ => ps0.any fun (p, b) => b && t0.startsWith (p.raw ++ ".") | [] => false
+      let alphaMatch := match memberParams with
+        | ps0 :: _ => (List.range ps0.length).any fun k => match (memberParams.zip texts).mapM (fun (ps, t) => match ps[k]? with
+          | some (p, b) => if t == p.raw then some "" else if !b && t.startsWith (p.raw ++ ".") then some (t.drop p.raw.length).toString else none
+          | none => none) with | some (s0 :: sr) => sr.all (· == s0) | _ => false
+        | [] => false
+      if alphaMatch || (!bareProj0 && tRest.all (· == t0) && (t0.isEmpty == false || first.isMissing ||
+          (match first with | .node _ `null args => args.isEmpty | _ => false))) then
         .ok ([], holes, countCstNodes first)
       else
         let atomMatch :=
@@ -938,15 +951,15 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
                                 .ok (editsAcc, hs, sharedAcc + colSh)
                               else .error .nonPatternHoleApp
                           | .structural =>
-                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars false false with
+                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars false false memberParams with
                             | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
                             | .error e          => .error e
                           | .exprList =>
-                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars false true with
+                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars false true memberParams with
                             | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
                             | .error e          => .error e
                           | .expr =>
-                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars true false with
+                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars true false memberParams with
                             | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
                             | .error e          => .error e
                   match folded with
@@ -968,13 +981,35 @@ decreasing_by
     tuple differs in both positions, e.g. `DiagnosticText` in return type AND `DiagnosticText.mk`
     in body). Returns explicit `PolyHoistSkipReason` on any refusal. -/
 def extractAstTemplateMulti
-    (pairs : List (SourceBytes × Lean.Syntax × Option Lean.Syntax)) :
+    (pairs : List (SourceBytes × Lean.Syntax × Option Lean.Syntax))
+    (memberSigs : List Lean.Syntax := []) :
     Except PolyHoistSkipReason AstTemplateResult :=
   match pairs with
   | [] | [_] => .error .insufficientMembers
   | (src0, body0, ret0?) :: _ =>
     let srcs := pairs.map (·.1)
     let bodies := pairs.map (·.2.1)
+    -- Step 0: anti-unify explicit base binder types when `memberSigs` is supplied.
+    let rawNames : List (List NonEmptyText) := (srcs.zip memberSigs).map fun (s, sg) => (extractBinderParams s sg).2
+    let sigCols : List (List Lean.Syntax) := memberSigs.map fun sg => (sigBinderList sg).filterMap fun
+      | .node _ ``Lean.Parser.Term.explicitBinder args => (args[2]? : Option Lean.Syntax).bind (·.getArgs[1]?)
+      | _ => none
+    let (tmplBinders, holesAfterBinders, bareFlags) : List NonEmptyText × List RawAstHole × List Bool :=
+      match sigCols, rawNames with
+      | c0 :: _, n0 :: _ =>
+        if memberSigs.length == pairs.length && sigCols.all (·.length == c0.length) && n0.length == c0.length then
+          (List.range c0.length).foldl (init := ([], [], [])) fun (bs, hs, bf) k =>
+            match sigCols.mapM (·[k]?), c0[k]?, n0[k]? with
+            | some col, some ty0, some nm0 => match ty0.getPos?, ty0.getTailPos?, astAntiUnifyGoMulti srcs col hs [] true false with
+              | some tp, some tq, .ok (es, hs', _) =>
+                let gt := applyAstByteEdits src0 tp.byteIdx tq.byteIdx es
+                (bs ++ [NonEmptyText.ofOr "_" s!"({nm0.raw} : {gt})"], hs', bf ++ [hs'.any (·.paramName.raw == gt)])
+              | _, _, _ => (bs, hs, bf)
+            | _, _, _ => (bs, hs, bf)
+        else ([], [], [])
+      | _, _ => ([], [], [])
+    let memberParams := rawNames.map fun ns => ns.zip bareFlags
+    let firstBvars := match rawNames with | n0 :: _ => n0 | [] => []
     -- Step 1: anti-unify return types first when every member provides an explicit typeSpec.
     let retStep : Except PolyHoistSkipReason (String × List RawAstHole × Nat) :=
       match ret0?, pairs.mapM (·.2.2) with
@@ -982,15 +1017,15 @@ def extractAstTemplateMulti
         match r0.getPos?, r0.getTailPos? with
         | some rp0, some rq0 =>
           if rp0.byteIdx ≥ rq0.byteIdx || rq0.byteIdx > src0.raw.size then
-            .ok (syntaxText src0 r0, [], 0)
+            .ok (syntaxText src0 r0, holesAfterBinders, 0)
           else
-            match astAntiUnifyGoMulti srcs rets [] [] true false with
+            match astAntiUnifyGoMulti srcs rets holesAfterBinders [] true false with
             | .ok (rEdits, rHoles, rShared) =>
               .ok (applyAstByteEdits src0 rp0.byteIdx rq0.byteIdx rEdits, rHoles, rShared)
             | .error e =>
               -- Return type differed in an un-abstractable way: refuse cleanly.
               .error e
-        | _, _ => .ok (syntaxText src0 r0, [], 0)
+        | _, _ => .ok (syntaxText src0 r0, holesAfterBinders, 0)
       | _, _ => .error .missingBodyOrSig
     match retStep with
     | .error e => .error e
@@ -999,7 +1034,7 @@ def extractAstTemplateMulti
       | some p0, some q0 =>
         if p0.byteIdx ≥ q0.byteIdx || q0.byteIdx > src0.raw.size then .error .anchorBuildFailed
         else
-          match astAntiUnifyGoMulti srcs bodies holesAfterRet [] true false with
+          match astAntiUnifyGoMulti srcs bodies holesAfterRet firstBvars true false memberParams with
           | .error e => .error e
           | .ok (bEdits, finalHoles, bodyShared) =>
             let totalShared := retShared + bodyShared
@@ -1018,6 +1053,7 @@ def extractAstTemplateMulti
                     templateRetTyText := retNe
                     holes             := finalHoles
                     sharedNodes       := FiniteCount.saturate totalShared
+                    templateBinders   := tmplBinders
                   }
                 | _, _ => .error .missingBodyOrSig
       | _, _ => .error .anchorBuildFailed
@@ -1066,9 +1102,9 @@ theorem resolvePolyHoistName_no_numeric_suffix_and_fresh
 
 /-- Pure local binder captured while descending under `lam`/`forallE`/`letE` in `Expr`. -/
 structure PureLocalDecl where
-  fvarId   : FVarId
-  userName : Name
-  domExpr  : Expr
+  fvarId    : FVarId
+  userNames : List Name
+  domExprs  : List Expr
   deriving BEq
 
 /-- One disagreeing subterm tuple discovered by pure lockstep `Expr` traversal, paired with the
@@ -1093,27 +1129,32 @@ private def collectPureExprDiffsGo (depth : Nat) (nextId : Nat) (scope : List Pu
           let args0 := e0.getAppArgs
           let fn0 := e0.getAppFn
           let sameShape := rest.all fun e => e.isApp && e.getAppArgs.size == args0.size
+          let acc0 := { exprs := e0 :: rest, localScope := scope } :: acc
           if sameShape then
             let fns := fn0 :: rest.map (·.getAppFn)
             let fnSame :=
               match fns with
               | f0 :: fr => fr.all (fun f => f == f0)
               | []       => true
-            let acc1 := if fnSame then acc else { exprs := fns, localScope := scope } :: acc
+            let acc1 := if fnSame then acc0 else { exprs := fns, localScope := scope } :: acc0
             (List.range args0.size).foldl (init := acc1) fun a idx =>
               let col := (e0 :: rest).map fun e =>
                 let as := e.getAppArgs
                 if h : idx < as.size then as[idx] else e
               collectPureExprDiffsGo depth' nextId scope col a
-          else
-            { exprs := e0 :: rest, localScope := scope } :: acc
+          else acc0
+        | .proj s0 i0 b0 =>
+          let acc0 := { exprs := e0 :: rest, localScope := scope } :: acc
+          if rest.all (fun | .proj s i _ => s == s0 && i == i0 | _ => false) then
+            collectPureExprDiffsGo depth' nextId scope (b0 :: rest.map fun | .proj _ _ b => b | x => x) acc0
+          else acc0
         | .lam nm d0 b0 _ =>
           if rest.all (fun | .lam .. => true | _ => false) then
             let doms := d0 :: rest.map fun | .lam _ d _ _ => d | x => x
             let acc1 := collectPureExprDiffsGo depth' nextId scope doms acc
             let fid : FVarId := ⟨Name.mkNum `_aspPolyFv nextId⟩
             let fv := Expr.fvar fid
-            let decl : PureLocalDecl := { fvarId := fid, userName := nm, domExpr := d0 }
+            let decl : PureLocalDecl := { fvarId := fid, userNames := nm :: rest.map (fun | .lam n _ _ _ => n | _ => nm), domExprs := doms }
             let bodies := b0 :: rest.map fun | .lam _ _ b _ => b | x => x
             collectPureExprDiffsGo depth' (nextId + 1) (scope ++ [decl]) (bodies.map (·.instantiate1 fv)) acc1
           else
@@ -1124,7 +1165,7 @@ private def collectPureExprDiffsGo (depth : Nat) (nextId : Nat) (scope : List Pu
             let acc1 := collectPureExprDiffsGo depth' nextId scope doms acc
             let fid : FVarId := ⟨Name.mkNum `_aspPolyFv nextId⟩
             let fv := Expr.fvar fid
-            let decl : PureLocalDecl := { fvarId := fid, userName := nm, domExpr := d0 }
+            let decl : PureLocalDecl := { fvarId := fid, userNames := nm :: rest.map (fun | .forallE n _ _ _ => n | _ => nm), domExprs := doms }
             let bodies := b0 :: rest.map fun | .forallE _ _ b _ => b | x => x
             collectPureExprDiffsGo depth' (nextId + 1) (scope ++ [decl]) (bodies.map (·.instantiate1 fv)) acc1
           else
@@ -1137,7 +1178,7 @@ private def collectPureExprDiffsGo (depth : Nat) (nextId : Nat) (scope : List Pu
             let acc2 := collectPureExprDiffsGo depth' nextId scope vals acc1
             let fid : FVarId := ⟨Name.mkNum `_aspPolyFv nextId⟩
             let fv := Expr.fvar fid
-            let decl : PureLocalDecl := { fvarId := fid, userName := nm, domExpr := t0 }
+            let decl : PureLocalDecl := { fvarId := fid, userNames := nm :: rest.map (fun | .letE n _ _ _ _ => n | _ => nm), domExprs := tys }
             let bodies := b0 :: rest.map fun | .letE _ _ _ b _ => b | x => x
             collectPureExprDiffsGo depth' (nextId + 1) (scope ++ [decl]) (bodies.map (·.instantiate1 fv)) acc2
           else
@@ -1151,6 +1192,36 @@ def collectPureExprDiffs (valList tyList : List Expr) : List PureExprDiff :=
   let fromTypes := collectPureExprDiffsGo 14 0 [] tyList []
   let fromVals := collectPureExprDiffsGo 18 100 [] valList fromTypes
   fromVals.reverse
+
+mutual
+  /-- Match an `FVar`-rooted field/method projection (`x`, `x.f`, `x.f.g`, `(x.f a)`) against source text. -/
+  def exprMatchesProjText (env : Environment) (scope : List PureLocalDecl) (idx : Nat) (e : Expr) (txt : String) : Bool :=
+    let t0 := txt.trimAscii.toString
+    let t := if t0.startsWith "(" && t0.endsWith ")" then ((t0.drop 1).dropEnd 1).trimAscii.toString else t0
+    let leafOf : Name → String | .str _ s => s | nm => nm.toString
+    match e with
+    | .mdata _ b => exprMatchesProjText env scope idx b t
+    | .fvar fid => scope.any fun d => d.fvarId == fid && (match d.userNames[idx]? with | some n => n.toString == t | none => false)
+    | .proj sNm i inner =>
+      let fNm := match (Lean.getStructureFields env sNm)[i]? with | some n => n.toString | none => toString (i + 1)
+      match [s!".{fNm}", s!".{i + 1}"].find? (t.endsWith ·) with
+      | some suf => exprMatchesProjText env scope idx inner (t.dropEnd suf.length).toString | none => false
+    | .app fn0 arg0 =>
+      let appE := Expr.app fn0 arg0
+      match appE.getAppFn.consumeMData, (t.splitOn " ").filter (!·.isEmpty) with
+      | .const fnNm _, hd :: rest =>
+        let leaf := leafOf fnNm
+        let restOk := rest.all fun tok => appE.getAppArgs.any fun a =>
+          match a.consumeMData with | .const an _ => leafOf an == tok || an.toString == tok | _ => false
+        if hd.endsWith ("." ++ leaf) then
+          let pfx := (hd.dropEnd (leaf.length + 1)).toString
+          (exprMatchesProjText env scope idx arg0 pfx || exprSpineHasProj env scope idx fn0 pfx) && restOk
+        else hd == leaf && !rest.isEmpty && restOk
+      | _, _ => false
+    | _ => false
+  private def exprSpineHasProj (env : Environment) (scope : List PureLocalDecl) (idx : Nat) (e : Expr) (pfx : String) : Bool :=
+    match e with | .app f a => exprMatchesProjText env scope idx a pfx || exprSpineHasProj env scope idx f pfx | _ => false
+end
 
 /-- Whole-identifier token replacement (pure, total, well-founded; zero regex). -/
 def replaceWholeToken (hay needle repl : String) : String :=
