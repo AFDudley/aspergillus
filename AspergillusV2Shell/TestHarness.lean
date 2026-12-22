@@ -260,6 +260,22 @@ def runCounterexamplePlan (caseDir : System.FilePath) (plan : CounterexamplePlan
             match ← writeFixtureFile caseDir rel (old ++ edit.content.raw) with
             | .ok () => pure ()
             | .error e => return .error e
+      | .prependFile =>
+        match ← probePathType dst with
+        | .error e => return .error e
+        | .ok none =>
+          return .error s!"cannot prepend to missing counterexample target '{dst}'"
+        | .ok (some .dir) =>
+          return .error s!"cannot prepend to directory '{dst}'"
+        | .ok (some .other) =>
+          return .error s!"cannot prepend to special file '{dst}'"
+        | .ok (some .file) | .ok (some .symlink) =>
+          match ← (IO.FS.readFile dst).toBaseIO with
+          | .error e => return .error s!"failed reading '{dst}' for prepend: {e}"
+          | .ok old =>
+            match ← writeFixtureFile caseDir rel (edit.content.raw ++ old) with
+            | .ok () => pure ()
+            | .error e => return .error e
   return .ok ()
 
 /-- Materialize and build a single `TemplateRepoSpec` into `templateDir` via `ops.runCmd`. -/
