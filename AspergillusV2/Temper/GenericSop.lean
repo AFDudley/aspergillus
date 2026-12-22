@@ -5,29 +5,23 @@ import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
 import AspergillusV2.Temper.Local
 import AspergillusV2.Temper.Hoist
+import AspergillusV2.Temper.GenericSop.Types
 import AspergillusV2.TypeDoctrine
 
 /-!
-  Pure datatype-generic flat n-ary Sum-of-Products (`SopNP` / `SopNS` / `SopEquiv`) and
-  refined-wrapper (`SopRefinedEquiv`) factoring planner (`AspergillusV2.Temper.GenericSop`).
+  Pure datatype-generic refined-wrapper (`SopRefinedEquiv`) factoring planner and closed
+  SOP plan invariants (`AspergillusV2.Temper.GenericSop`).
 
-  Implements the general class over `Lean.InductiveVal` and `Lean.ConstructorVal`
-  (de Vries & Löh WGP 2014; Benke, Dybjer & Jansson 2003; Meijer, Fokkinga & Paterson 1991;
-  Chapman, Dagand, McBride & Morris ICFP 2010):
-
+  Currently implemented:
   1. `refinedWrapper`: flat single-constructor nominal refined wrappers (`numIndices = 0`,
      2 fields: one non-`Prop` carrier and one `Prop` invariant) whose repetitive
      `Hashable` / `LawfulHashable` / `Ord` / `ByteArray` `DecidableEq` instances and
      single-branch `parse` / `parse_self` / `parse_ok_val` definitions and theorems factor
      through a single emitted `private structure SopRefinedEquiv` combinator library.
-  2. `taggedCodecRoundTrip`: flat inductives (`numIndices = 0`) whose monadic `Except.bind`
-     round-trip / canonicality proofs contain repeated nested
-     `cases hᵢ : eᵢ with | error _ => ... | ok vᵢ => ...` ladders, factored through a single
-     emitted `private` `SopNP` / `SopNS` / `SopEquiv` + `sopExceptBind_eq_ok` library.
-  3. `flatInductiveLaws`: flat inductives (`numIndices = 0`) whose structural equality
-     (`eq_of_beq` / `beq_iff_eq`) theorems carry repeated multi-arm cross-constructor
-     mismatch branches sharing an identical closing proof, collapsed into a single wildcard
-     mismatch arm.
+  2. Closed reflection types (`SopFieldSpec`, `SopCtorSpec`, `SopInductiveCode`,
+     `SopLibraryDecl`) in `AspergillusV2.Temper.GenericSop.Types` and proof-carrying
+     `GenericSopPlan` invariants (`usageWitness`, `noWildcardArms`). Families 2 & 3
+     (`taggedCodecRoundTrip`, `flatInductiveLaws`) are reserved for upcoming generic SOP slices.
 
   Hard invariants:
   - Zero `IO`, zero `Lean.Json`, zero `partial`, zero `unsafe`, zero `sorry`, zero fuel.
@@ -67,26 +61,10 @@ def code : SopFamilyKind → NonEmptyText
 
 end SopFamilyKind
 
-/-- Structural index classification derived directly from `Lean.InductiveVal.numIndices`. -/
-inductive InductiveIndexStatus where
-  | flat    (numParams  : FiniteCount)
-  | indexed (numIndices : FiniteCount)
-  deriving Repr, BEq, DecidableEq
-
-namespace InductiveIndexStatus
-
-def isFlat : InductiveIndexStatus → Prop
-  | .flat _    => True
-  | .indexed _ => False
-
-instance decIsFlat (st : InductiveIndexStatus) : Decidable st.isFlat := by
-  cases st <;> dsimp [isFlat] <;> infer_instance
-
-end InductiveIndexStatus
-
 /-- Closed refusal/skip reason for any candidate declined by the generic SOP pass. -/
 inductive SopSkipReason where
   | indexedInductive      (typeName : NonEmptyText)
+  | recursiveInductive    (typeName : NonEmptyText)
   | protectedDecl         (declName : NonEmptyText)
   | insufficientGroupSize (count    : FiniteCount)
   | nonMatchingShape      (declName : NonEmptyText)
@@ -138,9 +116,22 @@ instance : BEq SopRewriteEdit :=
   ⟨fun a b => a.declName == b.declName && a.span == b.span &&
     a.replacement == b.replacement && a.family == b.family⟩
 
+/-- Decidable predicate asserting that `e`'s UTF-8 replacement text contains `sym.raw`. -/
+def SopRewriteEdit.usesSymbol (e : SopRewriteEdit) (sym : NonEmptyText) : Prop :=
+  AspergillusV2.Temper.Local.containsSubstring
+    (match String.fromUTF8? e.replacement.raw with | some s => s | none => "")
+    sym.raw = true
+
+instance SopRewriteEdit.decUsesSymbol (e : SopRewriteEdit) (sym : NonEmptyText) :
+    Decidable (e.usesSymbol sym) := by
+  unfold SopRewriteEdit.usesSymbol
+  infer_instance
+
 /-- Proof-carrying refactoring plan for one generic SOP family within a single module:
     - `numIndicesZero`: every targeted inductive has `numIndices = 0`.
     - `editsNonEmpty`: at least one rewrite edit is applied.
+    - `usageWitness`: every rewrite edit references `sopSymbolUsed`.
+    - `noWildcardArms`: no rewrite edit contains wildcard mismatch arm `"| _, _"`.
     - `strictShrink`: strictly fewer UTF-8 bytes AND strictly fewer CST nodes. -/
 structure GenericSopPlan where
   family              : SopFamilyKind
@@ -149,8 +140,11 @@ structure GenericSopPlan where
   numIndicesZero      : ∀ st ∈ targetIndexStatuses, st.isFlat
   helperAnchor        : SubtreeAnchor
   helperSrc           : SourceBytes
+  sopSymbolUsed       : NonEmptyText
   edits               : List SopRewriteEdit
   editsNonEmpty       : 1 ≤ edits.length
+  usageWitness        : ∀ e ∈ edits, e.usesSymbol sopSymbolUsed
+  noWildcardArms      : ∀ e ∈ edits, ¬ e.usesSymbol (NonEmptyText.ofLiteral "| _, _")
   beforeBytes         : ByteOffset
   afterBytes          : ByteOffset
   beforeCstNodes      : FiniteCount
@@ -241,6 +235,16 @@ def disjointPatchesOfPlans (plans : List GenericSopPlan) : Except String Disjoin
 theorem sopPlan_edits_nonempty (plan : GenericSopPlan) : 1 ≤ plan.edits.length :=
   plan.editsNonEmpty
 
+/-- Every rewrite edit in an accepted `GenericSopPlan` references `plan.sopSymbolUsed`. -/
+theorem sopPlan_uses_symbol (plan : GenericSopPlan) :
+    ∀ e ∈ plan.edits, e.usesSymbol plan.sopSymbolUsed :=
+  plan.usageWitness
+
+/-- No rewrite edit in an accepted `GenericSopPlan` contains a wildcard mismatch arm `"| _, _"`. -/
+theorem sopPlan_no_wildcard_arms (plan : GenericSopPlan) :
+    ∀ e ∈ plan.edits, ¬ e.usesSymbol (NonEmptyText.ofLiteral "| _, _") :=
+  plan.noWildcardArms
+
 /-- Construct a `GenericSopPlan` only when all structural invariants hold. -/
 def mkGenericSopPlan?
     (family : SopFamilyKind)
@@ -248,35 +252,43 @@ def mkGenericSopPlan?
     (targetIndexStatuses : List InductiveIndexStatus)
     (helperAnchor : SubtreeAnchor)
     (helperSrc : SourceBytes)
+    (sopSymbolUsed : NonEmptyText)
     (edits : List SopRewriteEdit)
     (beforeBytes afterBytes beforeCst afterCst : Nat) :
     Except SopSkipReason GenericSopPlan :=
   if hFlat : ∀ st ∈ targetIndexStatuses, st.isFlat then
     if hEdits : 1 ≤ edits.length then
-      if hBb : beforeBytes ≤ maxFileBytes then
-        if hAb : afterBytes ≤ maxFileBytes then
-          let bf := FiniteCount.saturate beforeCst
-          let af := FiniteCount.saturate afterCst
-          if hShrink : afterBytes < beforeBytes ∧ af.val < bf.val then
-            .ok {
-              family              := family
-              targetTypes         := targetTypes
-              targetIndexStatuses := targetIndexStatuses
-              numIndicesZero      := hFlat
-              helperAnchor        := helperAnchor
-              helperSrc           := helperSrc
-              edits               := edits
-              editsNonEmpty       := hEdits
-              beforeBytes         := ByteOffset.ofProof beforeBytes hBb
-              afterBytes          := ByteOffset.ofProof afterBytes hAb
-              beforeCstNodes      := bf
-              afterCstNodes       := af
-              strictShrink        := hShrink
-            }
-          else
-            .error .nonShrinking
-        else .error .nonShrinking
-      else .error .nonShrinking
+      if hUse : ∀ e ∈ edits, e.usesSymbol sopSymbolUsed then
+        if hNoWild : ∀ e ∈ edits, ¬ e.usesSymbol (NonEmptyText.ofLiteral "| _, _") then
+          if hBb : beforeBytes ≤ maxFileBytes then
+            if hAb : afterBytes ≤ maxFileBytes then
+              let bf := FiniteCount.saturate beforeCst
+              let af := FiniteCount.saturate afterCst
+              if hShrink : afterBytes < beforeBytes ∧ af.val < bf.val then
+                .ok {
+                  family              := family
+                  targetTypes         := targetTypes
+                  targetIndexStatuses := targetIndexStatuses
+                  numIndicesZero      := hFlat
+                  helperAnchor        := helperAnchor
+                  helperSrc           := helperSrc
+                  sopSymbolUsed       := sopSymbolUsed
+                  edits               := edits
+                  editsNonEmpty       := hEdits
+                  usageWitness        := hUse
+                  noWildcardArms      := hNoWild
+                  beforeBytes         := ByteOffset.ofProof beforeBytes hBb
+                  afterBytes          := ByteOffset.ofProof afterBytes hAb
+                  beforeCstNodes      := bf
+                  afterCstNodes       := af
+                  strictShrink        := hShrink
+                }
+              else
+                .error .nonShrinking
+            else .error .nonShrinking
+          else .error .nonShrinking
+        else .error (.nonMatchingShape sopSymbolUsed)
+      else .error (.nonMatchingShape sopSymbolUsed)
     else .error (.insufficientGroupSize FiniteCount.zero)
   else
     let badName :=
@@ -423,14 +435,6 @@ def detectRefinedWrappersInModule (env : Environment) (modName : String) :
 private def containsSub (haystack needle : String) : Bool :=
   AspergillusV2.Temper.Local.containsSubstring haystack needle
 
-private def countLeadingWs : List Char → Nat
-  | ' ' :: cs => countLeadingWs cs + 1
-  | '\t' :: cs => countLeadingWs cs + 1
-  | _ => 0
-
-private def leadingSpaces (line : String) : Nat :=
-  countLeadingWs line.toList
-
 private def sliceUtf8 (raw : ByteArray) (startOff endOff : Nat) : String :=
   if startOff ≤ endOff && endOff ≤ raw.size then
     match String.fromUTF8? (raw.extract startOff endOff) with
@@ -452,23 +456,13 @@ private def isIdentChar (c : Char) : Bool :=
   ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') ||
   c == '_' || c == '\'' || c == '.'
 
-private def isSimpleIdent (s : String) : Bool :=
-  let cs := s.toList
-  !cs.isEmpty && cs.all isIdentChar
-
 /-! ### Section 5: Emitted Private Datatype-Generic Libraries -/
 
-/-- Family 2 uses a proof-local `have sopBindOk` inside each rewritten theorem body so zero
-    top-level theorem constants are emitted (preventing cross-module `duplicateTheoremStatement`
-    by construction when multiple modules in one repository contain bind-ladder proofs). -/
-def sopCodecHelperLibSrc : String := ""
-
 /-- Minimal `private` `SopRefinedEquiv` combinator library containing only the combinators
-    requested by `needs`. -/
-def refinedHelperLibSrc (needs : List RefinedHelperNeed) : String :=
+    requested by `needs`, returned as a non-empty `SopLibraryDecl`. -/
+def refinedHelperLibSrc (needs : List RefinedHelperNeed) : SopLibraryDecl :=
   let has (n : RefinedHelperNeed) := needs.contains n
-  let header :=
-    "private structure SopRefinedEquiv (T B : Type) (P : B → Prop) where\n" ++
+  let headerTail :=
     "  toV  : T → B\n" ++
     "  okV  : ∀ x, P (toV x)\n" ++
     "  mkV  : ∀ b, P b → T\n" ++
@@ -497,7 +491,10 @@ def refinedHelperLibSrc (needs : List RefinedHelperNeed) : String :=
       "private theorem rParse_self {T B E : Type} {P : B → Prop} [DecidablePred P] (e : SopRefinedEquiv T B P) (err : E) (x : T) : rParse e err (e.toV x) = .ok x := by simp [rParse, e.okV x, e.etaV x]\n" ++
       "private theorem rParse_ok {T B E : Type} {P : B → Prop} [DecidablePred P] (e : SopRefinedEquiv T B P) (err : E) {b : B} {x : T} (h : rParse e err b = .ok x) : e.toV x = b := by unfold rParse at h; split at h <;> cases h; exact e.toMk _ _\n"
     else ""
-  header ++ hHash ++ hLawfulHash ++ hOrd ++ hDecEq ++ hParse ++ "\n"
+  { symbolName := NonEmptyText.ofLiteral "rIso_"
+    source := NonEmptyText.prependLiteral
+      "private structure SopRefinedEquiv (T B : Type) (P : B → Prop) where\n"
+      (headerTail ++ hHash ++ hLawfulHash ++ hOrd ++ hDecEq ++ hParse ++ "\n") }
 
 /-- Build the 1-line `SopRefinedEquiv` witness definition for a refined wrapper. -/
 private def refinedIsoDefName (w : RefinedWrapperInfo) : String :=
@@ -762,478 +759,31 @@ def planRefinedWrapperEdits
     else
       (edits, skipsRev.reverse)
 
-/-! ### Section 7: Family 2 — Flat Inductive Monadic Bind-Chain Ladder Rewriting -/
-
-/-- One step parsed from a nested `cases hᵢ : eᵢ with | error _ => ... | ok vᵢ => ...` ladder. -/
-structure BindLadderStep where
-  hypName : NonEmptyText
-  valName : NonEmptyText
-  deriving Repr, BEq, DecidableEq
-
-/-- Check whether an `.error` branch line is a trivial `Except.error` contradiction dismissal. -/
-private def isErrorDismissLine (line : String) (hypName : String) : Bool :=
-  let t := line.trimAscii.toString
-  (t.startsWith "| error " && (containsSub t "=> simp [" && containsSub t "at " &&
-      (containsSub t "Except.bind" || containsSub t hypName))) ||
-  (t.startsWith "| error " && containsSub t "=> rw [" && containsSub t "at " && containsSub t "cases ") ||
-  (t.startsWith "| error " && (t.endsWith "=> contradiction" || t.endsWith "=> simp_all" || t.endsWith "=> simp"))
-
-/-- Parse a `cases <h> : <scrut> with` header line, returning `<h>` when matched. -/
-private def parseCasesHeader? (line : String) : Option (Nat × String) :=
-  let ind := leadingSpaces line
-  let t := line.trimAscii.toString
-  if t.startsWith "cases " && containsSub t " : " && t.endsWith " with" then
-    let after := (t.drop 6).toString
-    match after.splitOn " : " with
-    | hNm :: _ :: _ =>
-      let hClean := hNm.trimAscii.toString
-      if isSimpleIdent hClean then some (ind, hClean) else none
-    | _ => none
-  else none
-
-/-- Parse a `| ok <v> =>` line, returning `<v>` and any inline trailing body. -/
-private def parseOkArm? (line : String) : Option (String × String) :=
-  let t := line.trimAscii.toString
-  if t.startsWith "| ok " && containsSub t " =>" then
-    let after := (t.drop 5).toString
-    match after.splitOn "=>" with
-    | vPart :: rest =>
-      let vClean := vPart.trimAscii.toString
-      let tail := "=>".intercalate rest |>.trimAscii.toString
-      if (vClean == "_" || isSimpleIdent vClean) then some (vClean, tail) else none
-    | [] => none
-  else none
-
-/-- Parse a target hypothesis name from a `simp [...] at h` or `rw [...] at h` line. -/
-private def extractAtHyp? (line : String) : Option String :=
-  match line.splitOn " at " with
-  | _ :: rest :: _ =>
-    let tok := rest.trimAsciiStart.toString.takeWhile (fun c => isIdentChar c) |>.toString
-    if tok.isEmpty then none else some tok
-  | _ => none
-
-/-- Check whether `line` is an intermediate `rw [hName] at targetHyp` step after `| ok v =>`. -/
-private def isOkRwLine (line hName targetHyp : String) : Bool :=
-  let t := line.trimAscii.toString
-  t == s!"rw [{hName}] at {targetHyp}"
-
-/-- Walk a nested `cases hᵢ : eᵢ with | error _ => ... | ok vᵢ => ...` ladder starting at `lines`.
-    Handles optional `rw [hᵢ] at targetHyp` lines between `| ok vᵢ =>` and the next `cases`.
-    Returns `(steps, targetHyp, remainingLeafLines)` when at least 2 steps match cleanly. -/
-private def parseBindLadderFrom : (rem : List String) → List BindLadderStep → String →
-    Option (List BindLadderStep × String × List String)
-  | [], _, _ => none
-  | hdr :: errLine :: okLine :: rest, acc, hypAcc =>
-    match parseCasesHeader? hdr with
-    | none =>
-      if acc.length ≥ 2 then some (acc.reverse, hypAcc, hdr :: errLine :: okLine :: rest)
-      else none
-    | some (_, hName) =>
-      if !isErrorDismissLine errLine hName then
-        if acc.length ≥ 2 then some (acc.reverse, hypAcc, hdr :: errLine :: okLine :: rest)
-        else none
-      else
-        let targetHyp? : Option String :=
-          match extractAtHyp? errLine with
-          | some th => some th
-          | none    => if hypAcc.isEmpty then none else some hypAcc
-        match parseOkArm? okLine, targetHyp? with
-        | some (vName, okTail), some targetHyp =>
-          if !hypAcc.isEmpty && hypAcc != targetHyp then
-            if acc.length ≥ 2 then some (acc.reverse, hypAcc, hdr :: errLine :: okLine :: rest)
-            else none
-          else
-            let step : BindLadderStep := {
-              hypName := NonEmptyText.ofOr "h" hName
-              valName := NonEmptyText.ofOr "_" vName
-            }
-            if okTail.isEmpty then
-              match rest with
-              | rwLine :: afterRw =>
-                if isOkRwLine rwLine hName targetHyp then
-                  parseBindLadderFrom afterRw (step :: acc) targetHyp
-                else
-                  parseBindLadderFrom (rwLine :: afterRw) (step :: acc) targetHyp
-              | [] =>
-                if (step :: acc).length ≥ 2 then some ((step :: acc).reverse, targetHyp, [])
-                else none
-            else
-              let nextAcc := step :: acc
-              if nextAcc.length ≥ 2 then
-                some (nextAcc.reverse, targetHyp, okTail :: rest)
-              else none
-        | _, _ =>
-          if acc.length ≥ 2 then some (acc.reverse, hypAcc, hdr :: errLine :: okLine :: rest)
-          else none
-  | rem, acc, hypAcc =>
-    if acc.length ≥ 2 then some (acc.reverse, hypAcc, rem) else none
-termination_by rem => rem.length
-
-/-- Clean a ladder's immediate leaf line (`simp [...] at h`, `subst h`, `rw [...] at h; cases h`).
-    Returns `(finalPat, cleanedLeafLines)`. -/
-private def rewriteLadderLeaf (targetHyp : String) (stepHyps : List String) (leafLines : List String) :
-    (String × List String) :=
-  match leafLines with
-  | [] => (targetHyp, [])
-  | l0 :: rest =>
-    let t0 := l0.trimAscii.toString
-    if t0.startsWith "simp [" && containsSub t0 "Except.bind" && containsSub t0 s!"at {targetHyp}" then
-      match rest with
-      | l1 :: rest2 =>
-        let t1 := l1.trimAscii.toString
-        if t1 == s!"subst {targetHyp}" || t1 == s!"cases {targetHyp}" then
-          ("rfl", rest2)
-        else
-          (targetHyp, rest)
-      | [] => (targetHyp, [])
-    else if t0.startsWith "simp only [" && t0.endsWith s!"at {targetHyp}" &&
-        !containsSub t0 "Except.bind" then
-      let inner := ((t0.drop 11).takeWhile (fun c => c != ']')).toString
-      let args := (inner.splitOn ",").map (fun (s : String) => s.trimAscii.toString) |>.filter (!·.isEmpty)
-      if !args.isEmpty && args.all (fun a => stepHyps.contains a) then
-        -- If `Except.ok.injEq` already stripped the outer `.ok`, collapse double `injection` into one.
-        match rest with
-        | inj1 :: inj2 :: rest2 =>
-          let i1 := inj1.trimAscii.toString
-          let i2 := inj2.trimAscii.toString
-          if i1.startsWith s!"injection {targetHyp} with " && i2.startsWith "injection " then
-            let hMid := (i1.drop s!"injection {targetHyp} with ".length).trimAscii.toString
-            if i2.startsWith s!"injection {hMid} with " then
-              let injInd := String.ofList (List.replicate (leadingSpaces inj1) ' ')
-              let innerBinds := (i2.drop s!"injection {hMid} with ".length).trimAscii.toString
-              (targetHyp, s!"{injInd}injection {targetHyp} with {innerBinds}" :: rest2)
-            else (targetHyp, rest)
-          else (targetHyp, rest)
-        | _ => (targetHyp, rest)
-      else
-        (targetHyp, leafLines)
-    else if t0.startsWith "rw [" && containsSub t0 s!"at {targetHyp}; cases {targetHyp};" then
-      match t0.splitOn s!"cases {targetHyp};" with
-      | _ :: after =>
-        let tail := ("cases " ++ targetHyp ++ ";").intercalate after |>.trimAscii.toString
-        if tail.isEmpty then ("rfl", rest) else ("rfl", tail :: rest)
-      | [] => (targetHyp, leafLines)
-    else if t0.startsWith "rw [" && t0.endsWith s!"at {targetHyp}; cases {targetHyp}" then
-      ("rfl", rest)
-    else
-      (targetHyp, leafLines)
-
-private theorem rewriteLadderLeaf_len_le (targetHyp : String) (stepHyps : List String) (leafLines : List String) :
-    (rewriteLadderLeaf targetHyp stepHyps leafLines).2.length ≤ leafLines.length := by
-  cases leafLines with
-  | nil => simp [rewriteLadderLeaf]
-  | cons l0 rest =>
-    unfold rewriteLadderLeaf
-    dsimp only
-    split
-    · cases rest with
-      | nil => simp
-      | cons l1 rest2 =>
-        dsimp only
-        split <;> simp <;> omega
-    · split
-      · split
-        · cases rest with
-          | nil => simp
-          | cons inj1 r1 =>
-            cases r1 with
-            | nil => simp
-            | cons inj2 rest2 =>
-              dsimp only
-              split <;> simp <;> try omega
-              · split <;> simp <;> try omega
-        · simp
-      · split
-        · split
-          · split <;> simp
-          · simp
-        · split <;> simp
-
-/-- Format the compact `rcases` binding tuple for a monadic bind-chain ladder. -/
-private def formatRcasesBindTuple (steps : List BindLadderStep) (finalPat : String) : String :=
-  let parts := steps.flatMap fun s => [s.valName.raw, s.hypName.raw]
-  "⟨" ++ String.intercalate ", " (parts ++ [finalPat]) ++ "⟩"
-
-private def reindentPrefix (indStr : String) (l0Ind : Nat) : List String → List String
-  | [] => []
-  | ll :: rest =>
-    if ll.trimAscii.toString.isEmpty then
-      ll :: reindentPrefix indStr l0Ind rest
-    else if leadingSpaces ll ≥ l0Ind then
-      let extra := leadingSpaces ll - l0Ind
-      (indStr ++ String.ofList (List.replicate extra ' ') ++ ll.trimAsciiStart.toString) ::
-        reindentPrefix indStr l0Ind rest
-    else
-      -- Stop re-indenting as soon as a line exits the current proof block!
-      ll :: rest
-
-private theorem reindentPrefix_length (indStr : String) (l0Ind : Nat) :
-    ∀ (xs : List String), (reindentPrefix indStr l0Ind xs).length = xs.length
-  | [] => rfl
-  | ll :: rest => by
-    unfold reindentPrefix
-    split
-    · simp [reindentPrefix_length indStr l0Ind rest]
-    · split
-      · simp [reindentPrefix_length indStr l0Ind rest]
-      · rfl
-
-private def reindentFrom (indStr : String) : List String → List String
-  | [] => []
-  | l0 :: lRest =>
-    let l0Ind := leadingSpaces l0
-    let fixed :=
-      if l0.trimAscii.toString.isEmpty then l0
-      else indStr ++ l0.trimAsciiStart.toString
-    fixed :: reindentPrefix indStr l0Ind lRest
-
-private theorem reindentFrom_length (indStr : String) (xs : List String) :
-    (reindentFrom indStr xs).length = xs.length := by
-  cases xs with
-  | nil => rfl
-  | cons _ rs => simp [reindentFrom, reindentPrefix_length]
-
-/-- Rewrite all nested `cases hᵢ : eᵢ with | error _ => ... | ok vᵢ => ...` ladders in a theorem
-    command text. Returns `(rewrittenText, ladderCount)`. -/
-private def rewriteBindLaddersGo (rem acc : List String) (count : Nat) : List String × Nat :=
-  match rem with
-  | [] => (acc.reverse, count)
-  | line :: rest =>
-    match _hL : parseBindLadderFrom (line :: rest) [] "" with
-    | none => rewriteBindLaddersGo rest (line :: acc) count
-    | some (steps, targetHyp, leafLines) =>
-      if _hCons : (line :: rest).length - leafLines.length < 6 then
-        rewriteBindLaddersGo rest (line :: acc) count
-      else
-        let indStr := String.ofList (List.replicate (leadingSpaces line) ' ')
-        let stepHyps := steps.map (·.hypName.raw)
-        let leafPair := rewriteLadderLeaf targetHyp stepHyps leafLines
-        let haveLine :=
-          s!"{indStr}have sopBindOk : ∀ \{ε α β : Type} \{m : Except ε α} \{f : α → Except ε β} \{r : β}, " ++
-          "(Except.bind m f = .ok r) ↔ ∃ x, m = .ok x ∧ f x = .ok r := by intro _ _ _ m _ _; cases m <;> simp [Except.bind]"
-        let (acc', simpLine) :=
-          match acc with
-          | prev :: prevRest =>
-            let pt := prev.trimAscii.toString
-            if pt.startsWith "unfold " && pt.endsWith s!"at {targetHyp}" then
-              let fn := (pt.drop 7).toString
-              let fnClean := match fn.splitOn s!" at {targetHyp}" with | f :: _ => f.trimAscii.toString | [] => ""
-              if !fnClean.isEmpty then
-                (prevRest, s!"{indStr}simp only [{fnClean}, bind, sopBindOk, Except.ok.injEq] at {targetHyp}")
-              else
-                (acc, s!"{indStr}simp only [bind, sopBindOk, Except.ok.injEq] at {targetHyp}")
-            else if pt.startsWith "simp only [" && containsSub pt "Except.bind" && pt.endsWith s!"at {targetHyp}" then
-              let inner := ((pt.drop 11).takeWhile (fun c => c != ']')).toString
-              let keep := (inner.splitOn ",").map (fun (s : String) => s.trimAscii.toString)
-                |>.filter (fun (s : String) => !s.isEmpty && s != "bind" && s != "Except.bind")
-              let args := String.intercalate ", " (keep ++ ["bind", "sopBindOk", "Except.ok.injEq"])
-              (prevRest, s!"{indStr}simp only [{args}] at {targetHyp}")
-            else
-              (acc, s!"{indStr}simp only [bind, sopBindOk, Except.ok.injEq] at {targetHyp}")
-          | [] =>
-            (acc, s!"{indStr}simp only [bind, sopBindOk, Except.ok.injEq] at {targetHyp}")
-        let rcasesLine := s!"{indStr}rcases {targetHyp} with {formatRcasesBindTuple steps leafPair.1}"
-        rewriteBindLaddersGo (reindentFrom indStr leafPair.2) (rcasesLine :: simpLine :: haveLine :: acc') (count + 1)
-termination_by rem.length
-decreasing_by
-  · simp_wf
-  · simp_wf
-  · have hLen : leafPair.2.length ≤ leafLines.length :=
-      rewriteLadderLeaf_len_le targetHyp stepHyps leafLines
-    have hReind : (reindentFrom indStr leafPair.2).length = leafPair.2.length :=
-      reindentFrom_length indStr leafPair.2
-    exact Nat.lt_of_le_of_lt (Nat.le_trans (Nat.le_of_eq hReind) hLen) (by
-      have : ¬ (line :: rest).length - leafLines.length < 6 := _hCons
-      omega)
-
-private def rewriteBindLaddersInLines (lines : List String) : List String × Nat :=
-  rewriteBindLaddersGo lines [] 0
-
-/-- Scan a module's commands and construct Family 2 `SopCandidateEdit`s for theorem declarations
-    containing nested monadic `Except.bind` unpacking ladders over flat inductives (`numIndices = 0`). -/
-def planCodecRoundTripEdits
-    (flats : List FlatInductiveInfo)
-    (cmdsWithNs : List (ParsedCommand × Name × Name))
-    (src : SourceBytes)
-    (protectedNames : Std.HashSet String) :
-    List SopCandidateEdit × List SopSkipReason :=
-  if flats.isEmpty then ([], [])
-  else if containsSub (sliceUtf8 src.raw 0 src.size) "have sopBindOk" then
-    ([], [])
-  else
-    let fallbackFlat := flats.head?
-    let res := cmdsWithNs.foldl (init := ([], [])) fun (edits, skips) (cmd, nsNm, fullNm) =>
-      let txt := sliceUtf8 src.raw cmd.anchor.span.startByte.val cmd.anchor.span.endByte.val
-      let firstLine := match txt.splitOn "\n" with | l :: _ => l.trimAscii.toString | [] => ""
-      let isThm := firstLine.startsWith "theorem " || firstLine.startsWith "private theorem " ||
-        (firstLine.startsWith "@[" && containsSub firstLine "theorem ")
-      if !isThm then (edits, skips)
-      else if isProtectedDeclName protectedNames fullNm then
-        if containsSub txt "Except.bind" && containsSub txt "| error " then
-          (edits, .protectedDecl (NonEmptyText.ofOr "<decl>" fullNm.toString) :: skips)
-        else (edits, skips)
-      else if !containsSub txt "| error " || !containsSub txt "cases " then
-        (edits, skips)
-      else
-        let (newLines, ladderCnt) := rewriteBindLaddersInLines (txt.splitOn "\n")
-        if ladderCnt == 0 then (edits, skips)
-        else
-          let newTxt := String.intercalate "\n" newLines
-          if newTxt.utf8ByteSize ≥ txt.utf8ByteSize then (edits, skips)
-          else
-            match SourceBytes.parse newTxt.toUTF8, fallbackFlat with
-            | .ok sb, some fi =>
-              let e : SopCandidateEdit := {
-                edit := {
-                  declName    := NonEmptyText.ofOr "<thm>" fullNm.toString
-                  span        := cmd.anchor.span
-                  replacement := sb
-                  family      := .taggedCodecRoundTrip
-                }
-                enclosingNs := NonEmptyText.ofOr "<root>" nsNm.toString
-                needs       := []
-                wrapperName := fi.typeName
-                indexStatus := fi.indexStatus
-              }
-              (e :: edits, skips)
-            | _, _ => (edits, skips)
-    (res.1.reverse, res.2.reverse)
-
-/-! ### Section 8: Family 3 — Flat Inductive Structural Mismatch Arm Collapse -/
-
-/-- Detect consecutive cross-constructor mismatch arm lines of the form
-    `| .c₁ ..., .c₂ ..., h | ... => by` sharing a single closing `simp [...] at h` body
-    in an `eq_of_beq` / `beq_iff_eq` theorem over a flat inductive (`numIndices = 0`). -/
-private def collapseMismatchArms? (cmdText : String) : Option String :=
-  let lines := cmdText.splitOn "\n"
-  let isEqOfBeq :=
-    match lines with
-    | l0 :: _ =>
-      (containsSub l0 "eq_of_beq" || containsSub l0 "beq_iff_eq") &&
-      (containsSub l0 "theorem " )
-    | [] => false
-  if !isEqOfBeq then none
-  else
-    -- Find trailing block: ≥ 2 lines starting with `| .` containing `|` alternatives, ending in `=> by`
-    -- followed by a single `simp [...] at h` line.
-    let rec findTail (rev : List String) (seenClose : List String) (mismatchLines : List String) :
-        Option (List String × String × String) :=
-      match rev with
-      | [] => none
-      | l :: rest =>
-        let t := l.trimAscii.toString
-        if mismatchLines.isEmpty && seenClose.isEmpty then
-          if t.startsWith "simp [" && containsSub t "] at " then
-            findTail rest [l] []
-          else none
-        else if !seenClose.isEmpty && mismatchLines.isEmpty then
-          if t.startsWith "| ." && containsSub t " => by" then
-            findTail rest seenClose [l]
-          else none
-        else
-          if t.startsWith "| ." && (containsSub t " | ." || containsSub t " => by") then
-            findTail rest seenClose (l :: mismatchLines)
-          else if mismatchLines.length ≥ 2 then
-            match seenClose with
-            | [closeL] => some ((l :: rest).reverse, firstStr mismatchLines "", closeL)
-            | _ => none
-          else none
-    match findTail lines.reverse [] [] with
-    | none => none
-    | some (prefixLines, sampleArm, closeLine) =>
-      -- Verify arity: `| .a, .b, h` has 3 comma-separated arguments -> `| _, _, h => by`.
-      let firstAlt := match sampleArm.splitOn " | " with | a :: _ => a | [] => sampleArm
-      let args := firstAlt.trimAscii.toString.drop 1 |>.toString |>.splitOn ","
-      match args.reverse with
-      | lastArg :: prevArgs =>
-        let hClean := (optStr (lastArg.splitOn "=>" |>.head?) "").trimAscii.toString
-        if hClean.isEmpty || prevArgs.length != 2 then none
-        else
-          let indStr := String.ofList (List.replicate (leadingSpaces sampleArm) ' ')
-          let wildArm := s!"{indStr}| _, _, {hClean} => by"
-          let out := String.intercalate "\n" (prefixLines ++ [wildArm, closeLine])
-          if out.utf8ByteSize < cmdText.utf8ByteSize then some out else none
-      | [] => none
-where
-  firstStr (xs : List String) (d : String) : String :=
-    match xs with
-    | x :: _ => x
-    | []     => d
-  optStr (o : Option String) (d : String) : String :=
-    match o with
-    | some x => x
-    | none   => d
-
-/-- Scan a module's commands and construct Family 3 `SopCandidateEdit`s collapsing bloated
-    cross-constructor mismatch arms in `eq_of_beq` / `beq_iff_eq` theorems. -/
-def planFlatInductiveLawEdits
-    (flats : List FlatInductiveInfo)
-    (cmdsWithNs : List (ParsedCommand × Name × Name))
-    (src : SourceBytes)
-    (protectedNames : Std.HashSet String) :
-    List SopCandidateEdit × List SopSkipReason :=
-  match flats.head? with
-  | none => ([], [])
-  | some fi =>
-    let res := cmdsWithNs.foldl (init := ([], [])) fun (edits, skips) (cmd, nsNm, fullNm) =>
-      let txt := sliceUtf8 src.raw cmd.anchor.span.startByte.val cmd.anchor.span.endByte.val
-      if isProtectedDeclName protectedNames fullNm then (edits, skips)
-      else
-        match collapseMismatchArms? txt with
-        | none => (edits, skips)
-        | some newTxt =>
-          match SourceBytes.parse newTxt.toUTF8 with
-          | .ok sb =>
-            let e : SopCandidateEdit := {
-              edit := {
-                declName    := NonEmptyText.ofOr "<thm>" fullNm.toString
-                span        := cmd.anchor.span
-                replacement := sb
-                family      := .flatInductiveLaws
-              }
-              enclosingNs := NonEmptyText.ofOr "<root>" nsNm.toString
-              needs       := []
-              wrapperName := fi.typeName
-              indexStatus := fi.indexStatus
-            }
-            (e :: edits, skips)
-          | .error _ => (edits, skips)
-    (res.1.reverse, res.2.reverse)
-
-/-! ### Section 9: Module-Level Fast Gate & Plan Assembly -/
+/-! ### Section 7: Module-Level Fast Gate & Plan Assembly -/
 
 /-- Fast zero-elaboration check used by `Trampoline` to detect whether `modName` may contain
     generic SOP / `RefinedEquiv` factoring candidates. -/
 def moduleHasGenericSopCandidates (env : Environment) (modName : String) (src : SourceBytes) : Bool :=
   let txt := sliceUtf8 src.raw 0 src.size
   let (wrappers, _) := detectRefinedWrappersInModule env modName
-  let hasRefined :=
-    wrappers.length ≥ 2 &&
-    !containsSub txt "structure SopRefinedEquiv" &&
-    (containsSub txt "instance : Hashable " ||
-     containsSub txt "instance : LawfulHashable " ||
-     containsSub txt "instance : Ord " ||
-     containsSub txt "ByteArray.ext")
-  let hasCodecLadder :=
-    !containsSub txt "have sopBindOk" &&
-    containsSub txt "Except.bind" &&
-    containsSub txt "| error "
-  let hasLawArms :=
-    (containsSub txt "eq_of_beq" || containsSub txt "beq_iff_eq") &&
-    containsSub txt " | ."
-  hasRefined || hasCodecLadder || hasLawArms
+  wrappers.length ≥ 2 &&
+  !containsSub txt "structure SopRefinedEquiv" &&
+  (containsSub txt "instance : Hashable " ||
+   containsSub txt "instance : LawfulHashable " ||
+   containsSub txt "instance : Ord " ||
+   containsSub txt "ByteArray.ext")
 
-/-- Assemble a proof-carrying `GenericSopPlan` from validated candidate edits and an optional
-    helper emission block, refusing any non-flat inductive, empty edit list, or non-shrinking
-    result. -/
+/-- Assemble a proof-carrying `GenericSopPlan` from validated candidate edits and a non-empty
+    `SopLibraryDecl`, refusing any non-flat inductive, empty edit list, unreferenced symbol,
+    wildcard mismatch arm, or non-shrinking result. -/
 def buildPlanFromCandidateEdits
     (family : SopFamilyKind)
     (helperAnchor : SubtreeAnchor)
-    (helperSrcText : String)
+    (helperDecl : SopLibraryDecl)
     (cands : List SopCandidateEdit)
     (beforeBytes afterBytes beforeCst afterCst : Nat) :
     Except SopSkipReason GenericSopPlan :=
-  match SourceBytes.parse helperSrcText.toUTF8 with
+  match SourceBytes.parse helperDecl.source.raw.toUTF8 with
   | .error _ => .error .nonShrinking
   | .ok helperSb =>
     mkGenericSopPlan?
@@ -1242,6 +792,7 @@ def buildPlanFromCandidateEdits
       (cands.map (·.indexStatus))
       helperAnchor
       helperSb
+      helperDecl.symbolName
       (cands.map (·.edit))
       beforeBytes afterBytes beforeCst afterCst
 
@@ -1274,7 +825,7 @@ def assemblePlansForFamily
     (src : SourceBytes)
     (baseCst : Nat)
     (cands : List SopCandidateEdit)
-    (helperSrcFor : List SopCandidateEdit → String) :
+    (helperFor : List SopCandidateEdit → SopLibraryDecl) :
     List GenericSopPlan × List SopSkipReason :=
   if cands.isEmpty then ([], [])
   else
@@ -1284,15 +835,15 @@ def assemblePlansForFamily
       match group with
       | [] => (plans, skips)
       | first :: _ =>
-        let helperText := helperSrcFor group
+        let helperDecl := helperFor group
         let deltaRemoved := group.foldl (fun acc c => acc + c.edit.span.len) 0
-        let deltaInserted := group.foldl (fun acc c => acc + c.edit.replacement.size) helperText.utf8ByteSize
+        let deltaInserted := group.foldl (fun acc c => acc + c.edit.replacement.size) helperDecl.source.raw.utf8ByteSize
         let estAfterBytes := src.size + deltaInserted - deltaRemoved
         let earliestSpan :=
           group.foldl (init := first.edit.span) fun best c =>
             if c.edit.span.startByte.val < best.startByte.val then c.edit.span else best
         let hAnchor := insertAnchorAt earliestSpan
-        match buildPlanFromCandidateEdits family hAnchor helperText group
+        match buildPlanFromCandidateEdits family hAnchor helperDecl group
             src.size estAfterBytes baseCst (if baseCst > 0 then baseCst - 1 else 0) with
         | .ok plan => (plan :: plans, skips)
         | .error reason => (plans, reason :: skips)
