@@ -539,6 +539,7 @@ private def planSopLcaAppend (preLoaded : LoadedRepoEnv) (orderedNames : List St
   let dummyLib := some (NonEmptyText.ofLiteral "SopNP")
   let mut codecMods : List String := []
   let mut beqMods : List String := []
+  let mut totalSavings : Nat := 0
   for (modName, flatCodes) in candMods do
     if let some (relPath, _, imports, origBytes) := metaMap[modName]? then
       match SourceBytes.parse origBytes with
@@ -558,16 +559,25 @@ private def planSopLcaAppend (preLoaded : LoadedRepoEnv) (orderedNames : List St
           let cmdsWithNs := AspergillusV2.Temper.Hoist.collectCommandsWithNamespace cmds
           let modEnv := preLoaded.env.setMainModule (AspergillusV2.Temper.BundleShrinkSupport.parseDottedName modName)
           let baseCst := cmds.length + 1
-          if let some wireOps := wireOps? then
-            let (c2, d2) := AspergillusV2.Temper.GenericSop.planSopCodecEdits modEnv flatCodes cmdsWithNs sb protectedDefNames wireOps fieldCodecs true
-            if !(AspergillusV2.Temper.GenericSop.buildSopPlans sb baseCst dummyLib c2 d2 [] []).1.isEmpty then
-              codecMods := modName :: codecMods
+          let (c2, d2) :=
+            match wireOps? with
+            | some wireOps => AspergillusV2.Temper.GenericSop.planSopCodecEdits modEnv flatCodes cmdsWithNs sb protectedDefNames wireOps fieldCodecs true
+            | none => ([], [])
           let (c3, d3) := AspergillusV2.Temper.GenericSop.planSopBeqEdits modEnv flatCodes cmdsWithNs protectedDefNames fieldBeqs true
-          if !(AspergillusV2.Temper.GenericSop.buildSopPlans sb baseCst dummyLib [] [] c3 d3).1.isEmpty then
-            beqMods := modName :: beqMods
+          let (plans, _) := AspergillusV2.Temper.GenericSop.buildSopPlans sb baseCst dummyLib c2 d2 c3 d3
+          for p in plans do
+            totalSavings := totalSavings + (p.beforeBytes.val - p.afterBytes.val)
+            match p.family with
+            | .taggedCodecRoundTrip => codecMods := modName :: codecMods
+            | .flatInductiveLaws => beqMods := modName :: beqMods
+            | .refinedWrapper => pure ()
   let realSopMods := (codecMods ++ beqMods).eraseDups
   if realSopMods.length < 2 then return (none, diags.reverse)
-  let pureMods : Std.HashSet String := selectedMods.foldl (fun s m => s.insert m.raw) {}
+  let valPfxs := preLoaded.disc.snapshot.libs.map fun l => l.name.raw ++ ".Types.Values"
+  let pureMods : Std.HashSet String :=
+    selectedMods.foldl (init := {}) fun s m =>
+      if valPfxs.any fun p => m.raw == p || m.raw.startsWith (p ++ ".") then s
+      else s.insert m.raw
   match AspergillusV2.Temper.BundleShrinkSupport.findSopLibraryHomeModule orderedNames realSopMods localDepsMap pureMods with
   | none => return (none, diags.reverse)
   | some lcaMod =>
@@ -578,7 +588,9 @@ private def planSopLcaAppend (preLoaded : LoadedRepoEnv) (orderedNames : List St
         [(AspergillusV2.Temper.GenericSop.sopCoreLibDecl false).source.raw] ++
         (if !codecMods.isEmpty then [(AspergillusV2.Temper.GenericSop.sopCodecLibDecl false).source.raw] else []) ++
         (if !beqMods.isEmpty then [(AspergillusV2.Temper.GenericSop.sopBeqLibDecl false).source.raw] else [])
-      return (some (lcaFp, lcaBytes, ("\n\n" ++ String.intercalate "\n" parts ++ "\n").toUTF8), diags.reverse)
+      let libBytes := ("\n\n" ++ String.intercalate "\n" parts ++ "\n").toUTF8
+      if totalSavings ≤ libBytes.size then return (none, diags.reverse)
+      return (some (lcaFp, lcaBytes, libBytes), diags.reverse)
 
 private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv)
     (modSel : ModuleSelection) (rebuild : RebuildPolicy) : IO Event := do
