@@ -7,6 +7,9 @@ import AspergillusV2.Temper.Local
 import AspergillusV2.Temper.Hoist
 import AspergillusV2.Temper.GenericSop.Types
 import AspergillusV2.Temper.GenericSop.Reflect
+import AspergillusV2.Temper.GenericSop.CoreLib
+import AspergillusV2.Temper.GenericSop.CodecLib
+import AspergillusV2.Temper.GenericSop.BeqLib
 import AspergillusV2.TypeDoctrine
 
 /-!
@@ -700,12 +703,23 @@ def planRefinedWrapperEdits
 def moduleHasGenericSopCandidates (env : Environment) (modName : String) (src : SourceBytes) : Bool :=
   let txt := sliceUtf8 src.raw 0 src.size
   let (wrappers, _) := detectRefinedWrappersInModule env modName
-  wrappers.length ≥ 2 &&
-  !containsSub txt "structure SopRefinedEquiv" &&
-  (containsSub txt "instance : Hashable " ||
-   containsSub txt "instance : LawfulHashable " ||
-   containsSub txt "instance : Ord " ||
-   containsSub txt "ByteArray.ext")
+  (wrappers.length ≥ 2 &&
+   !containsSub txt "structure SopRefinedEquiv" &&
+   (containsSub txt "instance : Hashable " ||
+    containsSub txt "instance : LawfulHashable " ||
+    containsSub txt "instance : Ord " ||
+    containsSub txt "ByteArray.ext")) ||
+  let (flats, _) := detectFlatInductivesInModule env modName
+  flats.any (fun f => f.ctorCount.val ≥ 2)
+
+/-- Assemble a proof-carrying `GenericSopPlan` with an optional (possibly empty when a shared
+    LCA library is imported) `helperSrc` while still proving `usageWitness` against `sopSymbolUsed`. -/
+def buildPlanWithOptionalHeader
+    (family : SopFamilyKind) (helperAnchor : SubtreeAnchor) (helperSrc : SourceBytes)
+    (sopSymbolUsed : NonEmptyText) (cands : List SopCandidateEdit)
+    (beforeBytes afterBytes beforeCst afterCst : Nat) : Except SopSkipReason GenericSopPlan :=
+  mkGenericSopPlan? family ((cands.map (·.wrapperName)).eraseDups) (cands.map (·.indexStatus))
+    helperAnchor helperSrc sopSymbolUsed (cands.map (·.edit)) beforeBytes afterBytes beforeCst afterCst
 
 /-- Assemble a proof-carrying `GenericSopPlan` from validated candidate edits and a non-empty
     `SopLibraryDecl`, refusing any non-flat inductive, empty edit list, unreferenced symbol,
@@ -720,15 +734,8 @@ def buildPlanFromCandidateEdits
   match SourceBytes.parse helperDecl.source.raw.toUTF8 with
   | .error _ => .error .nonShrinking
   | .ok helperSb =>
-    mkGenericSopPlan?
-      family
-      ((cands.map (·.wrapperName)).eraseDups)
-      (cands.map (·.indexStatus))
-      helperAnchor
-      helperSb
-      helperDecl.symbolName
-      (cands.map (·.edit))
-      beforeBytes afterBytes beforeCst afterCst
+    buildPlanWithOptionalHeader family helperAnchor helperSb helperDecl.symbolName
+      cands beforeBytes afterBytes beforeCst afterCst
 
 /-- Extract the module's non-auxiliary user constants from `preEnv` without re-elaborating baseline
     (skips compiler-generated match/recursor/sparseCasesOn auxiliaries whose names shift across
@@ -781,5 +788,140 @@ def assemblePlansForFamily
             src.size estAfterBytes baseCst (if baseCst > 0 then baseCst - 1 else 0) with
         | .ok plan => (plan :: plans, skips)
         | .error reason => (plans, reason :: skips)
+
+/-- Structurally discover a concrete `SopWireOps` value definition in `env`. -/
+def discoverWireOpsExpr? (env : Environment) : Option NonEmptyText :=
+  AspergillusV2.KernelEnv.foldConstants env none fun acc nm ci =>
+    if acc.isSome || nm.isInternal || nm.hasMacroScopes then acc
+    else match ci with
+      | .defnInfo dv =>
+        let ty := AspergillusV2.KernelEnv.peelMData dv.type
+        match ty.getAppFn.constName? with
+        | some hd => if !ty.isForall && sopLeafName hd.toString == "SopWireOps" then some (NonEmptyText.ofOr "wireOps" (AspergillusV2.KernelEnv.userName nm).toString) else acc
+        | none => acc
+      | _ => acc
+
+/-- Structurally discover field `SopCodec` instances and leaf `(enc, dec, rt)` triples in `env`. -/
+def discoverFieldCodecs (env : Environment) : Std.HashMap String String :=
+  let openK := AspergillusV2.KernelEnv.peelMData
+  let eqFn? (ai oi : Nat) (e : Expr) : Option Name :=
+    let e := openK e
+    if e.getAppFn.constName? != some ``Eq then none
+    else match e.getAppArgs.toList with
+      | [_, l, r] =>
+        let (l, r) := (openK l, openK r)
+        match l.getAppFn.constName?, l.getAppArgs.toList, r.getAppFn.constName?, r.getAppArgs.toList with
+        | some fn, [a], some rk, [_, _, v] => if rk == ``Except.ok && openK a == .bvar ai && openK v == .bvar oi then some fn else none
+        | _, _, _, _ => none
+      | _ => none
+  let isExFn (fn : Name) (dS rS : String) : Bool :=
+    match env.find? fn with
+    | some (.defnInfo dv) => match openK dv.type with
+      | .forallE _ d b _ =>
+        let b := openK b
+        !b.hasLooseBVars && renderTypeExpr? d == some dS && b.getAppFn.constName? == some ``Except &&
+          match b.getAppArgs.toList with | [_, r] => renderTypeExpr? r == some rS | _ => false
+      | _ => false
+    | _ => false
+  let (direct, triples) := AspergillusV2.KernelEnv.foldConstants env (({} : Std.HashMap String String), ([] : List (String × String))) fun (m, ts) nm ci =>
+    if nm.isInternal || nm.hasMacroScopes then (m, ts)
+    else match ci with
+      | .defnInfo dv =>
+        let ty := openK dv.type
+        match ty.getAppFn.constName?, ty.getAppArgs.toList with
+        | some hd, [_, _, _, tArg] =>
+          if !ty.isForall && sopLeafName hd.toString == "SopCodec" then
+            match renderTypeExpr? tArg with
+            | some tStr => let c := (AspergillusV2.KernelEnv.userName nm).toString; ((m.insert tStr c).insert (sopLeafName tStr) c, ts)
+            | none => (m, ts)
+          else (m, ts)
+        | _, _ => (m, ts)
+      | .thmInfo tv =>
+        match openK tv.type with
+        | .forallE _ tTy (.forallE _ wTy (.forallE _ hTy cTy _) biW) biX =>
+          match renderTypeExpr? tTy, renderTypeExpr? wTy, eqFn? 1 0 hTy, eqFn? 1 2 cTy with
+          | some tStr, some wStr, some eFn, some dFn =>
+            if isExFn eFn tStr wStr && isExFn dFn wStr tStr then
+              let u := AspergillusV2.KernelEnv.userName
+              let rtRef := if biX == .default && biW == .default then (u nm).toString else s!"@{u nm}"
+              (m, (tStr, s!"⟨{u eFn}, {u dFn}, {rtRef}⟩") :: ts)
+            else (m, ts)
+          | _, _, _, _ => (m, ts)
+        | _ => (m, ts)
+      | _ => (m, ts)
+  triples.foldl (init := direct) fun m (tStr, expr) =>
+    let m1 := if m.contains tStr then m else m.insert tStr expr
+    let lf := sopLeafName tStr; if m1.contains lf then m1 else m1.insert lf expr
+
+/-- Structurally discover field `SopBeq` instances in `env`. -/
+def discoverFieldBeqs (env : Environment) : Std.HashMap String String :=
+  AspergillusV2.KernelEnv.foldConstants env {} fun m nm ci =>
+    if nm.isInternal || nm.hasMacroScopes then m
+    else match ci with
+      | .defnInfo dv =>
+        let ty := AspergillusV2.KernelEnv.peelMData dv.type
+        match ty.getAppFn.constName?, ty.getAppArgs.toList with
+        | some hd, [tArg] =>
+          if !ty.isForall && sopLeafName hd.toString == "SopBeq" then
+            match renderTypeExpr? tArg with
+            | some tStr => let c := (AspergillusV2.KernelEnv.userName nm).toString; (m.insert tStr c).insert (sopLeafName tStr) c
+            | none => m
+          else m
+        | _, _ => m
+      | _ => m
+
+/-- Assemble Family 2 (`taggedCodecRoundTrip`) and Family 3 (`flatInductiveLaws`) SOP plans,
+    deduplicating per-inductive `sopEquiv_<Leaf>` onto the earliest edit and omitting shared
+    libraries when `sharedLibImport?.isSome` or already present in `src`. -/
+def buildSopPlans (src : SourceBytes) (baseCst : Nat) (sharedLibImport? : Option NonEmptyText)
+    (c2 : List SopCandidateEdit) (d2 : List SopLibraryDecl) (c3 : List SopCandidateEdit) (d3 : List SopLibraryDecl) :
+    List GenericSopPlan × List SopSkipReason :=
+  let srcTxt := sliceUtf8 src.raw 0 src.size
+  let (needCore, needCodec, needBeq) :=
+    (sharedLibImport?.isNone && !containsSub srcTxt "SopNP",
+     sharedLibImport?.isNone && !containsSub srcTxt "SopCodec",
+     sharedLibImport?.isNone && !containsSub srcTxt "SopBeq")
+  let minStart (cs : List SopCandidateEdit) : Option Nat :=
+    cs.foldl (init := none) fun b c => let s := c.edit.span.startByte.val; match b with | none => some s | some x => some (min x s)
+  let findSrc (ds : List SopLibraryDecl) (sym : String) : String :=
+    match ds.find? (·.symbolName.raw == sym) with | some d => d.source.raw | none => ""
+  let prependAt (cs : List SopCandidateEdit) (st : Nat) (pfx : String) : List SopCandidateEdit :=
+    if pfx.isEmpty then cs else cs.map fun c =>
+      if c.edit.span.startByte.val == st then
+        let cur := sliceUtf8 c.edit.replacement.raw 0 c.edit.replacement.size
+        match SourceBytes.parse (pfx ++ "\n" ++ cur).toUTF8 with | .ok sb => { c with edit := { c.edit with replacement := sb } } | .error _ => c
+      else c
+  let assemblePair (g2 g3 : List SopCandidateEdit) : Option GenericSopPlan × Option GenericSopPlan × List SopSkipReason :=
+    let tys := ((g2 ++ g3).map (·.wrapperName.raw)).eraseDups
+    let (g2', g3') := tys.foldl (init := (g2, g3)) fun (a2, a3) ty =>
+      let lf := sopLeafName ty
+      let (m2, m3) := (minStart (a2.filter (·.wrapperName.raw == ty)), minStart (a3.filter (·.wrapperName.raw == ty)))
+      let eqS := let s := findSrc d2 s!"sopEquiv_{lf}"; if s.isEmpty then findSrc d3 s!"sopEquiv_{lf}" else s
+      let eqIn2 := match m2, m3 with | some s2, some s3 => s2 ≤ s3 | some _, none => true | _, _ => false
+      (match m2 with | some s2 => prependAt a2 s2 ((if eqIn2 then eqS else "") ++ findSrc d2 s!"sopCodecs_{lf}") | none => a2,
+       match m3 with | some s3 => prependAt a3 s3 ((if !eqIn2 then eqS else "") ++ findSrc d3 s!"sopBeqAll_{lf}") | none => a3)
+    let coreIn2 := match minStart g2', minStart g3' with | some s2, some s3 => s2 ≤ s3 | some _, none => true | _, _ => false
+    let mkOne (fam : SopFamilyKind) (grp : List SopCandidateEdit) (libStr : String) :=
+      match grp with
+      | [] => (none, [])
+      | first :: _ =>
+        let earliest := grp.foldl (init := first.edit.span) fun b c => if c.edit.span.startByte.val < b.startByte.val then c.edit.span else b
+        let hSb := if libStr.isEmpty then SourceBytes.empty else match SourceBytes.parse libStr.toUTF8 with | .ok sb => sb | .error _ => SourceBytes.empty
+        let estAfter := src.size + grp.foldl (fun a c => a + c.edit.replacement.size) hSb.size - grp.foldl (fun a c => a + c.edit.span.len) 0
+        match buildPlanWithOptionalHeader fam (insertAnchorAt earliest) hSb (NonEmptyText.ofLiteral "sopEquiv_") grp src.size estAfter baseCst (if baseCst > 0 then baseCst - 1 else 0) with
+        | .ok p => (some p, []) | .error r => (none, [r])
+    let l2 := (if needCore && coreIn2 then (sopCoreLibDecl true).source.raw ++ "\n" else "") ++ (if needCodec then (sopCodecLibDecl true).source.raw ++ "\n" else "")
+    let l3 := (if needCore && !coreIn2 then (sopCoreLibDecl true).source.raw ++ "\n" else "") ++ (if needBeq then (sopBeqLibDecl true).source.raw ++ "\n" else "")
+    let ((p2?, s2), (p3?, s3)) := (mkOne .taggedCodecRoundTrip g2' l2, mkOne .flatInductiveLaws g3' l3)
+    (p2?, p3?, s2 ++ s3)
+  ((c2 ++ c3).map (·.enclosingNs.raw)).eraseDups.foldl (init := ([], [])) fun (plans, skips) ns =>
+    let (g2, g3) := (c2.filter (·.enclosingNs.raw == ns), c3.filter (·.enclosingNs.raw == ns))
+    let (p2?, p3?, sk) := assemblePair g2 g3
+    let (p2?, p3?, sk) :=
+      if !g2.isEmpty && !g3.isEmpty && p2?.isNone && p3?.isSome then let (_, q3?, sk3) := assemblePair [] g3; (none, q3?, sk ++ sk3)
+      else if !g2.isEmpty && !g3.isEmpty && p2?.isSome && p3?.isNone then let (q2?, _, sk2) := assemblePair g2 []; (q2?, none, sk ++ sk2)
+      else (p2?, p3?, sk)
+    let ps := (match p2? with | some p => [p] | none => []) ++ (match p3? with | some p => [p] | none => [])
+    (plans ++ ps, skips ++ sk)
 
 end AspergillusV2.Temper.GenericSop
