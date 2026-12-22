@@ -9,7 +9,9 @@ import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
 import AspergillusV2.Temper.Local
 import AspergillusV2.Temper.Hoist
+import AspergillusV2.Temper.PolyHoist
 import AspergillusV2Shell.TemperOps
+import AspergillusV2Shell.TemperPolyHoistOps
 import AspergillusV2Shell.CertificateOps
 
 /-!
@@ -39,7 +41,9 @@ open AspergillusV2.SyntaxPatch
 open AspergillusV2.ShellSupport
 open AspergillusV2.Temper.Local
 open AspergillusV2.Temper.Hoist
+open AspergillusV2.Temper.PolyHoist
 open AspergillusV2Shell.TemperOps
+open AspergillusV2Shell.TemperPolyHoistOps
 
 /-- When stripping no-op `subst`/`clear`/`rw [hv]` tactics leaves a broken subgoal (or an empty
     `by` block), probe the fixed deterministic fallback sequence (`rfl`, `simp`, `omega`, `grind`,
@@ -407,114 +411,54 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
     (baseElab.newConstants.toList.map fun (n, _) => (userName n).toString)
   let baseLocalNames := baseElab.newConstants.toList.map (·.1)
   let effAvailMods := if availableMods.isEmpty then [moduleName] else availableMods
-  -- Assemble validated `HoistClusterInput`s for clusters whose members reside in this file.
-  let mut clusterInputs : List HoistClusterInput := []
-  let mut earlyCollisions : List NonEmptyText := []
-  let mut earlyNoStem : Nat := 0
-  let earlyErrorsRef ← IO.mkRef ([] : List NonEmptyText)
+  -- Pass A (`PolyHoist`): constructive single-shot `MetaM` dependent pattern anti-unification
+  -- over BOTH Channel A `HoistSourceCluster`s AND polymorphic multi-declaration clusters.
+  let (polyInputs, polyCollisions, polyNoStem, polyDiags) ←
+    collectPolyHoistCandidates baseEnv moduleName fileName src baseElab cmds
+      protectedRoots effAvailMods existingDecls selectedClusters [] 0
+  let mut clusterInputs : List HoistClusterInput := polyInputs.reverse
+  let mut earlyCollisions : List NonEmptyText := polyCollisions.reverse
+  let mut earlyNoStem : Nat := polyNoStem
+  let earlyErrorsRef ← IO.mkRef (polyDiags.reverse.map (·.toNonEmptyText))
   let recordErr (stage detail : String) : IO Unit := do
     earlyErrorsRef.modify fun es => (HoistDiagnostic.mkText stage detail).toNonEmptyText :: es
-  let mut nextId : Nat := 0
+  let polyClaimedNames : List String :=
+    polyInputs.flatMap fun inp => inp.members.map (·.declName.raw)
+  let mut nextId : Nat := polyInputs.length
   for sc in selectedClusters do
     let members := sc.members
+    let mNames := members.map (·.declName.raw)
     let isStitch := match sc with | .stitch _ => true | .antiUnify _ => false
-    let memberCmds : Option (List (CloneMember × ParsedCommand × Lean.Syntax × Lean.Syntax)) :=
-      members.mapM fun m =>
-        match findDeclCommandByUserName? cmds m.declName.raw with
-        | none => none
-        | some (cmd, _, _) =>
-          match commandSigAndVal? cmd.stx with
+    if isStitch && !mNames.any (fun nm => polyClaimedNames.contains nm) then
+      let memberCmds : Option (List (CloneMember × ParsedCommand × Lean.Syntax × Lean.Syntax)) :=
+        members.mapM fun m =>
+          match findDeclCommandByUserName? cmds m.declName.raw with
           | none => none
-          | some (sig, val) =>
-            match declValSimpleRhs? val with
+          | some (cmd, _, _) =>
+            match commandSigAndVal? cmd.stx with
             | none => none
-            | some rhs => some (m, cmd, sig, rhs)
-    match memberCmds with
-    | none => pure ()
-    | some mRows =>
-      match mRows with
-      | [] | [_] => pure ()
-      | (_, firstCmd, firstSig, _) :: _ =>
-        let rhss := mRows.map (fun (_, _, _, rhs) => rhs)
-        let (baseBinders, baseNames) := extractBinderParams src firstSig
-        let retTyStr := extractTypeSpecText src firstSig
-        let mNames := members.map (·.declName.raw)
-        let minStart := mRows.foldl (init := firstCmd.anchor.span.startByte.val) fun acc (_, c, _, _) =>
-          min acc c.anchor.span.startByte.val
-        let (enclosingNs, openHeader, closeFooter) := activeScopeHeader src cmds minStart
-        let beforeCst := rhss.foldl (fun acc r => acc + countCstNodes r) 0
-        let (beforeDag, missingBefore) :=
-          sumResolvedDefDagNodes baseElab.postEnv mNames enclosingNs baseLocalNames moduleName.raw
-        if !missingBefore.isEmpty then
-          recordErr "resolve" s!"could not resolve definitions in env: {String.intercalate ", " missingBefore.reverse}"
-        let mut builtOne := false
-        -- Try full-body general lockstep CST anti-unification first (handles both AntiUnify & Stitch).
-        match antiUnifyCstBodies src rhss with
-        | none => pure ()
-        | some auRes =>
-          if !retTyStr.isEmpty then
-            let mut holeBinders : List NonEmptyText := []
-            let mut holeParamNames : List NonEmptyText := []
-            let mut typesOk := true
-            for h in auRes.holes do
-              match h.argTexts with
-              | [] => typesOk := false
-              | firstArg :: _ =>
-                match ← inferHoleTypeText baseElab.postEnv enclosingNs openHeader closeFooter baseBinders firstArg.raw with
-                | .error e =>
-                  typesOk := false
-                  recordErr "typeProbe" e
-                | .ok tyTxt =>
-                  holeBinders := holeBinders ++ [NonEmptyText.ofOr "(p : Nat)" s!"({h.paramName.raw} : {tyTxt})"]
-                  holeParamNames := holeParamNames ++ [h.paramName]
-            if typesOk then
-              match resolveHoistName mNames sc.skeleton existingDecls with
-              | .skippedNoStem =>
-                earlyNoStem := earlyNoStem + 1
-                builtOne := true
-              | .skippedCollision cand =>
-                earlyCollisions := cand :: earlyCollisions
-                builtOne := true
-              | .named previewName =>
-                let allBinders := baseBinders ++ holeBinders
-                let allParamNames := baseNames ++ holeParamNames
-                let retTyNe := NonEmptyText.ofOr "Nat" retTyStr
-                match mkRangeAnchor? src (NonEmptyText.ofLiteral "hoistInsert") minStart minStart with
-                | none =>
-                  recordErr "anchor" s!"failed to construct insert anchor at byte {minStart} for '{previewName.raw}'"
-                | some insAnc =>
-                  let memberEdits : List HoistMemberEdit :=
-                    mRows.zipIdx.filterMap fun ((m, _, _, rhs), idx) =>
-                      match mkExactAnchor? src rhs with
-                      | none => none
-                      | some rhsAnc =>
-                        let holeArgs := auRes.holes.filterMap fun h => h.argTexts[idx]?
-                        let callTxt := renderDelegationCall previewName (baseNames ++ holeArgs)
-                        match SourceBytes.parse callTxt.raw.toUTF8 with
-                        | .error _ => none
-                        | .ok callBuf =>
-                          some {
-                            member      := m
-                            modulePath  := NonEmptyText.ofOr "file" fileName
-                            anchor      := rhsAnc
-                            replacement := callBuf
-                          }
-                  if memberEdits.length < mRows.length then
-                    recordErr "memberEdit" s!"could not build delegation edits for all members of '{previewName.raw}'"
-                  else
-                    match ← tryBuildHoistClusterInput baseEnv moduleName fileName src baseElab
-                        protectedRoots effAvailMods nextId members sc.skeleton previewName
-                        enclosingNs allBinders allParamNames retTyNe auRes.templateText
-                        insAnc memberEdits beforeDag beforeCst with
-                    | .ok inp =>
-                      clusterInputs := inp :: clusterInputs
-                      nextId := nextId + 1
-                      builtOne := true
-                    | .error e =>
-                      recordErr "trial" e
-        -- For Stitch abstractions where full-body outer shapes differ, hoist the shared compound
-        -- subexpression directly into a helper + resilient @[simp] lemma.
-        if !builtOne && isStitch then
+            | some (sig, val) =>
+              match declValSimpleRhs? val with
+              | none => none
+              | some rhs => some (m, cmd, sig, rhs)
+      match memberCmds with
+      | none => pure ()
+      | some mRows =>
+        match mRows with
+        | [] | [_] => pure ()
+        | (_, firstCmd, firstSig, _) :: _ =>
+          let rhss := mRows.map (fun (_, _, _, rhs) => rhs)
+          let (baseBinders, baseNames) := extractBinderParams src firstSig
+          let minStart := mRows.foldl (init := firstCmd.anchor.span.startByte.val) fun acc (_, c, _, _) =>
+            min acc c.anchor.span.startByte.val
+          let (enclosingNs, openHeader, closeFooter) := activeScopeHeader src cmds minStart
+          let beforeCst := rhss.foldl (fun acc r => acc + countCstNodes r) 0
+          let (beforeDag, missingBefore) :=
+            sumResolvedDefDagNodes baseElab.postEnv mNames enclosingNs baseLocalNames moduleName.raw
+          if !missingBefore.isEmpty then
+            recordErr "resolve" s!"could not resolve definitions in env: {String.intercalate ", " missingBefore.reverse}"
+          -- For Stitch abstractions where full-body outer shapes differ, hoist the shared compound
+          -- subexpression directly into a helper + resilient @[simp] lemma.
           match rhss, findCommonCstSubexpr? src rhss 5 with
           | r0 :: _, some (subTxt, subAncs) =>
             match findSubexprByText? src r0 subTxt.raw with
@@ -1052,18 +996,18 @@ def applyCrossModuleDedupeAndHoistPass
           if allFound && rows.length ≥ 2 then
             match rows, ← ensureParsed hostMod with
             | (firstMem, firstSrc, firstCmd, firstSig, _) :: _, some (hostSrc, _) =>
-              let pairs := rows.map fun (_, ms, _, _, rhs) => (ms, rhs)
-              match antiUnifyCstBodiesMulti pairs with
-              | none => pure ()
-              | some auRes =>
+              let pairs := rows.map fun (_, ms, _, sig, rhs) => (ms, rhs, extractTypeSpecSyntax? sig)
+              match extractAstTemplateMulti pairs with
+              | .error _ => pure ()
+              | .ok auRes =>
                 let (baseBinders, baseNames) := extractBinderParams firstSrc firstSig
-                let retTyStr := extractTypeSpecText firstSrc firstSig
+                let retTyStr := auRes.templateRetTyText.raw
                 if !retTyStr.isEmpty then
                   let prevUsed := match usedHoistNames[hostMod]? with | some xs => xs | none => []
                   let existing :=
                     collectModuleDeclNames preEnv hostMod ++ prevUsed ++
                     (members.flatMap fun m => collectModuleDeclNames preEnv m.moduleName.raw)
-                  match resolveHoistName (members.map (·.declName.raw)) sc.skeleton existing with
+                  match resolvePolyHoistName (members.map (·.declName.raw)) sc.skeleton existing with
                   | .named hoistNm =>
                     -- Infer hole types against the first member's cached environment & lexical scope.
                     let probeEnv? := (← envCache.get)[firstMem.moduleName.raw]?
@@ -1090,7 +1034,7 @@ def applyCrossModuleDedupeAndHoistPass
                         let allParamNames := baseNames ++ holeParamNames
                         let retTyNe := NonEmptyText.ofOr "Nat" retTyStr
                         let (helperDef, simpLem) :=
-                          renderHoistedHelperAndLemmaWithVis false hoistNm allBinders allParamNames retTyNe auRes.templateText
+                          renderHoistedHelperAndLemmaWithVis false hoistNm allBinders allParamNames retTyNe auRes.templateBodyText
                         let hostInsertTxt := "\n" ++ helperDef.raw ++ "\n" ++ simpLem.raw ++ "\n"
                         match SourceBytes.parse hostInsertTxt.toUTF8,
                               mkRangeAnchor? hostSrc (NonEmptyText.ofLiteral "crossHoistInsert")
