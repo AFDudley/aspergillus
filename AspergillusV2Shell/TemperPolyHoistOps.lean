@@ -79,7 +79,8 @@ private def synthesizePolyHolesMeta
     (templateRetTy : String)
     (enclosingNs : Name)
     (localNames : List Name)
-    (moduleName : String) :
+    (moduleName : String)
+    (templateBinders : List NonEmptyText := []) :
     IO (Except (PolyHoistSkipReason × String) (List PolyHoleSpec)) := do
   if memberConsts.length < 2 then
     return .error (.insufficientMembers, "fewer than 2 resolved members")
@@ -118,9 +119,10 @@ private def synthesizePolyHolesMeta
       else false
     | _ => false
   let coreCtx : Core.Context := {
-    fileName := "<polyhoist-meta>"
-    fileMap  := FileMap.ofString ""
-    options  := ({} : Lean.Options).set `maxHeartbeats 200000
+    fileName       := "<polyhoist-meta>"
+    fileMap        := FileMap.ofString ""
+    initHeartbeats := ← IO.getNumHeartbeats
+    options        := ({} : Lean.Options).set `maxHeartbeats 200000
   }
   let action : Meta.MetaM (Except (PolyHoistSkipReason × String) (List PolyHoleSpec)) := do
     -- Pure lockstep `Expr` diff collection (zero `let rec` `metaDecl`s in `.shell`!).
@@ -136,7 +138,8 @@ private def synthesizePolyHolesMeta
         return .error (.insufficientMembers, s!"hole {rh.paramName.raw} arity {argStrs.length} != {memberConsts.length}")
       let matched? := pureDiffs.findSome? fun d =>
         if d.exprs.length == argStrs.length &&
-           (d.exprs.zip argStrs).all (fun (e, s) => litMatchesText e s) then
+           ((d.exprs.zip argStrs).zipIdx).all (fun ((e, s), i) =>
+             litMatchesText e s || exprMatchesProjText env d.localScope i e s) then
           some d
         else none
       let (memberEs, localScope) ←
@@ -170,26 +173,17 @@ private def synthesizePolyHolesMeta
           | some es => pure (es, [])
           | none    =>
             return .error (.typeCheckFailed, s!"unresolved hole {rh.paramName.raw} args={argStrs}")
-      -- Build real `LocalContext` entries for captured local binders (Pfenning pattern fragment!).
-      let usedScope := localScope.filter fun decl =>
-        memberEs.any (·.containsFVar decl.fvarId)
-      let mut lctx ← getLCtx
-      let mut capExprs : Array Expr := #[]
-      for decl in usedScope do
-        lctx := lctx.mkLocalDecl decl.fvarId decl.userName decl.domExpr .default
-        capExprs := capExprs.push (Expr.fvar decl.fvarId)
-      let (lamEs, inferredTys) ← Meta.withLCtx lctx {} do
-        let ls ← memberEs.mapM fun e =>
-          if capExprs.isEmpty then pure e
-          else
-            try Meta.mkLambdaFVars capExprs e
-            catch _ => pure e
-        let ts ← ls.mapM fun le =>
-          try
-            let t ← Meta.inferType le
-            pure (some t)
-          catch _ => pure none
-        pure (ls, ts)
+      -- Build per-member `LocalContext` entries for captured local binders (Pfenning pattern fragment!).
+      let usedScope := localScope.filter fun decl => memberEs.any (·.containsFVar decl.fvarId)
+      let baseLctx ← getLCtx
+      let lamPairs ← memberEs.zipIdx.mapM fun (e, idx) => do
+        let (lctx, caps) := usedScope.foldl (init := (baseLctx, (#[] : Array Expr))) fun (lc, cs) d =>
+          (lc.mkLocalDecl d.fvarId (match d.userNames[idx]? with | some n => n | none => `_x)
+            (match d.domExprs[idx]? with | some t => t | none => Expr.sort .zero) .default, cs.push (Expr.fvar d.fvarId))
+        Meta.withLCtx lctx {} do
+          let le ← if caps.isEmpty then pure e else try Meta.mkLambdaFVars caps e catch _ => pure e
+          pure (le, ← try pure (some (← Meta.inferType le)) catch _ => pure none)
+      let (lamEs, inferredTys) := lamPairs.unzip
       let concreteTys ←
         match inferredTys.mapM id with
         | some ts => pure ts
@@ -212,7 +206,7 @@ private def synthesizePolyHolesMeta
         let kind : PolyHoleKind :=
           if t0.isSort then .typeParam
           else if isCls then .instanceParam
-          else if anyCtor || retE.isProp || (t0.isForall && retE.isConstOf ``Bool) then .predOrCtor
+          else if anyCtor || retE.isProp || (t0.isForall && retE.isConstOf ``Bool) || !rh.boundVars.isEmpty then .predOrCtor
           else .valueParam
         holeInfos := holeInfos ++ [(rh, PolyHoleId.ofNat nextIdx, kind, memberEs, t0, concreteTys)]
         nextIdx := nextIdx + 1
@@ -233,23 +227,30 @@ private def synthesizePolyHolesMeta
           if !eqOk then allDefEq := false
       let mut deps : List PolyHoleId := []
       let mut parentTypeParams : List (Name × String) := []
+      let mut domOverride? : Option (String × Expr) := none
       if !allDefEq then
         for (pRh, pHid, pKind, pEs, _, _) in holeInfos do
           if pHid != hid then
             let occursAll := (concreteTys.zip pEs).all fun (tyE, pe) =>
               match pe.consumeMData with
               | .const nm _ => tyE.getUsedConstantsAsSet.contains nm
-              | .lit l      =>
-                match l with
-                | .natVal n => (tyE.find? (fun s => s == Expr.lit (.natVal n))).isSome
-                | .strVal _ => false
-              | _ => false
+              | .lit (.strVal _) => false
+              | pe' => (tyE.find? (fun s => s == pe')).isSome
             if occursAll then
               deps := deps ++ [pHid]
-              match (pEs.head?.map (·.consumeMData) : Option Expr) with
-              | some (.const nm _) =>
-                parentTypeParams := parentTypeParams ++ [(nm, pRh.paramName.raw)]
-              | _ => pure ()
+              match t0 with
+              | .forallE _ _ b _ =>
+                if !b.hasLooseBVars && (concreteTys.zip pEs).all (fun (tyE, pe) =>
+                    match tyE with | .forallE _ d _ _ => d.consumeMData == pe.consumeMData | _ => false) then
+                  domOverride? := some (pRh.paramName.raw, b)
+                else match (pEs.head?.map (·.consumeMData) : Option Expr) with
+                  | some (.const nm _) => parentTypeParams := parentTypeParams ++ [(nm, pRh.paramName.raw)]
+                  | _ => pure ()
+              | _ =>
+                match (pEs.head?.map (·.consumeMData) : Option Expr) with
+                | some (.const nm _) =>
+                  parentTypeParams := parentTypeParams ++ [(nm, pRh.paramName.raw)]
+                | _ => pure ()
               let _ := pKind
       let tyOk ←
         try Meta.withTransparency .reducible (Meta.isTypeCorrect t0)
@@ -258,8 +259,9 @@ private def synthesizePolyHolesMeta
         return .error (.typeCheckFailed, s!"isTypeCorrect failed for hole {rh.paramName.raw} ty={t0}")
       let rawTyTxt ←
         try
-          let fmt ← Meta.ppExpr t0
-          pure fmt.pretty.trimAscii.toString
+          match domOverride? with
+          | some (pNm, bodyE) => pure s!"{pNm} → {(← Meta.ppExpr bodyE).pretty.trimAscii.toString}"
+          | none => pure (← Meta.ppExpr t0).pretty.trimAscii.toString
         catch _ => pure ""
       if rawTyTxt.isEmpty then
         return .error (.typeCheckFailed, s!"empty ppExpr for hole {rh.paramName.raw}")
@@ -303,11 +305,12 @@ private def synthesizePolyHolesMeta
         boundVars  := rh.boundVars
         argTexts   := rh.argTexts
       }]
-    -- Upgrade `.typeParam` holes to `.implicit` iff inferred by some later `.explicit` hole.
+    -- Upgrade `.typeParam` holes to `.implicit` iff inferred by some later `.explicit` hole or base binder.
     let refinedSpecs := specs.map fun s =>
       if s.kind == .typeParam then
-        let inferredByExplicit := specs.any fun other =>
-          other.id != s.id && other.visibility == .explicit && other.deps.contains s.id
+        let inferredByExplicit := specs.any (fun other =>
+          other.id != s.id && other.visibility == .explicit && other.deps.contains s.id) ||
+          templateBinders.any (fun b => replaceWholeToken b.raw s.binderName.raw "" != b.raw)
         if inferredByExplicit then { s with visibility := .implicit } else s
       else s
     return (sortPolyHoles refinedSpecs).mapError (fun r => (r, s!"sortPolyHoles failed: {r.code.raw}"))
@@ -412,8 +415,9 @@ private def tryBuildPolyClusterInput
     if members.any (fun m => isMemberProtected protectedRoots [] m) then
       pure () -- Pure body delegation preserves protected root type α-identically (checked by verifyProtectedClosure).
     let pairs := mRows.map fun (_, _, _, rhs, retOpt) => (src, rhs, retOpt)
+    let memberSigs := mRows.map fun (_, _, sig, _, _) => sig
     let tmpl ←
-      match extractAstTemplateMulti pairs with
+      match extractAstTemplateMulti pairs memberSigs with
       | .error reason =>
         return .error (PolyHoistDiagnostic.mkText stemLabel reason s!"AST template extraction failed ({reason.code.raw})")
       | .ok r => pure r
@@ -421,7 +425,8 @@ private def tryBuildPolyClusterInput
       min acc c.anchor.span.startByte.val
     let (enclosingNs, _, _) := activeScopeHeader src cmds minStart
     let baseLocalNames := baseElab.newConstants.toList.map (·.1)
-    let (baseBinders, baseNames) := extractBinderParams src firstSig
+    let (rawBaseBinders, baseNames) := extractBinderParams src firstSig
+    let baseBinders := if tmpl.templateBinders.isEmpty then rawBaseBinders else tmpl.templateBinders
     let memberConsts? : Option (List (Name × DefinitionVal)) :=
       mNames.mapM fun nm =>
         match resolveDefConstName? baseElab.postEnv nm enclosingNs baseLocalNames (some moduleName.raw) with
@@ -443,7 +448,7 @@ private def tryBuildPolyClusterInput
       return .error (PolyHoistDiagnostic.mkText stemLabel .protectedConflict
         "member definition is unfolded by a downstream module")
     let sortedHoles ←
-      match ← synthesizePolyHolesMeta baseElab.postEnv memberConsts tmpl.holes tmpl.templateRetTyText.raw enclosingNs baseLocalNames moduleName.raw with
+      match ← synthesizePolyHolesMeta baseElab.postEnv memberConsts tmpl.holes tmpl.templateRetTyText.raw enclosingNs baseLocalNames moduleName.raw tmpl.templateBinders with
       | .error (reason, detail) =>
         return .error (PolyHoistDiagnostic.mkText stemLabel reason detail)
       | .ok hs => pure hs
@@ -462,11 +467,11 @@ private def tryBuildPolyClusterInput
           s!"failed to build insert anchor at byte {minStart}")
     -- Construct single-shot member delegation edits (explicit holes + base params only).
     let memberEdits : List HoistMemberEdit :=
-      mRows.zipIdx.filterMap fun ((m, _, _, rhs, _), idx) =>
+      mRows.zipIdx.filterMap fun ((m, _, sig, rhs, _), idx) =>
         match mkExactAnchor? src rhs with
         | none => none
         | some rhsAnc =>
-          let callTxt := renderPolyDelegationCall previewName sortedHoles idx baseNames
+          let callTxt := renderPolyDelegationCall previewName sortedHoles idx (extractBinderParams src sig).2 baseNames
           match SourceBytes.parse callTxt.raw.toUTF8 with
           | .error _ => none
           | .ok callBuf =>
