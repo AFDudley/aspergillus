@@ -354,10 +354,7 @@ private def discoverPolymorphicAstClusters
   for key in bucketOrder.reverse do
     match buckets[key]? with
     | some revEntries =>
-      -- Exclude members whose body is directly `unfold`ed by a sibling theorem so we never
-      -- break proof scripts that inspect the unfolded body syntax directly.
-      let entries := revEntries.reverse.filter fun (_, fullNm, _, _, _) =>
-        !isDeclUnfoldedInSource src cmds fullNm.toString
+      let entries := revEntries.reverse
       if entries.length ≥ 2 then
         let totalCst : Nat := entries.foldl (init := 0) fun acc (_, _, _, rhs, _) => acc + countCstNodes rhs
         let firstCst : Nat := match entries with | (_, _, _, r0, _) :: _ => countCstNodes r0 | [] => 0
@@ -514,9 +511,14 @@ private def tryBuildPolyClusterInput
       match SourceBytes.parse combinedBytes with
       | .ok b    => pure b
       | .error e => return .error (PolyHoistDiagnostic.mkText previewName.raw .anchorBuildFailed e)
+    let unfoldEdits : List HoistMemberEdit :=
+      (collectSameFileUnfoldPatches src cmds mNames previewName).map fun p =>
+        { member := { firstMem with moduleName := moduleName }, modulePath := NonEmptyText.ofOr "file" fileName,
+          anchor := p.anchor, replacement := p.replacement }
+    let allEdits := memberEdits ++ unfoldEdits
     let trialPatches :=
       RawSpanPatch.insert insAnc helperCombined ::
-      memberEdits.map fun me => { anchor := me.anchor, replacement := me.replacement }
+      allEdits.map fun me => { anchor := me.anchor, replacement := me.replacement }
     let trialSrc ←
       match applyCommandPatches src trialPatches with
       | .ok s    => pure s
@@ -570,7 +572,7 @@ private def tryBuildPolyClusterInput
       helperDefSource := defBuf
       simpLemma       := simpLem
       helperAnchor    := insAnc
-      memberEdits     := memberEdits
+      memberEdits     := allEdits
       before          := beforeM
       after           := afterM
     }

@@ -252,6 +252,9 @@ def applyScalarIfChainLowering (baseEnv : Environment) (fileName : String) (src 
 private def inferHoleTypeText (env : Environment)
     (enclosingNs : Name) (openHeader closeFooter : String)
     (paramBinders : List NonEmptyText) (argText : String) : IO (Except String String) := do
+  let trimmedArg := argText.trimAscii.toString
+  if trimmedArg.isEmpty || trimmedArg.startsWith "." || trimmedArg.startsWith "(." then
+    return .error s!"skipped dotted constructor expression without expected type: '{trimmedArg}'"
   let bindersStr := String.intercalate " " (paramBinders.map (·.raw))
   let probeLeaf := `_aspHoistTypeProbe
   let probeFull := if enclosingNs.isAnonymous then probeLeaf else enclosingNs ++ probeLeaf
