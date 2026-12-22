@@ -86,8 +86,8 @@ def runBundlePass (baseEnv : Environment) (fileName : String) (src : SourceBytes
     | .ok (_, cs) => pure cs
     | .error e => return .error s!"post-bundle parse failed: {e}"
   let elabRes ← elaborateCandidate baseEnv fileName spliced
-  if !elabRes.isAccepted then
-    return .error s!"post-bundle elaboration/replay failed: {repr elabRes.errors} axioms={repr elabRes.nonStandardAxioms} replay={repr elabRes.replay}"
+  if !elabRes.isAccepted || !elabRes.warnings.isEmpty then
+    return .error s!"post-bundle elaboration/replay failed: {repr elabRes.errors} warnings={repr elabRes.warnings} axioms={repr elabRes.nonStandardAxioms} replay={repr elabRes.replay}"
   return .ok {
     results        := results
     appliedPatches := allPatches
@@ -569,7 +569,7 @@ private def contractCmdHaveLetLoop (fileName : String)
     else if hInBounds : edit.anchor.span.endByte.val ≤ curCmdSrc.size then
       let shrunk := AspergillusV2.Contraction.applySpanEditSource curCmdSrc edit hInBounds
       let (ok, _, _, _, candState) ←
-        elabSingleCommandWithState fileName shrunk preCmdState hbCap false
+        elabSingleCommandWithState fileName shrunk preCmdState hbCap true
       if ok then
         let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
         if allPublicAndProtectedPreserved protectedNames origConsts candConsts then
@@ -636,7 +636,7 @@ private def probeSingleCmdHaveLet (fileName : String)
     match applyBatchDeleteEditsUnchecked cmdSrc edits with
     | some batchSrc =>
       let (ok, _, _, _, candState) ←
-        elabSingleCommandWithState fileName batchSrc preCmdState hbCap false
+        elabSingleCommandWithState fileName batchSrc preCmdState hbCap true
       if ok then
         let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
         if allPublicAndProtectedPreserved protectedNames origConsts candConsts then
@@ -1049,7 +1049,7 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
           match applyBatchDeleteEditsUnchecked curSrc deadEdits with
           | some batchSrc =>
             let r ← elaborateCandidate baseEnv fileName batchSrc {} oracleHbCap false
-            if r.isAccepted && allPublicDeclsPreserved endConsts r.newConstants then
+            if r.isAccepted && r.warnings.isEmpty && allPublicDeclsPreserved endConsts r.newConstants then
               deadPrivSaved := curSrc.size - batchSrc.size
               finalSrc := batchSrc
               verifiedDeadResRef.set (some (batchSrc, r))
@@ -1058,7 +1058,7 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
           if !batchOk then
             let memOracle : SourceBytes → IO Bool := fun sb => do
               let r ← elaborateCandidate baseEnv fileName sb {} oracleHbCap false
-              if r.isAccepted && allPublicDeclsPreserved endConsts r.newConstants then
+              if r.isAccepted && r.warnings.isEmpty && allPublicDeclsPreserved endConsts r.newConstants then
                 verifiedDeadResRef.set (some (sb, r))
                 return true
               else return false
@@ -1103,8 +1103,8 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
           else elaborateCandidate baseEnv fileName finalSrc {} maxHeartbeatsPerProbe false
         | none =>
           elaborateCandidate baseEnv fileName finalSrc {} maxHeartbeatsPerProbe false
-      if !finalRes.isAccepted then
-        return .error s!"post-shrink elaboration/replay failed: {repr finalRes.errors}"
+      if !finalRes.isAccepted || !finalRes.warnings.isEmpty then
+        return .error s!"post-shrink elaboration/replay failed: {repr finalRes.errors} warnings={repr finalRes.warnings}"
       pure (proofMetricsOf (countCommandsCstNodes finalCmds) finalRes, some finalRes.postEnv)
   return .ok ({
     accepted         := accepted

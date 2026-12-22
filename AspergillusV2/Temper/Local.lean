@@ -1451,7 +1451,7 @@ def planScalarIfChainLowering (src : SourceBytes) (cmds : List ParsedCommand)
     `Certificate.verifyProtectedClosure`. -/
 def verifyCandidateResult (baseElabEnv : Environment) (candRes : ElabCandidateResult)
     (protectedRoots : List ProtectedRoot) : Bool :=
-  if !candRes.isAccepted then false
+  if !candRes.isAccepted || !candRes.warnings.isEmpty then false
   else if protectedRoots.isEmpty then true
   else
     let closure := computeProtectedClosure baseElabEnv protectedRoots
