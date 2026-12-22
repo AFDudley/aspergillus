@@ -6,6 +6,7 @@ import AspergillusV2.ShellSupport
 import AspergillusV2.Temper.Local
 import AspergillusV2.Temper.Hoist
 import AspergillusV2.Temper.GenericSop.Types
+import AspergillusV2.Temper.GenericSop.Reflect
 import AspergillusV2.TypeDoctrine
 
 /-!
@@ -60,19 +61,6 @@ def code : SopFamilyKind → NonEmptyText
   | .flatInductiveLaws    => NonEmptyText.ofLiteral "flatInductiveLaws"
 
 end SopFamilyKind
-
-/-- Closed refusal/skip reason for any candidate declined by the generic SOP pass. -/
-inductive SopSkipReason where
-  | indexedInductive      (typeName : NonEmptyText)
-  | recursiveInductive    (typeName : NonEmptyText)
-  | protectedDecl         (declName : NonEmptyText)
-  | insufficientGroupSize (count    : FiniteCount)
-  | nonMatchingShape      (declName : NonEmptyText)
-  | alreadyFactored       (typeName : NonEmptyText)
-  | patchOverlap
-  | nonShrinking
-  | elabRejected          (detail   : NonEmptyText)
-  deriving Repr, BEq, DecidableEq
 
 /-- Structural description of one flat non-indexed inductive datatype from `Lean.Environment`. -/
 structure FlatInductiveInfo where
@@ -299,45 +287,6 @@ def mkGenericSopPlan?
 
 /-! ### Section 3: Structural `Lean.Environment` Inductive Classifiers -/
 
-/-- Classify an `InductiveVal` as flat (`numIndices = 0`) or indexed (`numIndices > 0`). -/
-def classifyInductiveIndexStatus (indVal : InductiveVal) : InductiveIndexStatus :=
-  if indVal.numIndices == 0 then
-    .flat (FiniteCount.saturate indVal.numParams)
-  else
-    .indexed (FiniteCount.saturate indVal.numIndices)
-
-/-- Strip leading `num` `forallE` binders and return the remaining body expression. -/
-private def stripForalls : Nat → Expr → Option Expr
-  | 0, e => some e
-  | n + 1, .forallE _ _ body _ => stripForalls n body
-  | _ + 1, _ => none
-
-/-- Extract the codomain sort expression of a type by chasing `forallE` binders. -/
-private def codomainOf : Expr → Expr
-  | .forallE _ _ body _ => codomainOf body
-  | other => other
-
-/-- Determine structurally whether `e` has type `Prop` in `env` without `MetaM`. -/
-private def isPropExpr (env : Environment) : Expr → Bool
-  | .forallE _ _ body _ => isPropExpr env body
-  | e =>
-    match e.getAppFn with
-    | .sort .zero => true
-    | .const nm _ =>
-      if nm == ``Eq || nm == ``Ne || nm == ``LE.le || nm == ``LT.lt ||
-         nm == ``GE.ge || nm == ``GT.gt || nm == ``And || nm == ``Or ||
-         nm == ``Not || nm == ``Iff || nm == ``True || nm == ``False ||
-         nm == ``Exists || nm == ``Membership.mem then
-        true
-      else
-        match env.find? nm with
-        | some ci =>
-          match codomainOf ci.type with
-          | .sort .zero => true
-          | _ => false
-        | none => false
-    | _ => false
-
 /-- Check whether `e` is a `Type` (non-`Prop` sort). -/
 private def isDataTypeExpr (env : Environment) (e : Expr) : Bool :=
   !isPropExpr env e
@@ -350,41 +299,18 @@ private def simpleTypeHeadName? (e : Expr) : Option String :=
     else none
   | _ => none
 
-/-- Collect all non-internal `InductiveVal` declarations belonging to `modName`. -/
-def moduleInductiveVals (env : Environment) (modName : String) : List InductiveVal :=
-  match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
-  | none => []
-  | some idx =>
-    if h : idx < env.header.moduleData.size then
-      let md := env.header.moduleData[idx]
-      (md.constNames.zip md.constants).toList.filterMap fun (nm, ci) =>
-        match ci with
-        | .inductInfo iv =>
-          if nm.isInternal || nm.hasMacroScopes || Lean.isPrivateName nm then none
-          else some iv
-        | _ => none
-    else []
-
 /-- Partition module inductives into flat `FlatInductiveInfo` entries and explicit
-    `indexedInductive` skip diagnostics. -/
+    skip diagnostics via the authoritative `reflectFlatInductivesInModule` core. -/
 def detectFlatInductivesInModule (env : Environment) (modName : String) :
     List FlatInductiveInfo × List SopSkipReason :=
-  let ivs := moduleInductiveVals env modName
-  ivs.foldl (init := ([], [])) fun (flats, skips) iv =>
-    let nmNe := NonEmptyText.ofOr "<inductive>" iv.name.toString
-    match classifyInductiveIndexStatus iv with
-    | .indexed _ =>
-      (flats, .indexedInductive nmNe :: skips)
-    | .flat np =>
-      let ctorNames := iv.ctors.map fun c => NonEmptyText.ofOr "<ctor>" c.toString
-      let info : FlatInductiveInfo := {
-        typeName    := nmNe
-        numParams   := np
-        ctorCount   := FiniteCount.saturate iv.ctors.length
-        ctorNames   := ctorNames
-        indexStatus := .flat np
-      }
-      (info :: flats, skips)
+  let (codes, skips) := reflectFlatInductivesInModule env modName
+  (codes.map fun c =>
+    { typeName    := c.typeName
+      numParams   := c.numParams
+      ctorCount   := FiniteCount.saturate c.ctors.length
+      ctorNames   := c.ctors.map (·.ctorName)
+      indexStatus := c.indexStatus },
+   skips)
 
 /-- Detect nominal refined wrapper structures in `modName`:
     `InductiveVal` with `numIndices = 0`, single constructor, 2 fields where field 0 is a
