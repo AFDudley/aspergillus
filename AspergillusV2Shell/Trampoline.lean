@@ -295,7 +295,7 @@ private def recordPostTemperStamps
 
 private def temperSingleFilePass (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
-    (checkedModules : List NonEmptyText)
+    (allModSources : Std.HashMap String String)
     (protectedRoots : List ProtectedRoot)
     (protectedClosureNames : List Lean.Name)
     (protectedDefNames : Std.HashSet String)
@@ -322,8 +322,8 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
   let modConsts := AspergillusV2.Temper.GenericSop.moduleConstsFromEnv preEnv modName
   let (preBuiltElab, modProtectedRoots) :=
     AspergillusV2.Temper.BundleShrinkSupport.mkPrebuiltBaselineElab baseEnv preEnv modConsts protectedRoots
-  let extThmUsedDefs :=
-    AspergillusV2.Temper.BundleShrinkSupport.collectExternallyTheoremUsedDefs preEnv modName checkedModules
+  let extUnfoldedDefs :=
+    AspergillusV2.Temper.BundleShrinkSupport.collectExternallyUnfoldedDecls preEnv modName allModSources
   let needLocal :=
     AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsLocalPass preEnv modName curSrc protectedRoots
   -- Pass 1 & 2: skip Local/Hoist completely when the module has zero Local/Hoist candidates;
@@ -332,7 +332,7 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
     if needLocal || runHoist then
       match ← AspergillusV2Shell.TemperLocalHoistOps.applyLocalAndHoistFixpoint
           baseEnv modNe relPath curSrc modProtectedRoots [modNe] runHoist
-          (some preBuiltElab) none extThmUsedDefs with
+          (some preBuiltElab) none extUnfoldedDefs with
       | .ok (nextSrc, _, _, _, rwNames) => pure (nextSrc, rwNames)
       | .error e => return .error s!"Local/Hoist failed on '{relPath}': {e}"
     else
@@ -449,7 +449,7 @@ private def runWorkerTemperBatch (repoRoot : System.FilePath) (batch : List Stri
 private def runBatchInProcess
     (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
-    (checkedModules : List NonEmptyText)
+    (allModSources : Std.HashMap String String)
     (roots : List ProtectedRoot)
     (protectedClosureNames : List Lean.Name)
     (protectedDefNames : Std.HashSet String)
@@ -496,7 +496,7 @@ private def runBatchInProcess
         match cacheDir?, envDigestMap[modName]? with
         | some dir, some envDig => some (dir, envDig)
         | _, _ => none
-      match ← temperSingleFilePass searchPath preEnv checkedModules roots protectedClosureNames protectedDefNames
+      match ← temperSingleFilePass searchPath preEnv allModSources roots protectedClosureNames protectedDefNames
           bloatHotspotNames glossaryText modName relPath imports
           (hoistMods.contains modName) (bundleMods.contains modName)
           preloadedBaseEnv? declCacheCtx? origBytes with
@@ -833,7 +833,17 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   match batches with
   | [] => pure ()
   | [singleBatch] =>
-    match ← runBatchInProcess curLoaded.searchPath curLoaded.env curLoaded.disc.checkedModules roots protectedClosureNames
+    let mut allModSources : Std.HashMap String String := {}
+    if singleBatch.any curHoistMods.contains then
+      for (mn, relPath) in curLoaded.disc.modToRelPath.toList do
+        match curMetaMap[mn]? with
+        | some (_, _, _, bs) =>
+          if let some txt := String.fromUTF8? bs then
+            allModSources := allModSources.insert mn txt
+        | none =>
+          if let .ok txt ← (IO.FS.readFile (repoRoot / System.FilePath.mk relPath)).toBaseIO then
+            allModSources := allModSources.insert mn txt
+    match ← runBatchInProcess curLoaded.searchPath curLoaded.env allModSources roots protectedClosureNames
         protectedDefNames curBloatHotspots glossaryText curMetaMap importKeysMap localDepsMap
         curHoistMods curBundleMods (cacheCtx?.map (·.1)) preEnvDigestMap singleBatch with
     | .error e =>

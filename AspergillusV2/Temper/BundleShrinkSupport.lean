@@ -409,23 +409,59 @@ def mkPrebuiltBaselineElab (baseEnv preEnv : Environment)
     (baseEnv.find? r.name).isSome || modConsts.contains r.name
   (preElab, modProtRoots)
 
-/-- Collect every constant referenced by any theorem (`.thmInfo`) in any checked module OTHER than
-    `modName`. Downstream theorems may `unfold`/`split` a public `def`'s equation-compiler body,
-    so `PolyHoist` refuses to delegate those public `def`s to a `private` helper by construction. -/
-def collectExternallyTheoremUsedDefs (env : Environment) (modName : String)
-    (checkedModules : List NonEmptyText) : Std.HashSet Lean.Name :=
-  let otherMods : Std.HashSet String :=
-    checkedModules.foldl (init := {}) fun s m =>
-      if m.raw == modName then s else s.insert m.raw
+/-- Extract identifier tokens directly targeted by `unfold <id1> <id2> ...` in Lean source text. -/
+private def extractUnfoldTokens (src : String) : List String :=
+  let isIdentCh (c : Char) : Bool := c.isAlphanum || c == '_' || c == '.' || c == '\''
+  let parseSeg (seg : String) : List String :=
+    let rec go : List String → List String
+      | [] => []
+      | w :: ws =>
+        let tok := String.ofList (w.toList.takeWhile isIdentCh)
+        if tok.isEmpty || tok == "at" || tok == "in" then []
+        else if tok.length < w.length then [tok]
+        else tok :: go ws
+    go ((seg.splitOn " ").filter (!·.isEmpty))
+  (src.splitOn "\n").foldl (init := []) fun acc rawLine =>
+    let line := match rawLine.splitOn "--" with | code :: _ => code | [] => rawLine
+    let parts := line.splitOn "unfold "
+    (parts.zip (parts.drop 1)).foldl (init := acc) fun acc' (prev, seg) =>
+      let prevOk := match prev.toList.reverse with | c :: _ => !isIdentCh c | [] => true
+      if prevOk then parseSeg seg ++ acc' else acc'
+
+private def nameMatchesUnfoldSet (toks : Std.HashSet String) (full : String) : Bool :=
+  let rec go (revParts : List String) (acc : String) : Bool :=
+    match revParts with
+    | [] => false
+    | p :: ps =>
+      let cand := if acc.isEmpty then p else p ++ "." ++ acc
+      toks.contains cand || go ps cand
+  go (full.splitOn ".").reverse ""
+
+/-- Collect public definitions that are BOTH referenced by a theorem (`.thmInfo`) AND explicitly
+    targeted by `unfold <decl>` in some other checked module `M ≠ modName`. Intersecting kernel
+    theorem references with per-module `unfold` tokens avoids false positives from unrelated
+    modules (e.g. local `unfold parse`) while precisely protecting downstream `unfold`/`split` proofs. -/
+def collectExternallyUnfoldedDecls
+    (env : Environment) (modName : String)
+    (otherSources : Std.HashMap String String) : Std.HashSet Lean.Name :=
   env.header.moduleNames.zipIdx.foldl (init := {}) fun acc (mn, idx) =>
-    if !otherMods.contains mn.toString then acc
-    else if h : idx < env.header.moduleData.size then
-      let md := env.header.moduleData[idx]
-      md.constants.foldl (init := acc) fun acc' ci =>
-        match ci with
-        | .thmInfo _ =>
-          (AspergillusV2.KernelEnv.usedConstants ci).foldl (init := acc') fun s c => s.insert c
-        | _ => acc'
-    else acc
+    let mnStr := mn.toString
+    if mnStr == modName then acc
+    else
+      match otherSources[mnStr]? with
+      | none => acc
+      | some txt =>
+        let toks : Std.HashSet String :=
+          (extractUnfoldTokens txt).foldl (init := {}) fun s t => s.insert t
+        if toks.isEmpty then acc
+        else if h : idx < env.header.moduleData.size then
+          let md := env.header.moduleData[idx]
+          md.constants.foldl (init := acc) fun acc' ci =>
+            match ci with
+            | .thmInfo _ =>
+              (AspergillusV2.KernelEnv.usedConstants ci).foldl (init := acc') fun s c =>
+                if !Lean.isPrivateName c && nameMatchesUnfoldSet toks c.toString then s.insert c else s
+            | _ => acc'
+        else acc
 
 end AspergillusV2.Temper.BundleShrinkSupport
