@@ -9,6 +9,8 @@ import AspergillusV2.Temper.CstContract
 import AspergillusV2.Temper.BundleShrinkSupport
 import AspergillusV2.Temper.GenericSop
 import AspergillusV2.Temper.GenericSop.Reflect
+import AspergillusV2.Temper.GenericSop.RefinedLib
+import AspergillusV2.Temper.GenericSop.RefinedPlan
 import AspergillusV2.Temper.GenericSop.CoreLib
 import AspergillusV2.Temper.GenericSop.CodecLib
 import AspergillusV2.Temper.GenericSop.BeqLib
@@ -81,6 +83,30 @@ private def countSourceCstNodes (baseEnv : Environment) (fileName : String) (src
   | .error e => return .error e
   | .ok (_, cmds) => return .ok (cmds.foldl (fun acc c => acc + countCstNodes c.stx) 0)
 
+/-- Render kernel `Expr`s against `env` using `Lean.Meta.ppExpr` inside each request's enclosing
+    namespace, returning a `Name → NonEmptyText` map for pure planning. -/
+private def renderRefinedExprs (env : Environment) (reqs : List (Name × Name × Expr)) :
+    IO (Std.HashMap Name NonEmptyText) := do
+  let mut out : Std.HashMap Name NonEmptyText := {}
+  for (keyNm, nsNm, expr) in reqs do
+    let coreCtx : Core.Context := {
+      fileName      := "<generic-sop-pp>"
+      fileMap       := FileMap.ofString ""
+      options       := ({} : Options)
+      currNamespace := nsNm
+    }
+    let metaAction : Meta.MetaM String := do
+      let fmt ← Meta.ppExpr expr
+      pure (fmt.pretty 10000).trimAscii.toString
+    let runCore : CoreM String := metaAction.run' {} {}
+    match ← (runCore.run' coreCtx { env := env }).toBaseIO with
+    | .ok rendered =>
+      match NonEmptyText.parse rendered with
+      | .ok ne => out := out.insert keyNm ne
+      | .error _ => pure ()
+    | .error _ => pure ()
+  return out
+
 /-- Execute the constructive single-shot datatype-generic SOP (`SopNP`/`SopNS`/`SopEquiv`,
     `SopCodec`, `SopBeq`) and refined-wrapper (`SopRefinedEquiv`) factoring pass on `src`. -/
 def applyGenericSopPass
@@ -91,10 +117,10 @@ def applyGenericSopPass
     (protectedDefNames : Std.HashSet String)
     (sharedLibImport? : Option NonEmptyText := none) :
     IO (Except String (SourceBytes × GenericSopReport)) := do
-  if !moduleHasGenericSopCandidates preEnv modName src then
+  if !moduleHasGenericSopCandidates preEnv modName then
     return .ok (src, mkGenericSopReport [] [] src.size src.size 0 0)
   let (flatCodes, idxSkips) := reflectFlatInductivesInModule preEnv modName
-  let (wrappers, wrapSkips) := detectRefinedWrappersInModule preEnv modName
+  let (wrappersK, wrapSkips) := detectRefinedWrappersKernel preEnv modName
   let cmds ←
     match ← parseCommandsWithSpans baseEnv fileName src with
     | .ok (_, cs) => pure cs
@@ -104,7 +130,18 @@ def applyGenericSopPass
   -- Protected non-theorem definitions are never modified; theorems remain eligible as long as
   -- their statement types stay alpha-equivalent and axioms stay standard.
   let defGuard := protectedDefNames
-  let (refinedCands, refinedSkips) := planRefinedWrapperEdits wrappers cmdsWithNs src defGuard
+  let srcStr := match String.fromUTF8? src.raw with | some s => s | none => ""
+  let fileMap := FileMap.ofString srcStr
+  let resolvedCmds := resolveRefinedCommands preEnv modName fileMap cmds
+  let (refinedTargets, classifySkips) :=
+    classifyRefinedTargets preEnv modName wrappersK resolvedCmds defGuard
+  let (predReqs, errTyReqs, errValReqs) := collectRefinedPpRequests wrappersK refinedTargets
+  let predTextMap ← renderRefinedExprs preEnv predReqs
+  let errTypeMap ← renderRefinedExprs preEnv errTyReqs
+  let errValMap ← renderRefinedExprs preEnv errValReqs
+  let (refinedCands, planSkips) :=
+    planRefinedWrapperEdits preEnv modName wrappersK refinedTargets predTextMap errTypeMap errValMap
+  let refinedSkips := classifySkips ++ planSkips
   let (refinedPlans, rPlanSkips) :=
     assemblePlansForFamily .refinedWrapper src totalBeforeCst refinedCands fun group =>
       let allNeeds := (group.flatMap (·.needs)).eraseDups

@@ -50,4 +50,8 @@ structure SopLibraryDecl where
 def sopLeafName (s : String) : String :=
   match (s.splitOn ".").reverse with | last :: _ => last | [] => s
 
+/-- Parenthesize a rendered Lean expression or type string iff it contains spaces. -/
+def sopParenTy (s : String) : String :=
+  if s.contains ' ' then s!"({s})" else s
+
 end AspergillusV2.Temper.GenericSop

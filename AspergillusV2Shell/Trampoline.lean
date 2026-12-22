@@ -324,19 +324,49 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
     AspergillusV2.Temper.BundleShrinkSupport.mkPrebuiltBaselineElab baseEnv preEnv modConsts protectedRoots
   let extUnfoldedDefs :=
     AspergillusV2.Temper.BundleShrinkSupport.collectExternallyUnfoldedDecls preEnv modName allModSources
+  let protectedNameSet : Std.HashSet String :=
+    protectedClosureNames.foldl (fun s n => s.insert n.toString) {}
+  -- Pass 0.5: datatype-generic flat n-ary SOP (`SopNP`/`SopNS`/`SopEquiv`) +
+  -- `SopRefinedEquiv` factoring directly over `InductiveVal`/`ConstructorVal` (`numIndices = 0`).
+  -- Runs first while `preEnv` and `curSrc` are 100% synchronized (`ConstantInfo` + `declRangeExt`),
+  -- so unified `SopRefinedEquiv` combinators take priority over ad-hoc single-def hoisting.
+  let sharedLibImport? : Option NonEmptyText :=
+    match baseEnv.getModuleIdxFor? `SopNP with
+    | some idx =>
+      match baseEnv.header.moduleNames[idx.toNat]? with
+      | some mn => some (NonEmptyText.ofOr "SopNP" mn.toString)
+      | none    => some (NonEmptyText.ofLiteral "SopNP")
+    | none =>
+      if (baseEnv.find? `SopNP).isSome then some (NonEmptyText.ofLiteral "SopNP") else none
+  let (afterSop, sopRewritten, sopDiags) ←
+    match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
+        baseEnv preEnv modName relPath curSrc protectedNameSet protectedDefNames sharedLibImport? with
+    | .ok (nextSrc, sopRep) =>
+      let rwDecls := sopRep.accepted.flatMap fun p => p.edits.map (·.declName.raw)
+      let rejectDiags := sopRep.skipped.filterMap fun
+        | .elabRejected detail =>
+          some (mkDiag "generic-sop: " s!"'{relPath}': {detail.raw}")
+        | .indexedInductive ty =>
+          some (mkDiag "generic-sop-indexed: " s!"'{relPath}': refused indexed family '{ty.raw}'")
+        | _ => none
+      pure (nextSrc, rwDecls, rejectDiags)
+    | .error e =>
+      pure (curSrc, [], [mkDiag "generic-sop: " s!"'{relPath}': {e}"])
   let needLocal :=
-    AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsLocalPass preEnv modName curSrc protectedRoots
+    AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsLocalPass preEnv modName afterSop protectedRoots
   -- Pass 1 & 2: skip Local/Hoist completely when the module has zero Local/Hoist candidates;
-  -- reuse compiled `preEnv` as baseline (zero redundant baseline full-file elaboration or replay).
+  -- reuse compiled `preEnv` as baseline when `afterSop` is unchanged (zero redundant elaboration).
+  let localPreElab? :=
+    if afterSop.raw == curSrc.raw then some preBuiltElab else none
   let (afterLocalHoist, localHoistRewritten) ←
     if needLocal || runHoist then
       match ← AspergillusV2Shell.TemperLocalHoistOps.applyLocalAndHoistFixpoint
-          baseEnv modNe relPath curSrc modProtectedRoots [modNe] runHoist
-          (some preBuiltElab) none extUnfoldedDefs with
+          baseEnv modNe relPath afterSop modProtectedRoots [modNe] runHoist
+          localPreElab? none extUnfoldedDefs with
       | .ok (nextSrc, _, _, _, rwNames) => pure (nextSrc, rwNames)
       | .error e => return .error s!"Local/Hoist failed on '{relPath}': {e}"
     else
-      pure (curSrc, {})
+      pure (afterSop, {})
   -- Pass 3: automatic Fca -> ConceptBundleSpec structure & premise bundling.
   let (afterBundle, bundleRewritten, bundleDiags) ←
     if runBundle then
@@ -345,8 +375,6 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       pure (afterLocalHoist, [], [])
   -- Pass 3.5: pure-Lean CstClones fixture contraction (zero extra full-file elaboration; tactic
   -- clones reuse Pass 4's already-collected InfoTree goal infos at Pass 4.5 below).
-  let protectedNameSet : Std.HashSet String :=
-    protectedClosureNames.foldl (fun s n => s.insert n.toString) {}
   let existingModDecls := AspergillusV2.Temper.Hoist.collectModuleDeclNames preEnv modName
   let cstPreConsts? :=
     if afterBundle.raw == curSrc.raw then some modConsts else none
@@ -365,30 +393,6 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       pure (nextSrc, rwSites, rejectDiags)
     | .error e =>
       pure (afterBundle, [], [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
-  -- Pass 3.75: datatype-generic flat n-ary SOP (`SopNP`/`SopNS`/`SopEquiv`) +
-  -- `SopRefinedEquiv` factoring directly over `InductiveVal`/`ConstructorVal` (`numIndices = 0`).
-  let sharedLibImport? : Option NonEmptyText :=
-    match baseEnv.getModuleIdxFor? `SopNP with
-    | some idx =>
-      match baseEnv.header.moduleNames[idx.toNat]? with
-      | some mn => some (NonEmptyText.ofOr "SopNP" mn.toString)
-      | none    => some (NonEmptyText.ofLiteral "SopNP")
-    | none =>
-      if (baseEnv.find? `SopNP).isSome then some (NonEmptyText.ofLiteral "SopNP") else none
-  let (afterSop, sopRewritten, sopDiags) ←
-    match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
-        baseEnv preEnv modName relPath afterCst protectedNameSet protectedDefNames sharedLibImport? with
-    | .ok (nextSrc, sopRep) =>
-      let rwDecls := sopRep.accepted.flatMap fun p => p.edits.map (·.declName.raw)
-      let rejectDiags := sopRep.skipped.filterMap fun
-        | .elabRejected detail =>
-          some (mkDiag "generic-sop: " s!"'{relPath}': {detail.raw}")
-        | .indexedInductive ty =>
-          some (mkDiag "generic-sop-indexed: " s!"'{relPath}': refused indexed family '{ty.raw}'")
-        | _ => none
-      pure (nextSrc, rwDecls, rejectDiags)
-    | .error e =>
-      pure (afterCst, [], [mkDiag "generic-sop: " s!"'{relPath}': {e}"])
   let rewrittenOrBloated : Std.HashSet String :=
     let withLocal := localHoistRewritten.fold (init := bloatHotspotNames) fun s nm => s.insert nm
     let withBundle := bundleRewritten.foldl (init := withLocal) fun s nm => s.insert nm.toString
@@ -401,7 +405,7 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
   -- while non-theorem `protectedDefNames` are never altered.
   let (afterShrink, validPostEnv?, shrinkConsts, shrinkGoalInfos) ←
     match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPassWithGoalInfos
-        baseEnv relPath afterSop 200000 true protectedNameSet rewrittenOrBloated false
+        baseEnv relPath afterCst 200000 true protectedNameSet rewrittenOrBloated false
         maxIntraFileProbeThreads declCacheCtx? protectedDefNames 4 true with
     | .ok (rep, pEnv?, endConsts, gis) => pure (rep.afterSource, pEnv?, endConsts, gis)
     | .error e => return .error s!"ShrinkProof failed on '{relPath}': {e}"
@@ -668,7 +672,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
               preLoaded.env m.raw sb deadPrivMods hoistMods bundleMods roots ||
            AspergillusV2.Temper.GenericSop.moduleHasGenericSopCandidates
-              preLoaded.env m.raw sb then
+              preLoaded.env m.raw then
           activeMods := activeMods.insert m.raw
         let localDeps := (imports.toList.map (·.module.toString)).filter targetSet.contains
         snapshots := (fp, origBytes) :: snapshots
@@ -876,7 +880,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
               curLoaded.env m.raw sb curDeadPrivMods curHoistMods curBundleMods roots ||
            AspergillusV2.Temper.GenericSop.moduleHasGenericSopCandidates
-              curLoaded.env m.raw sb then
+              curLoaded.env m.raw then
           activeMods2 := activeMods2.insert m.raw
   let activeOrdered := orderedNames.filter activeMods2.contains
   let preMemoRef ← IO.mkRef ({} : Std.HashMap String ContentDigest)

@@ -5820,6 +5820,138 @@ private def runTemperGenericSopE2E (ops : HarnessOps) (bin template scratch : Sy
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / s!"temper-generic-sop-arb-{← IO.monoNanosNow}"
+  let mkArbWrap (nm fnNm selfNm okNm errCtor : String) (explicitOk : Bool) : String :=
+    let okBinders :=
+      if explicitOk then s!"(raw : ByteArray) (t : {nm})" else "{raw : ByteArray} {t : " ++ nm ++ "}"
+    s!"structure {nm} where\n  private mk ::\n  payload : ByteArray\n  ok : isGoodBytes payload = true\n\n" ++
+    s!"instance : DecidableEq {nm} := fun lhs rhs =>\n  match decEq lhs.payload.data rhs.payload.data with\n  | isTrue hData =>\n" ++
+    s!"    isTrue (by\n      have hBytes : lhs.payload = rhs.payload := ByteArray.ext hData\n      cases lhs\n      cases rhs\n      cases hBytes\n      rfl)\n" ++
+    s!"  | isFalse hNeq =>\n    isFalse (fun hEq => by\n      have hRaw : lhs.payload = rhs.payload := congrArg {nm}.payload hEq\n" ++
+    s!"      have hData : lhs.payload.data = rhs.payload.data := congrArg ByteArray.data hRaw\n      exact hNeq hData)\n\n" ++
+    s!"instance : Hashable {nm} where\n  hash := fun tok => hash tok.payload\n\n" ++
+    s!"instance : LawfulHashable {nm} where\n  hash_eq _ _ h := by\n    have hEq := eq_of_beq h\n    subst hEq\n    rfl\n\n" ++
+    s!"instance : Ord {nm} where\n  compare := fun lhs rhs => compare lhs.payload rhs.payload\n\n" ++
+    s!"def {fnNm} (raw : ByteArray) : Except ArbErr {nm} :=\n  if h : isGoodBytes raw = true then\n    .ok ({nm}.mk raw h)\n  else\n    .error .{errCtor}\n\n" ++
+    s!"@[simp] theorem {selfNm} (t : {nm}) : {fnNm} t.payload = .ok t := by\n  rcases t with ⟨raw, h⟩\n  simp [{fnNm}, h]\n\n" ++
+    s!"theorem {okNm} {okBinders} (h : {fnNm} raw = .ok t) : t.payload = raw := by\n  unfold {fnNm} at h\n  by_cases hc : isGoodBytes raw = true\n  · simp [hc] at h\n    subst h\n    rfl\n  · simp [hc] at h\n\n"
+  try
+    freshCopy template dir
+    let valF := "FixtureDomain/Types/Values.lean"
+    applyEdit dir (.write valF (
+      "namespace FixtureDomain.Types.Values\n\n" ++
+      "inductive ArbErr\n  | badToken\n  | badTag\n  | badKey\n  | badSeal\n  | badBadge\n  deriving Repr, BEq, DecidableEq\n\n" ++
+      "def isGoodBytes (bs : ByteArray) : Bool := bs.size == 8\n\n" ++
+      "instance : Ord ByteArray where\n  compare a b := compare a.data b.data\n\n" ++
+      mkArbWrap "MyToken" "checkToken" "alpha_law" "gamma_law" "badToken" false ++
+      mkArbWrap "MyTag" "checkTag" "beta_law" "delta_law" "badTag" true ++
+      mkArbWrap "MyKey" "checkKey" "eps_law" "zeta_law" "badKey" false ++
+      mkArbWrap "MySeal" "checkSeal" "eta_law" "theta_law" "badSeal" true ++
+      mkArbWrap "MyBadge" "checkBadge" "iota_law" "kappa_law" "badBadge" false ++
+      "end FixtureDomain.Types.Values\n"))
+    applyEdit dir (.prepend domainFile "import FixtureDomain.Types.Values\n")
+    let built0 ← runIn ops dir "lake" #["build"] lakeEnv
+    if built0.exitCode != 0 then return .error (failureText "generic-sop-arb initial build failed" built0)
+    let beforeVal := (← IO.FS.readBinFile (dir / valF)).size
+    let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run1.exitCode != 0 then return .error (failureText "generic-sop-arb temper run1 failed" run1)
+    match Json.parse run1.stdout.trimAscii.toString with
+    | .ok j => match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok "unchangedExact" => pure ()
+      | _, _ => return .error s!"unexpected generic-sop-arb run1 JSON: {run1.stdout}"
+    | .error e => return .error s!"invalid JSON from generic-sop-arb run1 ({e})\n{run1.stdout}"
+    let valA ← IO.FS.readFile (dir / valF)
+    let afterVal := (← IO.FS.readBinFile (dir / valF)).size
+    if !(afterVal < beforeVal) then return .error s!"expected strict shrink ({beforeVal} -> {afterVal})"
+    for needle in [
+        "private structure SopRefinedEquiv",
+        "rIso_MyToken", "rIso_MyTag", "rIso_MyKey", "rIso_MySeal", "rIso_MyBadge",
+        "instance : DecidableEq MyToken := rBaDecEq rIso_MyToken",
+        "instance : Hashable MyToken := rHash rIso_MyToken",
+        "instance : LawfulHashable MyToken := rLHash rIso_MyToken",
+        "instance : Ord MyToken := rOrd rIso_MyToken",
+        "def checkToken (raw : ByteArray) : Except ArbErr MyToken := rParse rIso_MyToken ArbErr.badToken raw",
+        "@[simp] theorem alpha_law (t : MyToken) : checkToken t.payload = .ok t := rParse_self rIso_MyToken ArbErr.badToken t",
+        "theorem gamma_law {raw : ByteArray} {t : MyToken} (h : checkToken raw = .ok t) : t.payload = raw := rParse_ok rIso_MyToken ArbErr.badToken h",
+        "instance : DecidableEq MyTag := rBaDecEq rIso_MyTag",
+        "instance : Hashable MyTag := rHash rIso_MyTag",
+        "instance : LawfulHashable MyTag := rLHash rIso_MyTag",
+        "instance : Ord MyTag := rOrd rIso_MyTag",
+        "def checkTag (raw : ByteArray) : Except ArbErr MyTag := rParse rIso_MyTag ArbErr.badTag raw",
+        "@[simp] theorem beta_law (t : MyTag) : checkTag t.payload = .ok t := rParse_self rIso_MyTag ArbErr.badTag t",
+        "theorem delta_law (raw : ByteArray) (t : MyTag) (h : checkTag raw = .ok t) : t.payload = raw := rParse_ok rIso_MyTag ArbErr.badTag h"] do
+      if !hasSub valA needle then return .error s!"missing '{needle}' in arbitrary-name tempered output:\n{valA}"
+    let built1 ← runIn ops dir "lake" #["build"] lakeEnv
+    if built1.exitCode != 0 then return .error (failureText "generic-sop-arb post-temper build failed" built1)
+    match ← runCheck ops bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v => if !(v.exitCode == 0 && v.ok && v.tags.isEmpty) then return .error s!"post-temper check failed:\n{v.raw}"
+    let run2 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run2.exitCode != 0 then return .error (failureText "generic-sop-arb temper run2 failed" run2)
+    if (← IO.FS.readFile (dir / valF)) != valA then
+      return .error "generic-sop-arb temper was NOT byte-identical on Run 2"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+private def runTemperGenericSopSemanticTrapsE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / s!"temper-generic-sop-traps-{← IO.monoNanosNow}"
+  let mkGoodWrap (nm : String) : String :=
+    s!"structure {nm} where\n  private mk ::\n  raw : ByteArray\n  valid : isLen4 raw = true\n\n" ++
+    s!"instance : DecidableEq {nm} := fun lhs rhs =>\n  match decEq lhs.raw.data rhs.raw.data with\n  | isTrue hData =>\n" ++
+    s!"    isTrue (by\n      have hBytes : lhs.raw = rhs.raw := ByteArray.ext hData\n      cases lhs\n      cases rhs\n      cases hBytes\n      rfl)\n" ++
+    s!"  | isFalse hNeq =>\n    isFalse (fun hEq => by\n      have hRaw : lhs.raw = rhs.raw := congrArg {nm}.raw hEq\n" ++
+    s!"      have hData : lhs.raw.data = rhs.raw.data := congrArg ByteArray.data hRaw\n      exact hNeq hData)\n\n" ++
+    s!"instance : Hashable {nm} where\n  hash := fun v => hash v.raw\n\n" ++
+    s!"instance : Ord {nm} where\n  compare := fun a b => compare a.raw b.raw\n\n" ++
+    s!"def {nm}.parse (b : ByteArray) : Except Err {nm} :=\n  if h : isLen4 b = true then\n    .ok ({nm}.mk b h)\n  else\n    .error .bad\n\n" ++
+    s!"@[simp] theorem {nm}.parse_self (x : {nm}) : {nm}.parse x.raw = .ok x := by\n  rcases x with ⟨b, h⟩\n  simp [{nm}.parse, h]\n\n" ++
+    s!"theorem {nm}.raw_of_parse \{b : ByteArray} \{x : {nm}} (h : {nm}.parse b = .ok x) : x.raw = b := by\n  unfold {nm}.parse at h\n  by_cases hc : isLen4 b = true\n  · simp [hc] at h\n    subst h\n    rfl\n  · simp [hc] at h\n\n"
+  let trapHash := "instance : Hashable Bad1 := ⟨fun _ => hash 0⟩"
+  let trapOrd := "instance : Ord Bad1 := ⟨fun a b => compare b.raw a.raw⟩"
+  let trapParse := "def Bad1.weird (_b : ByteArray) : Except Err Bad1 := .error .bad"
+  try
+    freshCopy template dir
+    let valF := "FixtureDomain/Types/Values.lean"
+    applyEdit dir (.write valF (
+      "namespace FixtureDomain.Types.Values\n\n" ++
+      "inductive Err\n  | bad\n  deriving Repr, BEq, DecidableEq\n\n" ++
+      "def isLen4 (bs : ByteArray) : Bool := bs.size == 4\n\n" ++
+      "instance : Ord ByteArray where\n  compare a b := compare a.data b.data\n\n" ++
+      "structure Bad1 where\n  private mk ::\n  raw : ByteArray\n  valid : isLen4 raw = true\n\n" ++
+      "instance : DecidableEq Bad1 := fun lhs rhs =>\n  match decEq lhs.raw.data rhs.raw.data with\n  | isTrue hData =>\n" ++
+      "    isTrue (by\n      have hBytes : lhs.raw = rhs.raw := ByteArray.ext hData\n      cases lhs\n      cases rhs\n      cases hBytes\n      rfl)\n" ++
+      "  | isFalse hNeq =>\n    isFalse (fun hEq => by\n      have hRaw : lhs.raw = rhs.raw := congrArg Bad1.raw hEq\n" ++
+      "      have hData : lhs.raw.data = rhs.raw.data := congrArg ByteArray.data hRaw\n      exact hNeq hData)\n\n" ++
+      s!"{trapHash}\n\n{trapOrd}\n\n{trapParse}\n\n" ++
+      mkGoodWrap "Good1" ++ mkGoodWrap "Good2" ++ mkGoodWrap "Good3" ++ mkGoodWrap "Good4" ++ mkGoodWrap "Good5" ++
+      "end FixtureDomain.Types.Values\n"))
+    applyEdit dir (.prepend domainFile "import FixtureDomain.Types.Values\n")
+    let built0 ← runIn ops dir "lake" #["build"] lakeEnv
+    if built0.exitCode != 0 then return .error (failureText "generic-sop-traps initial build failed" built0)
+    let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run1.exitCode != 0 then return .error (failureText "generic-sop-traps temper failed" run1)
+    let valA ← IO.FS.readFile (dir / valF)
+    for needle in ["private structure SopRefinedEquiv", "rIso_Bad1", "instance : DecidableEq Bad1 := rBaDecEq rIso_Bad1",
+        "rHash rIso_Good1", "rOrd rIso_Good1", "rParse rIso_Good1",
+        trapHash, trapOrd, trapParse] do
+      if !hasSub valA needle then return .error s!"missing expected line '{needle}' in trap tempered output:\n{valA}"
+    for forbidden in ["rHash rIso_Bad1", "rOrd rIso_Bad1", "rParse rIso_Bad1"] do
+      if hasSub valA forbidden then return .error s!"semantic trap was unsoundly rewritten ('{forbidden}'):\n{valA}"
+    let built1 ← runIn ops dir "lake" #["build"] lakeEnv
+    if built1.exitCode != 0 then return .error (failureText "generic-sop-traps post-temper build failed" built1)
+    match ← runCheck ops bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v => if !(v.exitCode == 0 && v.ok && v.tags.isEmpty) then return .error s!"post-temper check failed:\n{v.raw}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runCounterexampleGenContracts (scratch : System.FilePath) : IO (Except String Unit) := do
   let plans := generateAllCounterexamplePlans fixtureSnapshot
   if plans.length != ViolationTag.all.length then
@@ -6011,6 +6143,10 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperPolyHoistE2E ops bin template scratch lakeEnv),
     ("temper-generic-sop / Pass B multi-module LCA CLI E2E (SopRefinedEquiv, single-home SopNP/SopBeq, zero wildcards, indexed refusal, check & idempotence)",
       runTemperGenericSopE2E ops bin template scratch lakeEnv),
+    ("temper-generic-sop-arb / Family 1 arbitrary-name CLI E2E (MyToken/MyTag, checkToken/checkTag, alpha/beta/gamma/delta_law, unnamed instances, check & idempotence)",
+      runTemperGenericSopArbitraryNamesE2E ops bin template scratch lakeEnv),
+    ("temper-generic-sop-traps / Family 1 semantic soundness negative E2E (constant hash, reversed Ord, unconditional error parser preserved verbatim)",
+      runTemperGenericSopSemanticTrapsE2E ops bin template scratch lakeEnv),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
       runCounterexampleGenContracts scratch)]
   let maxWorkers ← resolveMaxWorkers
