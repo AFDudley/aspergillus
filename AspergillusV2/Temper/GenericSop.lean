@@ -388,28 +388,24 @@ private def isIdentChar (c : Char) : Bool :=
     requested by `needs`, returned as a non-empty `SopLibraryDecl`. -/
 def refinedHelperLibSrc (needs : List RefinedHelperNeed) : SopLibraryDecl :=
   let has (n : RefinedHelperNeed) := needs.contains n
-  let headerTail :=
-    "  toV  : T → B\n" ++
-    "  okV  : ∀ x, P (toV x)\n" ++
-    "  mkV  : ∀ b, P b → T\n" ++
-    "  extV : ∀ {a b : T}, toV a = toV b → a = b\n" ++
-    "  etaV : ∀ x, mkV (toV x) (okV x) = x\n" ++
-    "  toMk : ∀ b h, toV (mkV b h) = b\n"
+  let (useP, pBind, pApp) := if has .parseCombinator then (true, " {P : B → Prop}", " P") else (false, "", "")
+  let headerTail := if useP then "  toV  : T → B\n  okV  : ∀ x, P (toV x)\n  mkV  : ∀ b, P b → T\n  extV : ∀ {a b : T}, toV a = toV b → a = b\n  etaV : ∀ x, mkV (toV x) (okV x) = x\n  toMk : ∀ b h, toV (mkV b h) = b\n"
+    else "  toV  : T → B\n  extV : ∀ {a b : T}, toV a = toV b → a = b\n"
   let hHash :=
     if has .hashable || has .lawfulHashable then
-      "@[instance_reducible] private def rHash {T B : Type} {P : B → Prop} [Hashable B] (e : SopRefinedEquiv T B P) : Hashable T := ⟨fun x => hash (e.toV x)⟩\n"
+      s!"@[instance_reducible] private def rHash \{T B : Type}{pBind} [Hashable B] (e : SopRefinedEquiv T B{pApp}) : Hashable T := ⟨fun x => hash (e.toV x)⟩\n"
     else ""
   let hLawfulHash :=
     if has .lawfulHashable then
-      "private theorem rLHash {T B : Type} {P : B → Prop} [BEq T] [LawfulBEq T] [Hashable B] (e : SopRefinedEquiv T B P) : @LawfulHashable T _ (rHash e) := @LawfulHashable.mk T _ (rHash e) (fun _ _ h => congrArg (rHash e).hash (eq_of_beq h))\n"
+      s!"private theorem rLHash \{T B : Type}{pBind} [BEq T] [LawfulBEq T] [Hashable B] (e : SopRefinedEquiv T B{pApp}) : @LawfulHashable T _ (rHash e) := @LawfulHashable.mk T _ (rHash e) (fun _ _ h => congrArg (rHash e).hash (eq_of_beq h))\n"
     else ""
   let hOrd :=
     if has .ord then
-      "@[instance_reducible] private def rOrd {T B : Type} {P : B → Prop} [Ord B] (e : SopRefinedEquiv T B P) : Ord T := ⟨fun a b => compare (e.toV a) (e.toV b)⟩\n"
+      s!"@[instance_reducible] private def rOrd \{T B : Type}{pBind} [Ord B] (e : SopRefinedEquiv T B{pApp}) : Ord T := ⟨fun a b => compare (e.toV a) (e.toV b)⟩\n"
     else ""
   let hDecEq :=
     if has .byteArrayDecEq then
-      "@[instance_reducible] private def rBaDecEq {T : Type} {P : ByteArray → Prop} (e : SopRefinedEquiv T ByteArray P) : DecidableEq T := fun a b => if h : (e.toV a).data = (e.toV b).data then isTrue (e.extV (ByteArray.ext h)) else isFalse fun he => h (congrArg (fun x => (e.toV x).data) he)\n"
+      s!"@[instance_reducible] private def rBaDecEq \{T : Type}{if useP then " {P : ByteArray → Prop}" else ""} (e : SopRefinedEquiv T ByteArray{pApp}) : DecidableEq T := fun a b => if h : (e.toV a).data = (e.toV b).data then isTrue (e.extV (ByteArray.ext h)) else isFalse fun he => h (congrArg (fun x => (e.toV x).data) he)\n"
     else ""
   let hParse :=
     if has .parseCombinator then
@@ -419,8 +415,8 @@ def refinedHelperLibSrc (needs : List RefinedHelperNeed) : SopLibraryDecl :=
     else ""
   { symbolName := NonEmptyText.ofLiteral "rIso_"
     source := NonEmptyText.prependLiteral
-      "private structure SopRefinedEquiv (T B : Type) (P : B → Prop) where\n"
-      (headerTail ++ hHash ++ hLawfulHash ++ hOrd ++ hDecEq ++ hParse ++ "\n") }
+      "private structure SopRefinedEquiv (T B : Type)"
+      ((if useP then " (P : B → Prop)" else "") ++ " where\n" ++ headerTail ++ hHash ++ hLawfulHash ++ hOrd ++ hDecEq ++ hParse ++ "\n") }
 
 /-- Build the 1-line `SopRefinedEquiv` witness definition for a refined wrapper. -/
 private def refinedIsoDefName (w : RefinedWrapperInfo) : String :=
@@ -442,12 +438,11 @@ private def extractWrapperPredExpr? (cmdText : String) (w : RefinedWrapperInfo) 
       | [] => none
     else none
 
-private def mkRefinedIsoDefSrc (w : RefinedWrapperInfo) (predExpr : String) : String :=
-  let wLeaf := leafNameOf w.wrapperName.raw
-  let rawLeaf := leafNameOf w.rawFieldName.raw
-  let predLeaf := leafNameOf w.predFieldName.raw
-  let isoNm := refinedIsoDefName w
-  s!"private def {isoNm} : SopRefinedEquiv {wLeaf} {w.baseTypeName.raw} ({predExpr}) := ⟨{wLeaf}.{rawLeaf}, {wLeaf}.{predLeaf}, {wLeaf}.mk, by rintro ⟨_,_⟩ ⟨_,_⟩ rfl; rfl, by rintro ⟨_,_⟩; rfl, fun _ _ => rfl⟩"
+private def mkRefinedIsoDefSrc (w : RefinedWrapperInfo) (predExpr? : Option String) : String :=
+  let (wLeaf, rawLeaf, predLeaf, isoNm) := (leafNameOf w.wrapperName.raw, leafNameOf w.rawFieldName.raw, leafNameOf w.predFieldName.raw, refinedIsoDefName w)
+  match predExpr? with
+  | some p => s!"private def {isoNm} : SopRefinedEquiv {wLeaf} {w.baseTypeName.raw} ({p}) := ⟨(·.{rawLeaf}), (·.{predLeaf}), {wLeaf}.mk, by rintro ⟨_,_⟩ ⟨_,_⟩ rfl; rfl, by rintro ⟨_,_⟩; rfl, fun _ _ => rfl⟩"
+  | none => s!"private def {isoNm} : SopRefinedEquiv {wLeaf} {w.baseTypeName.raw} := ⟨(·.{rawLeaf}), by rintro ⟨_,_⟩ ⟨_,_⟩ rfl; rfl⟩"
 
 /-! ### Section 6: Family 1 — Nominal Refined Wrapper Detection & Planning -/
 
@@ -492,29 +487,39 @@ private def isByteArrayDecEqBoilerplate (cmdText : String) (w : RefinedWrapperIn
     returning `(paramName, errCtor, wrapperFuncName)` when matched structurally. -/
 private def parseSingleIfRefinedDef? (cmdText : String) (w : RefinedWrapperInfo) :
     Option (String × String × String) :=
-  if containsSub cmdText "rParse" then none
+  let lines := cmdText.splitOn "\n"
+  if containsSub cmdText "rParse" || lines.length < 3 || lines.length > 6 then none
+  else match cmdText.splitOn ":=" with
+  | [sigRaw, bodyRaw] =>
+    let (wLeaf, sig) := (leafNameOf w.wrapperName.raw, sigRaw.trimAscii.toString)
+    let body := String.intercalate " " ((bodyRaw.splitOn "\n").map (·.trimAscii.toString) |>.filter (!·.isEmpty))
+    let fnName := ((sig.drop 4).takeWhile isIdentChar).toString
+    let paramName := match sig.splitOn "(" with | _ :: r :: _ => ((r.trimAsciiStart.toString).takeWhile (fun c => isIdentChar c && c != '.')).toString | _ => ""
+    let hyp := ((body.drop 3).takeWhile (fun c => isIdentChar c && c != '.')).toString
+    if sig.startsWith s!"def {wLeaf}." && containsSub sig " : Except " && body.startsWith "if " && !fnName.isEmpty && !paramName.isEmpty && !hyp.isEmpty && containsSub sig s!"({paramName} : {w.baseTypeName.raw})" then
+      match body.splitOn s!" then .ok ({wLeaf}.mk {paramName} {hyp}) else .error ." with
+      | [cP, eP] => let e := eP.trimAscii.toString; if cP.startsWith s!"if {hyp} : " && !containsSub (cP.drop (hyp.length + 6)).toString "if " && !e.isEmpty && !e.contains ' ' then some (paramName, e, fnName) else none
+      | _ => none
+    else none
+  | _ => none
+
+private def scanGapInstances (src : SourceBytes) (nsNm : Name) (gapStart gapEnd : Nat) : List (ParsedCommand × Name × Name) :=
+  if !(gapStart < gapEnd && gapEnd ≤ src.size) then []
   else
-    let wLeaf := leafNameOf w.wrapperName.raw
-    let lines := cmdText.splitOn "\n"
-    match lines with
-    | [l0, l1, l2, l3, l4] =>
-      let t0 := l0.trimAscii.toString
-      let t1 := l1.trimAscii.toString
-      let t2 := l2.trimAscii.toString
-      let t3 := l3.trimAscii.toString
-      let t4 := l4.trimAscii.toString
-      let hasHeader := t0.startsWith s!"def {wLeaf}." && containsSub t0 " : Except " && t0.endsWith " :="
-      let hasIf := t1.startsWith "if h : " && t1.endsWith " then"
-      let hasOk := t2 == s!".ok ({wLeaf}.mk s h)" || t2 == s!".ok ({wLeaf}.mk bs h)"
-      let hasElse := t3 == "else"
-      let hasErr := t4.startsWith ".error ."
-      if hasHeader && hasIf && hasOk && hasElse && hasErr then
-        let fnName := ((t0.drop 4).takeWhile (fun c => isIdentChar c)).toString
-        let paramName := if t2 == s!".ok ({wLeaf}.mk s h)" then "s" else "bs"
-        let errCtor := (t4.drop 7).trimAscii.toString
-        if !fnName.isEmpty && !errCtor.isEmpty then some (paramName, errCtor, fnName) else none
-      else none
-    | _ => none
+    let flush (c? : Option (Nat × Nat × String)) (a : List (ParsedCommand × Name × Name)) := match c? with
+      | some (s, e, hdr) => if h1 : s ≤ e then if h2 : e ≤ maxFileBytes then
+          let nm := match (hdr.drop 11).toString.splitOn " " with | cls :: tgt :: _ => nsNm ++ Name.mkSimple s!"inst{cls}{tgt}" | _ => nsNm
+          ({ stx := .missing, anchor := { nodeKind := NonEmptyText.ofLiteral "command", span := ByteSpan.ofProof (ByteOffset.ofProof s (Nat.le_trans h1 h2)) (ByteOffset.ofProof e h2) h1 }, boundary := .regular }, nsNm, nm) :: a
+        else a else a
+      | none => a
+    let rec go (ls : List String) (off : Nat) (cur? : Option (Nat × Nat × String)) (acc : List (ParsedCommand × Name × Name)) := match ls with
+      | [] => (flush cur? acc).reverse
+      | l :: rest => let lEnd := off + l.utf8ByteSize
+        if l.startsWith "instance : " then go rest (lEnd + 1) (some (off, lEnd, l)) (flush cur? acc)
+        else match cur? with
+          | some (s, _, hdr) => if l.startsWith " " && !l.trimAscii.toString.isEmpty then go rest (lEnd + 1) (some (s, lEnd, hdr)) acc else go rest (lEnd + 1) none (flush cur? acc)
+          | none => go rest (lEnd + 1) none acc
+    go ((sliceUtf8 src.raw gapStart gapEnd).splitOn "\n") gapStart none []
 
 /-- Scan a module's commands and construct Family 1 `SopCandidateEdit`s for flat nominal refined
     wrappers (`numIndices = 0`, 1 ctor, 2 fields). Only emits when ≥ 2 wrappers participate.
@@ -531,7 +536,9 @@ def planRefinedWrapperEdits
   else if containsSub (sliceUtf8 src.raw 0 src.size) "structure SopRefinedEquiv" then
     ([], wrappers.map fun w => .alreadyFactored w.wrapperName)
   else
-    let step := cmdsWithNs.foldl
+    let (acc0, pe0, pn0) := cmdsWithNs.foldl (init := ([], 0, Name.anonymous)) fun (a, pe, pn) (c, ns, fn) =>
+      ((c, ns, fn) :: (scanGapInstances src pn pe c.anchor.span.startByte.val).reverse ++ a, c.anchor.span.endByte.val, ns)
+    let step := (((scanGapInstances src pn0 pe0 src.size).reverse ++ acc0).reverse).foldl
       (init := (([] : List SopCandidateEdit), ([] : List (String × String)),
         ([] : List String), ([] : List (String × String × String)), ([] : List SopSkipReason)))
       fun (edits, isoDefs, emittedIsos, parseSpecs, skips) (cmd, nsNm, fullNm) =>
@@ -545,19 +552,12 @@ def planRefinedWrapperEdits
           if acc.any (fun p => p.1 == wLeaf) then acc
           else if containsSub txt s!"structure {wLeaf} " || containsSub txt s!"structure {wLeaf}\n" then
             match extractWrapperPredExpr? txt w with
-            | some predExpr => (wLeaf, mkRefinedIsoDefSrc w predExpr) :: acc
+            | some predExpr => (wLeaf, predExpr) :: acc
             | none => acc
           else acc
-      let lookupIso (wLeaf : String) : Option String :=
-        (nextIsoDefs.find? (fun p => p.1 == wLeaf)).map (·.2)
-      let wrapWithIso (wLeaf : String) (rep : String) (emitted : List (String × String)) :
+      let wrapWithIso (_wLeaf : String) (rep : String) (_emitted : List (String × String)) :
           Option (String × List (String × String)) :=
-        let _ := emitted
-        if emittedIsos.contains wLeaf then some (rep, [])
-        else
-          match lookupIso wLeaf with
-          | some isoSrc => some (isoSrc ++ "\n\n" ++ rep, [(wLeaf, isoSrc)])
-          | none => none
+        some (rep, [])
       -- Check instance / parse / parse_self / parse_ok_val rewrites on non-protected commands.
       let matched? : Option (SopCandidateEdit × String × Option (String × String × String)) :=
         wrappers.findSome? fun w =>
@@ -612,8 +612,7 @@ def planRefinedWrapperEdits
           else
             match parseSingleIfRefinedDef? txt w with
             | some (paramNm, errCtor, fnName) =>
-              let firstLine := match txt.splitOn "\n" with | l :: _ => l.trimAscii.toString | [] => ""
-              let sigHead := match firstLine.splitOn ":=" with | h :: _ => h.trimAscii.toString | [] => firstLine
+              let sigHead := match txt.splitOn ":=" with | h :: _ => h.trimAscii.toString | [] => ""
               let baseRep := s!"{sigHead} := rParse {isoNm} .{errCtor} {paramNm}"
               match wrapWithIso wLeaf baseRep [] with
               | some (rep, _) =>
@@ -677,13 +676,27 @@ def planRefinedWrapperEdits
             .protectedDecl declNe :: skips
           else skips
         (edits, nextIsoDefs, emittedIsos, parseSpecs, nextSkips)
-    let (editsRev, _, _, _, skipsRev) := step
-    let edits := editsRev.reverse
-    let touchedWrappers := (edits.map (·.wrapperName.raw)).eraseDups
-    if touchedWrappers.length < 2 then
-      ([], skipsRev.reverse)
-    else
-      (edits, skipsRev.reverse)
+    let (editsRev, predMap, _, _, skipsRev) := step
+    let (rawEdits, baseLibSz) := (editsRev.reverse, (refinedHelperLibSrc []).source.raw.utf8ByteSize)
+    let selectFor (useParse : Bool) : List SopCandidateEdit × Nat :=
+      let prune (cs : List SopCandidateEdit) := cs.filter fun c => c.needs.all fun n =>
+        let ns := cs.filter (·.needs.contains n)
+        ns.foldl (fun a x => a + x.edit.span.len) 0 > ns.foldl (fun a x => a + x.edit.replacement.size) ((refinedHelperLibSrc [n]).source.raw.utf8ByteSize - baseLibSz)
+      let c1 := prune (prune (if useParse then rawEdits else rawEdits.filter (!·.needs.contains .parseCombinator)))
+      let kept := wrappers.flatMap fun w =>
+        let ws := c1.filter (·.wrapperName == w.wrapperName)
+        let isoSrc? := if useParse then (predMap.find? (·.1 == leafNameOf w.wrapperName.raw)).map (fun p => mkRefinedIsoDefSrc w (some p.2)) else some (mkRefinedIsoDefSrc w none)
+        match ws, isoSrc? with
+        | first :: rest, some isoSrc => if !(ws.length ≥ 2 || ws.any (·.needs.contains .byteArrayDecEq)) then [] else
+          match SourceBytes.parse (isoSrc ++ "\n\n" ++ (match String.fromUTF8? first.edit.replacement.raw with | some s => s | none => "")).toUTF8 with
+          | .ok sb => let ws' := { first with edit := { first.edit with replacement := sb } } :: rest
+            if ws'.foldl (fun a c => a + c.edit.span.len) 0 > ws'.foldl (fun a c => a + c.edit.replacement.size) 0 then ws' else []
+          | .error _ => []
+        | _, _ => []
+      let (rem, ins) := (kept.foldl (fun a c => a + c.edit.span.len) 0, kept.foldl (fun a c => a + c.edit.replacement.size) (refinedHelperLibSrc ((kept.flatMap (·.needs)).eraseDups)).source.raw.utf8ByteSize)
+      if (kept.map (·.wrapperName.raw)).eraseDups.length ≥ 2 && rem > ins then (kept, rem - ins) else ([], 0)
+    let ((eP, sP), (eN, sN)) := (selectFor true, selectFor false)
+    (if sP > sN then eP else eN, skipsRev.reverse)
 
 /-! ### Section 7: Module-Level Fast Gate & Plan Assembly -/
 
