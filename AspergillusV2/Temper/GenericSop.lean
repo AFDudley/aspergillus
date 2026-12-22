@@ -282,18 +282,6 @@ def mkGenericSopPlan?
 
 /-! ### Section 3: Structural `Lean.Environment` Inductive Classifiers -/
 
-/-- Check whether `e` is a `Type` (non-`Prop` sort). -/
-private def isDataTypeExpr (env : Environment) (e : Expr) : Bool :=
-  !isPropExpr env e
-
-/-- Return the printable head type name when `e` is a simple type constructor application. -/
-private def simpleTypeHeadName? (e : Expr) : Option String :=
-  match e.getAppFn with
-  | .const nm _ =>
-    if e.getAppArgs.isEmpty then some nm.toString
-    else none
-  | _ => none
-
 /-- Partition module inductives into flat `FlatInductiveInfo` entries and explicit
     skip diagnostics via the authoritative `reflectFlatInductivesInModule` core. -/
 def detectFlatInductivesInModule (env : Environment) (modName : String) :
@@ -307,51 +295,7 @@ def detectFlatInductivesInModule (env : Environment) (modName : String) :
       indexStatus := c.indexStatus },
    skips)
 
-/-- Detect nominal refined wrapper structures in `modName`:
-    `InductiveVal` with `numIndices = 0`, single constructor, 2 fields where field 0 is a
-    non-`Prop` data carrier and field 1 is a `Prop` invariant. -/
-def detectRefinedWrappersInModule (env : Environment) (modName : String) :
-    List RefinedWrapperInfo × List SopSkipReason :=
-  let ivs := moduleInductiveVals env modName
-  ivs.foldl (init := ([], [])) fun (wrappers, skips) iv =>
-    let nmNe := NonEmptyText.ofOr "<wrapper>" iv.name.toString
-    match classifyInductiveIndexStatus iv with
-    | .indexed _ => (wrappers, skips)
-    | .flat np =>
-      if np.val != 0 then (wrappers, skips)
-      else
-        match iv.ctors with
-        | [ctorNm] =>
-          match env.find? ctorNm with
-          | some (.ctorInfo cv) =>
-            if cv.numFields != 2 then (wrappers, skips)
-            else
-              match stripForalls cv.numParams cv.type with
-              | some (.forallE f0Name f0Ty (.forallE f1Name f1Ty _ _) _) =>
-                if isDataTypeExpr env f0Ty && isPropExpr env f1Ty then
-                  match simpleTypeHeadName? f0Ty with
-                  | some baseStr =>
-                    let rawNe := NonEmptyText.ofOr "raw" f0Name.toString
-                    let predNe := NonEmptyText.ofOr "valid" f1Name.toString
-                    let baseNe := NonEmptyText.ofOr "Base" baseStr
-                    let ctorNe := NonEmptyText.ofOr "mk" ctorNm.toString
-                    let info : RefinedWrapperInfo := {
-                      wrapperName   := nmNe
-                      ctorName      := ctorNe
-                      rawFieldName  := rawNe
-                      predFieldName := predNe
-                      baseTypeName  := baseNe
-                      numParams     := np
-                      indexStatus   := .flat np
-                    }
-                    (info :: wrappers, skips)
-                  | none => (wrappers, .nonMatchingShape nmNe :: skips)
-                else (wrappers, skips)
-              | _ => (wrappers, skips)
-          | _ => (wrappers, skips)
-        | _ => (wrappers, skips)
-
-/-! ### Section 4: Module-Level Fast Gate & Plan Assembly -/
+/-! ### Section 4: Module Environment Queries & Plan Assembly -/
 
 /-- Extract the module's non-auxiliary user constants from `preEnv` without re-elaborating baseline
     (skips compiler-generated match/recursor/sparseCasesOn auxiliaries whose names shift across
@@ -387,62 +331,6 @@ def moduleHasConstLeaf (env : Environment) (modName leaf : String) : Bool :=
 /-- True iff `modName` in `env` already defines a `SopRefinedEquiv` constant. -/
 def moduleHasSopRefinedEquiv (env : Environment) (modName : String) : Bool :=
   moduleHasConstLeaf env modName "SopRefinedEquiv"
-
-/-- True iff `ci`'s kernel type matches a Family 1 target class (`Hashable W`, `LawfulHashable W`,
-    `Ord W`, `DecidableEq W`) or refined parser signature (`B → Except _ W`) for `w`. -/
-private def constMatchesRefinedCandidateType (w : RefinedWrapperInfo) (ci : ConstantInfo) : Bool :=
-  let ty := AspergillusV2.KernelEnv.peelMData ci.type
-  let wName := w.wrapperName.raw
-  let bName := w.baseTypeName.raw
-  match ty with
-  | .forallE _ dom ret _ =>
-    if ret.hasLooseBVars then false
-    else
-      let domOk :=
-        match (AspergillusV2.KernelEnv.peelMData dom).constName? with
-        | some nm => nm.toString == bName
-        | none => false
-      let r := AspergillusV2.KernelEnv.peelMData ret
-      domOk && r.getAppFn.constName? == some ``Except &&
-      match r.getAppArgs.toList with
-      | [_, wArg] =>
-        match (AspergillusV2.KernelEnv.peelMData wArg).constName? with
-        | some nm => nm.toString == wName
-        | none => false
-      | _ => false
-  | _ =>
-    match ty.getAppFn.constName?, ty.getAppArgs.toList with
-    | some cls, [wArg] =>
-      (cls == ``Hashable || cls == ``Ord || cls == ``DecidableEq) &&
-      match (AspergillusV2.KernelEnv.peelMData wArg).constName? with
-      | some nm => nm.toString == wName
-      | none => false
-    | some cls, [wArg, _, _] =>
-      cls == ``LawfulHashable &&
-      match (AspergillusV2.KernelEnv.peelMData wArg).constName? with
-      | some nm => nm.toString == wName
-      | none => false
-    | _, _ => false
-
-/-- Fast zero-elaboration check used by `Trampoline` to detect whether `modName` may contain
-    generic SOP / `RefinedEquiv` factoring candidates, inspecting `env` exclusively. -/
-def moduleHasGenericSopCandidates (env : Environment) (modName : String) : Bool :=
-  let hasRefined :=
-    if moduleHasSopRefinedEquiv env modName then false
-    else
-      let (wrappers, _) := detectRefinedWrappersInModule env modName
-      if wrappers.length < 2 then false
-      else
-        let fromMod := moduleConstsFromEnv env modName
-        if !fromMod.isEmpty then
-          fromMod.fold (init := false) fun acc _ ci =>
-            acc || wrappers.any (fun w => constMatchesRefinedCandidateType w ci)
-        else
-          env.constants.map₂.foldl (init := false) fun acc _ ci =>
-            acc || wrappers.any (fun w => constMatchesRefinedCandidateType w ci)
-  hasRefined ||
-  let (flats, _) := detectFlatInductivesInModule env modName
-  flats.any (fun f => f.ctorCount.val ≥ 2)
 
 /-- Assemble a proof-carrying `GenericSopPlan` with an optional (possibly empty when a shared
     LCA library is imported) `helperSrc` while still proving `usageWitness` against `sopSymbolUsed`. -/

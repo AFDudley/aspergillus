@@ -455,6 +455,26 @@ def classifyRefinedTargets
     a.span.startByte.val ≤ b.span.startByte.val
   (allTargets, skips2Rev.reverse)
 
+/-- Fast zero-elaboration check used by `Trampoline` and `TemperGenericSopOps` to detect
+    whether `modName` may contain generic SOP / `SopRefinedEquiv` factoring candidates,
+    inspecting `env` exclusively via kernel `Expr` classifiers. -/
+def moduleHasGenericSopCandidates (env : Environment) (modName : String) : Bool :=
+  let hasRefined :=
+    if moduleHasSopRefinedEquiv env modName then false
+    else
+      let (wrappers, _) := detectRefinedWrappersKernel env modName
+      if wrappers.length < 2 then false
+      else
+        (moduleConstsForRefined env modName).fold (init := false) fun acc _ ci =>
+          acc || wrappers.any fun w =>
+            matchHashableInst w ci ||
+            matchLawfulHashableInst w ci ||
+            matchOrdInst w ci ||
+            matchByteArrayDecEqInst w ci ||
+            (matchRefinedParse? w ci).isSome
+  hasRefined ||
+  (detectFlatInductivesInModule env modName).1.any (fun f => f.ctorCount.val ≥ 2)
+
 /-! ### Section 5: Shell `Meta.ppExpr` Request Collection & Pure Edit Planning -/
 
 /-- Collect `(keyName, currNamespace, expr)` pretty-printing requests for wrapper predicates,

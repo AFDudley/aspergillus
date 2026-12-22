@@ -9,6 +9,7 @@ import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.BundleShrinkSupport
 import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2.Temper.CacheKey
+import AspergillusV2.Temper.GenericSop.RefinedPlan
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
