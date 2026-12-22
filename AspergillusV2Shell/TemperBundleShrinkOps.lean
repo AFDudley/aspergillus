@@ -448,10 +448,10 @@ private def shrinkCommandFixpoint (fileName : String)
   match remaining with
   | [] => return (curCmdSrc, curPostState, curMetrics, accepted, rejected)
   | snap :: rest =>
-    -- Per-command wall-time budget cap (15 s) so huge multi-branch proofs get branch shrinking
+    -- Per-command wall-time budget cap (4 s) so huge multi-branch proofs get branch shrinking
     -- without stalling the repository.
     let nowMs ← IO.monoMsNow
-    if nowMs - cmdStartMs > 15000 then
+    if nowMs - cmdStartMs > 4000 then
       return (curCmdSrc, curPostState, curMetrics, accepted, rejected)
     let spanKey := (snap.span.startByte.val, snap.span.endByte.val)
     if triedSpans.contains spanKey then
@@ -543,20 +543,30 @@ private structure CmdProbeOutcome where
   finalHb       : Nat
   haveLetSaved  : Nat
 
-/-- Well-founded single-command orphaned `have`/`let` deletion loop using only
+/-- Well-founded single-command orphaned `have`/`let`/`simp`-arg/tactic deletion loop using only
     `elabSingleCommandWithState` against the immutable `preCmdState` (zero full-file
-    elaboration). Terminates strictly on `(curCmdSrc.size, rem.length)`. -/
+    elaboration). Tracks shifted `triedSpans` (O(N), zero O(N^2) re-probing) and enforces a
+    per-command 3 s wall-time cap. Terminates strictly on `(curCmdSrc.size, rem.length)`. -/
 private def contractCmdHaveLetLoop (fileName : String)
     (preCmdState : Elab.Command.State)
     (origConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
     (protectedNames : Std.HashSet String)
     (beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name))
-    (hbCap : Nat) (curCmdSrc : SourceBytes) (rem : List AspergillusV2.Contraction.SpanEdit) :
+    (startMs hbCap : Nat) (curCmdSrc : SourceBytes)
+    (rem : List AspergillusV2.Contraction.SpanEdit)
+    (triedSpans : Std.HashSet (Nat × Nat)) :
     IO SourceBytes := do
   match rem with
   | [] => return curCmdSrc
   | edit :: rest =>
-    if hInBounds : edit.anchor.span.endByte.val ≤ curCmdSrc.size then
+    let nowMs ← IO.monoMsNow
+    if nowMs - startMs > 3000 then
+      return curCmdSrc
+    let spanKey := (edit.anchor.span.startByte.val, edit.anchor.span.endByte.val)
+    if triedSpans.contains spanKey then
+      contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms startMs hbCap
+        curCmdSrc rest triedSpans
+    else if hInBounds : edit.anchor.span.endByte.val ≤ curCmdSrc.size then
       let shrunk := AspergillusV2.Contraction.applySpanEditSource curCmdSrc edit hInBounds
       let (ok, _, _, _, candState) ←
         elabSingleCommandWithState fileName shrunk preCmdState hbCap false
@@ -569,22 +579,37 @@ private def contractCmdHaveLetLoop (fileName : String)
               let axV ← checkCmdAxiomsAndReplay preCmdState.env candConsts beforeAxioms
               pure (axV == .standardOnly)
           if axOk then
+            let oldStart := edit.anchor.span.startByte.val
+            let oldEnd := edit.anchor.span.endByte.val
+            let newEnd := oldStart + edit.replacement.size
+            let d := oldEnd - newEnd
+            let shiftedTried := triedSpans.fold (init := ({} : Std.HashSet (Nat × Nat))) fun s (a, b) =>
+              if b ≤ oldStart then s.insert (a, b)
+              else if oldEnd ≤ a then s.insert (a - d, b - d)
+              else s
             let fresh :=
-              match parseSingleCmdFromSource preCmdState fileName shrunk with
-              | some stx => harvestHaveLetEditsInCmd shrunk stx
-              | none     => []
-            contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap shrunk fresh
+              (match parseSingleCmdFromSource preCmdState fileName shrunk with
+               | some stx => harvestHaveLetEditsInCmd shrunk stx
+               | none     => []).filter fun e =>
+                !shiftedTried.contains (e.anchor.span.startByte.val, e.anchor.span.endByte.val)
+            contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms startMs hbCap
+              shrunk fresh shiftedTried
           else
-            contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap curCmdSrc rest
+            contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms startMs hbCap
+              curCmdSrc rest (triedSpans.insert spanKey)
         else
-          contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap curCmdSrc rest
+          contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms startMs hbCap
+            curCmdSrc rest (triedSpans.insert spanKey)
       else
-        contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap curCmdSrc rest
+        contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms startMs hbCap
+          curCmdSrc rest (triedSpans.insert spanKey)
     else
-      contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap curCmdSrc rest
+      contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms startMs hbCap
+        curCmdSrc rest (triedSpans.insert spanKey)
 termination_by (curCmdSrc.size, rem.length)
 decreasing_by
   all_goals simp_wf
+  · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
   · exact Prod.Lex.left _ _ (AspergillusV2.Contraction.applySpanEditSource_strictly_shrinks curCmdSrc edit hInBounds)
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
   · exact Prod.Lex.right _ (Nat.lt_succ_self rest.length)
@@ -605,6 +630,7 @@ private def probeSingleCmdHaveLet (fileName : String)
   let edits := harvestHaveLetEditsInCmd cmdSrc stx
   if edits.isEmpty then
     return cmdSrc
+  let startMs ← IO.monoMsNow
   let hbCap := Nat.min maxHeartbeatsPerProbe (Nat.max 5000 ((origHb * 120) / 100 + 1000))
   if edits.length > 1 then
     match applyBatchDeleteEditsUnchecked cmdSrc edits with
@@ -622,7 +648,7 @@ private def probeSingleCmdHaveLet (fileName : String)
           if axOk then
             return batchSrc
     | none => pure ()
-  contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms hbCap cmdSrc edits
+  contractCmdHaveLetLoop fileName preCmdState origConsts protectedNames beforeAxioms startMs hbCap cmdSrc edits {}
 
 /-- Phase A: single sequential baseline walk over commands `0..N-1`, producing the rolling
     `endState`, global baseline metrics, immutable `DirtyCmdSnapshot`s for parallel proof
