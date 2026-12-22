@@ -240,15 +240,15 @@ private def recordPostTemperStamps
   let postDeadEntries := findDeadPrivateDeclEntries postLoaded.env selectedMods postLoaded.disc.checkedModules
   let postDeadMods : Std.HashSet String :=
     postDeadEntries.foldl (fun s e => s.insert e.moduleName.raw) {}
+  let postDedupe := analyzeDedupe postLoaded.env selectedMods
   let postHoistMods :=
-    AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules postLoaded.env selectedMods
+    AspergillusV2.Temper.BundleShrinkSupport.hoistCandidateModsFromDedupe postLoaded.env selectedMods postDedupe
   let postStructBundleMods :=
     AspergillusV2.Temper.Bundle.detectBundleCandidateModules postLoaded.env selectedMods postProtNames
   let postPremiseBundleMods :=
     AspergillusV2.Temper.Bundle.detectPremiseBundleCandidateModules postLoaded.env selectedMods postProtNames
   let postBundleMods : Std.HashSet String :=
     postPremiseBundleMods.fold (init := postStructBundleMods) fun s m => s.insert m
-  let postDedupe := analyzeDedupe postLoaded.env selectedMods
   let postBloat : Std.HashSet String :=
     postDedupe.proofBloatHotspots.foldl (init := {}) fun s h => s.insert h.declName.raw
   let postMemoRef ← IO.mkRef ({} : Std.HashMap String ContentDigest)
@@ -504,15 +504,15 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   let deadEntries := findDeadPrivateDeclEntries preLoaded.env selectedMods preLoaded.disc.checkedModules
   let deadPrivMods : Std.HashSet String :=
     deadEntries.foldl (fun s e => s.insert e.moduleName.raw) {}
+  let dedupeRep := analyzeDedupe preLoaded.env selectedMods
   let hoistMods :=
-    AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules preLoaded.env selectedMods
+    AspergillusV2.Temper.BundleShrinkSupport.hoistCandidateModsFromDedupe preLoaded.env selectedMods dedupeRep
   let structBundleMods :=
     AspergillusV2.Temper.Bundle.detectBundleCandidateModules preLoaded.env selectedMods protectedClosureNames
   let premiseBundleMods :=
     AspergillusV2.Temper.Bundle.detectPremiseBundleCandidateModules preLoaded.env selectedMods protectedClosureNames
   let bundleMods : Std.HashSet String :=
     premiseBundleMods.fold (init := structBundleMods) fun s m => s.insert m
-  let dedupeRep := analyzeDedupe preLoaded.env selectedMods
   let bloatHotspotNames : Std.HashSet String :=
     dedupeRep.proofBloatHotspots.foldl (init := {}) fun s h => s.insert h.declName.raw
   -- Read original bytes and parse headers only (`parseModuleImports` <0.1ms/file); skip clean
@@ -624,9 +624,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
       let hasCrossWork :=
         !allPreCached && (
           !dedupeRep.exactTheoremClones.isEmpty ||
-          !dedupeRep.exactDefClones.isEmpty ||
-          !dedupeRep.nearMissClusters.isEmpty ||
-          !dedupeRep.stitchAbstractions.isEmpty)
+          !dedupeRep.exactDefClones.isEmpty)
       if !hasCrossWork then
         pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
       else
@@ -717,15 +715,15 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
                   diags := diags ++ [mkDiag "cross-refresh-read: " s!"'{relPath}': {e}"]
             let newDead := findDeadPrivateDeclEntries postCross.env selectedMods postCross.disc.checkedModules
             let newDeadMods : Std.HashSet String := newDead.foldl (fun s e => s.insert e.moduleName.raw) {}
+            let newDedupe := analyzeDedupe postCross.env selectedMods
             let newHoistMods :=
-              AspergillusV2.Temper.BundleShrinkSupport.detectHoistCandidateModules postCross.env selectedMods
+              AspergillusV2.Temper.BundleShrinkSupport.hoistCandidateModsFromDedupe postCross.env selectedMods newDedupe
             let newStructBundleMods :=
               AspergillusV2.Temper.Bundle.detectBundleCandidateModules postCross.env selectedMods protectedClosureNames
             let newPremiseBundleMods :=
               AspergillusV2.Temper.Bundle.detectPremiseBundleCandidateModules postCross.env selectedMods protectedClosureNames
             let newBundleMods : Std.HashSet String :=
               newPremiseBundleMods.fold (init := newStructBundleMods) fun s m => s.insert m
-            let newDedupe := analyzeDedupe postCross.env selectedMods
             let newBloat : Std.HashSet String :=
               newDedupe.proofBloatHotspots.foldl (init := {}) fun s h => s.insert h.declName.raw
             pure (postCross, updatedMeta, newDeadMods, newHoistMods, newBundleMods, newBloat, newDedupe)
@@ -783,12 +781,15 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   -- - Explicit `--module A[,B...]` always runs as a single in-process shared-base batch.
   -- - `--allModules` groups exact-import siblings and linearly chained `A → B` deps (≤ 4 mods)
   --   and runs independent batches across a bounded parallel pool (up to 8 workers).
+  let sizeMap : Std.HashMap String Nat :=
+    curMetaMap.fold (init := {}) fun m k (_, _, _, bs) => m.insert k bs.size
   let batches : List (List String) :=
     match modSel with
     | .single _ | .batch _ =>
       if uncachedActiveOrdered.isEmpty then [] else [uncachedActiveOrdered]
     | .allModules =>
-      planSharedBaseBatches uncachedActiveOrdered importKeysMap localDepsMap 4
+      AspergillusV2.Temper.BundleShrinkSupport.planLptSharedBaseBatches
+        uncachedActiveOrdered sizeMap importKeysMap localDepsMap 4
   let stageDir := workerStageDir curLoaded.disc.buildDir
   let mut pendingWrites : List (String × System.FilePath × ByteArray) := []
   match batches with
@@ -835,7 +836,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           else
             pure ()
       loop batchesArr.size
-    let numWorkers := Nat.min (Nat.max maxParallelTemperWorkers 8) batchesArr.size
+    let numWorkers := Nat.min (Nat.max maxParallelTemperWorkers 12) batchesArr.size
     let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
     for _ in List.range numWorkers do
       let task ← IO.asTask (prio := .dedicated) workerLoop

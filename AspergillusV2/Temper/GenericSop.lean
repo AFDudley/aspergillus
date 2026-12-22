@@ -458,23 +458,10 @@ private def isSimpleIdent (s : String) : Bool :=
 
 /-! ### Section 5: Emitted Private Datatype-Generic Libraries -/
 
-/-- Canonical `private` flat n-ary `SopNP`/`SopNS`/`SopEquiv` + `Except.bind` round-trip
-    lemma library emitted once per module when Family 2 rewrites apply. -/
-def sopCodecHelperLibSrc : String :=
-  "private inductive SopNP.{u, v} {α : Type u} (f : α → Sort v) : List α → Sort (max (u + 1) v) where\n" ++
-  "  | nil  : SopNP f []\n" ++
-  "  | cons : {x : α} → {xs : List α} → f x → SopNP f xs → SopNP f (x :: xs)\n\n" ++
-  "private inductive SopNS.{u, v} {α : Type u} (f : α → Sort v) : List α → Sort (max (u + 1) v) where\n" ++
-  "  | here  : {x : α} → {xs : List α} → f x → SopNS f (x :: xs)\n" ++
-  "  | there : {x : α} → {xs : List α} → SopNS f xs → SopNS f (x :: xs)\n\n" ++
-  "private structure SopEquiv.{u} (T : Type u) where\n" ++
-  "  code      : List (List (Type u))\n" ++
-  "  toRep     : T → SopNS (SopNP id) code\n" ++
-  "  ofRep     : SopNS (SopNP id) code → T\n" ++
-  "  left_inv  : ∀ x, ofRep (toRep x) = x\n" ++
-  "  right_inv : ∀ r, toRep (ofRep r) = r\n\n" ++
-  "private theorem sopExceptBind_eq_ok {ε α β : Type} {m : Except ε α} {f : α → Except ε β} {b : β} :\n" ++
-  "    (Except.bind m f = .ok b) ↔ ∃ a, m = .ok a ∧ f a = .ok b := by cases m <;> simp [Except.bind]\n\n"
+/-- Family 2 uses a proof-local `have sopBindOk` inside each rewritten theorem body so zero
+    top-level theorem constants are emitted (preventing cross-module `duplicateTheoremStatement`
+    by construction when multiple modules in one repository contain bind-ladder proofs). -/
+def sopCodecHelperLibSrc : String := ""
 
 /-- Minimal `private` `SopRefinedEquiv` combinator library containing only the combinators
     requested by `needs`. -/
@@ -1021,6 +1008,9 @@ private def rewriteBindLaddersGo (rem acc : List String) (count : Nat) : List St
         let indStr := String.ofList (List.replicate (leadingSpaces line) ' ')
         let stepHyps := steps.map (·.hypName.raw)
         let leafPair := rewriteLadderLeaf targetHyp stepHyps leafLines
+        let haveLine :=
+          s!"{indStr}have sopBindOk : ∀ \{ε α β : Type} \{m : Except ε α} \{f : α → Except ε β} \{r : β}, " ++
+          "(Except.bind m f = .ok r) ↔ ∃ x, m = .ok x ∧ f x = .ok r := by intro _ _ _ m _ _; cases m <;> simp [Except.bind]"
         let (acc', simpLine) :=
           match acc with
           | prev :: prevRest =>
@@ -1029,21 +1019,21 @@ private def rewriteBindLaddersGo (rem acc : List String) (count : Nat) : List St
               let fn := (pt.drop 7).toString
               let fnClean := match fn.splitOn s!" at {targetHyp}" with | f :: _ => f.trimAscii.toString | [] => ""
               if !fnClean.isEmpty then
-                (prevRest, s!"{indStr}simp only [{fnClean}, bind, sopExceptBind_eq_ok, Except.ok.injEq] at {targetHyp}")
+                (prevRest, s!"{indStr}simp only [{fnClean}, bind, sopBindOk, Except.ok.injEq] at {targetHyp}")
               else
-                (acc, s!"{indStr}simp only [bind, sopExceptBind_eq_ok, Except.ok.injEq] at {targetHyp}")
+                (acc, s!"{indStr}simp only [bind, sopBindOk, Except.ok.injEq] at {targetHyp}")
             else if pt.startsWith "simp only [" && containsSub pt "Except.bind" && pt.endsWith s!"at {targetHyp}" then
               let inner := ((pt.drop 11).takeWhile (fun c => c != ']')).toString
               let keep := (inner.splitOn ",").map (fun (s : String) => s.trimAscii.toString)
                 |>.filter (fun (s : String) => !s.isEmpty && s != "bind" && s != "Except.bind")
-              let args := String.intercalate ", " (keep ++ ["bind", "sopExceptBind_eq_ok", "Except.ok.injEq"])
+              let args := String.intercalate ", " (keep ++ ["bind", "sopBindOk", "Except.ok.injEq"])
               (prevRest, s!"{indStr}simp only [{args}] at {targetHyp}")
             else
-              (acc, s!"{indStr}simp only [bind, sopExceptBind_eq_ok, Except.ok.injEq] at {targetHyp}")
+              (acc, s!"{indStr}simp only [bind, sopBindOk, Except.ok.injEq] at {targetHyp}")
           | [] =>
-            (acc, s!"{indStr}simp only [bind, sopExceptBind_eq_ok, Except.ok.injEq] at {targetHyp}")
+            (acc, s!"{indStr}simp only [bind, sopBindOk, Except.ok.injEq] at {targetHyp}")
         let rcasesLine := s!"{indStr}rcases {targetHyp} with {formatRcasesBindTuple steps leafPair.1}"
-        rewriteBindLaddersGo (reindentFrom indStr leafPair.2) (rcasesLine :: simpLine :: acc') (count + 1)
+        rewriteBindLaddersGo (reindentFrom indStr leafPair.2) (rcasesLine :: simpLine :: haveLine :: acc') (count + 1)
 termination_by rem.length
 decreasing_by
   · simp_wf
@@ -1068,7 +1058,7 @@ def planCodecRoundTripEdits
     (protectedNames : Std.HashSet String) :
     List SopCandidateEdit × List SopSkipReason :=
   if flats.isEmpty then ([], [])
-  else if containsSub (sliceUtf8 src.raw 0 src.size) "theorem sopExceptBind_eq_ok" then
+  else if containsSub (sliceUtf8 src.raw 0 src.size) "have sopBindOk" then
     ([], [])
   else
     let fallbackFlat := flats.head?
@@ -1225,7 +1215,7 @@ def moduleHasGenericSopCandidates (env : Environment) (modName : String) (src : 
      containsSub txt "instance : Ord " ||
      containsSub txt "ByteArray.ext")
   let hasCodecLadder :=
-    !containsSub txt "theorem sopExceptBind_eq_ok" &&
+    !containsSub txt "have sopBindOk" &&
     containsSub txt "Except.bind" &&
     containsSub txt "| error "
   let hasLawArms :=

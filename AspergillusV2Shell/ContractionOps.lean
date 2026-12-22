@@ -397,21 +397,53 @@ def analyzeCstClonesFiles (filePaths : List System.FilePath)
     (minFixtureNodes : Nat := AspergillusV2.Dedupe.CstClones.defaultMinFixtureCstNodes) :
     IO (Except String AspergillusV2.Dedupe.CstClones.CstCloneReport) := do
   let env ← loadParserEnv
-  let mut allEntries : List AspergillusV2.Dedupe.CstClones.CstBlockEntry := []
+  let pathsArr := filePaths.toArray
+  if pathsArr.isEmpty then
+    return .ok (AspergillusV2.Dedupe.CstClones.analyzeCstClones 0 [])
+  let nThreads := Nat.min 8 pathsArr.size
+  let nextIdx ← Std.Mutex.new (0 : Nat)
+  let outRef ← Std.Mutex.new (Array.replicate pathsArr.size (false, ([] : List AspergillusV2.Dedupe.CstClones.CstBlockEntry)))
+  let workerLoop : IO Unit := do
+    let rec loop : Nat → IO Unit
+      | 0 => pure ()
+      | rem + 1 => do
+        let idx ← nextIdx.atomically do
+          let i ← get
+          set (i + 1)
+          pure i
+        if h : idx < pathsArr.size then
+          let fp := pathsArr[idx]
+          let item : Bool × List AspergillusV2.Dedupe.CstClones.CstBlockEntry ←
+            match ← (IO.FS.readBinFile fp).toBaseIO with
+            | .error _ => pure (false, [])
+            | .ok rawBytes =>
+              match SourceBytes.parse rawBytes with
+              | .error _ => pure (false, [])
+              | .ok src =>
+                match ← harvestCstBlocksWithEnv env fp src minTacticNodes minFixtureNodes with
+                | .error _ => pure (false, [])
+                | .ok entries => pure (true, entries)
+          outRef.atomically do
+            let arr ← get
+            set (arr.setIfInBounds idx item)
+          loop rem
+        else
+          pure ()
+    loop pathsArr.size
+  let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
+  for _ in List.range nThreads do
+    let t ← IO.asTask (prio := .dedicated) workerLoop
+    tasks := tasks.push t
+  for t in tasks do
+    let _ ← IO.wait t
+  let results ← outRef.atomically get
+  let mut allEntriesRev : List AspergillusV2.Dedupe.CstClones.CstBlockEntry := []
   let mut scanned : Nat := 0
-  for fp in filePaths do
-    match ← (IO.FS.readBinFile fp).toBaseIO with
-    | .error _ => pure ()
-    | .ok rawBytes =>
-      match SourceBytes.parse rawBytes with
-      | .error _ => pure ()
-      | .ok src =>
-        match ← harvestCstBlocksWithEnv env fp src minTacticNodes minFixtureNodes with
-        | .error _ => pure ()
-        | .ok entries =>
-          scanned := scanned + 1
-          allEntries := entries.reverse ++ allEntries
-  return .ok (AspergillusV2.Dedupe.CstClones.analyzeCstClones scanned allEntries.reverse)
+  for (ok, entries) in results do
+    if ok then
+      scanned := scanned + 1
+      allEntriesRev := entries.reverse ++ allEntriesRev
+  return .ok (AspergillusV2.Dedupe.CstClones.analyzeCstClones scanned allEntriesRev.reverse)
 
 /-- Load the compiled `.olean` modules listed in `targetModules` from `searchPath` (with an empty
     plugin array `#[]`, zero `ExternalTool` / `IO.Process` calls) and compute their deterministic

@@ -204,62 +204,6 @@ def hasPotentialMultiStepProofSource (src : SourceBytes) : Bool :=
             go rest
     go lines
 
-/-- Build the set of module names that participate in an intra-module `Temper.Hoist` near-miss
-    clone cluster directly from `preLoaded.env` without calling `preloadEnvWithParsers` or
-    `elaborateCandidate`. -/
-def detectHoistCandidateModules (env : Environment) (targetMods : List NonEmptyText) :
-    Std.HashSet String :=
-  targetMods.foldl (init := {}) fun acc modNe =>
-    let modStr := modNe.raw
-    let targets : List AntiUnifyTarget :=
-      match env.header.moduleNames.findIdx? (fun mn => mn.toString == modStr) with
-      | none => []
-      | some idx =>
-        if h : idx < env.header.moduleData.size then
-          let md := env.header.moduleData[idx]
-          (md.constNames.zip md.constants).toList.filterMap fun (nm, ci) =>
-            match ci with
-            | .defnInfo dv =>
-              if AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm then none
-              else
-                let ir := lowerCompDefParametric env [] nm dv
-                if (irRootDagNodes ir).val < 5 then none
-                else
-                  let selfRec : SelfRecFlag :=
-                    if ir.nodes.any (fun n => match n.kind with | .selfRec _ => true | _ => false) then
-                      .selfRecursive
-                    else .nonRecursive
-                  some {
-                    member := {
-                      declName   := NonEmptyText.ofOr "decl" (AspergillusV2.KernelEnv.userName nm).toString
-                      moduleName := modNe
-                    }
-                    targetKind := .compDef
-                    ir         := ir
-                    selfRec    := selfRec
-                    topInduct  := .absent
-                  }
-            | _ => none
-        else []
-    if targets.length < 2 then acc
-    else
-      let hasSharedLeafStem : Bool :=
-        let leaves := targets.filterMap fun t =>
-          match (t.member.declName.raw.splitOn ".").reverse with
-          | leaf :: _ :: _ => if leaf.isEmpty then none else some leaf
-          | _ => none
-        let counts := leaves.foldl (init := ({} : Std.HashMap String Nat)) fun m l =>
-          let prev := match m[l]? with | some c => c | none => 0
-          m.insert l (prev + 1)
-        counts.toList.any fun (_, n) => n ≥ 2
-      if hasSharedLeafStem then acc.insert modStr
-      else
-        let auRep := analyzeNearMissClones targets
-        if !auRep.clusters.isEmpty then acc.insert modStr
-        else
-          let stitchRep := Stitch.analyzeStitchAbstractions (collectStitchItemsFromTargets targets)
-          if stitchRep.abstractions.isEmpty then acc else acc.insert modStr
-
 /-- Pure fast-path predicate for `Temper.Local` only: true iff module `modName` has a
     `reexportWrapperTheorem`, `aliasHypothesis`, or `else if` scalar-chain candidate. -/
 def moduleNeedsLocalPass (env : Environment) (modName : String) (src : SourceBytes)
@@ -385,5 +329,62 @@ def isUnusedDiagnosticText (txt : String) : Bool :=
   (txt.splitOn "unused variable").length > 1 ||
   (txt.splitOn "unusedSimpArgs").length > 1 ||
   (txt.splitOn "unusedVariables").length > 1
+
+/-- O(N) pure derivation of intra-module hoist candidate modules directly from an already-computed
+    `DedupeReport` plus sibling shared-leaf method stems (zero duplicate `AntiUnify`/`Stitch`). -/
+def hoistCandidateModsFromDedupe (env : Environment) (targetMods : List NonEmptyText)
+    (dedupeRep : DedupeReport) : Std.HashSet String :=
+  let fromClusters : Std.HashSet String :=
+    dedupeRep.nearMissClusters.foldl (init := {}) fun s cl =>
+      (cl.first :: cl.second :: cl.rest).foldl (init := s) fun acc inst => acc.insert inst.member.moduleName.raw
+  let fromStitch : Std.HashSet String :=
+    dedupeRep.stitchAbstractions.foldl (init := fromClusters) fun s ab =>
+      (ab.first :: ab.second :: ab.rest).foldl (init := s) fun acc site => acc.insert site.member.moduleName.raw
+  targetMods.foldl (init := fromStitch) fun acc modNe =>
+    let modStr := modNe.raw
+    if acc.contains modStr then acc
+    else
+      let hasSharedLeafStem : Bool :=
+        match env.header.moduleNames.findIdx? (fun mn => mn.toString == modStr) with
+        | none => false
+        | some idx =>
+          if h : idx < env.header.moduleData.size then
+            let md := env.header.moduleData[idx]
+            let counts :=
+              (md.constNames.zip md.constants).foldl (init := ({} : Std.HashMap String Nat)) fun m (nm, ci) =>
+                match ci with
+                | .defnInfo _ =>
+                  if AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm then m
+                  else
+                    match ((AspergillusV2.KernelEnv.userName nm).toString.splitOn ".").reverse with
+                    | leaf :: _ :: _ =>
+                      if leaf.isEmpty then m
+                      else
+                        let prev := match m[leaf]? with | some c => c | none => 0
+                        m.insert leaf (prev + 1)
+                    | _ => m
+                | _ => m
+            counts.toList.any fun (_, n) => n ≥ 2
+          else false
+      if hasSharedLeafStem == true then acc.insert modStr else acc
+
+/-- Partition `uncachedMods` so large modules (`≥ 25 KB`) run as dedicated singleton workers
+    scheduled largest-first (LPT) while smaller modules share `.olean` bases in batches of ≤ 4. -/
+def planLptSharedBaseBatches
+    (uncachedMods : List String)
+    (sizeMap : Std.HashMap String Nat)
+    (importKeysMap : Std.HashMap String (List (Lean.Name × Bool)))
+    (localDepsMap : Std.HashMap String (List String))
+    (maxBatchSize : Nat := 4) : List (List String) :=
+  let modSize (m : String) : Nat := match sizeMap[m]? with | some sz => sz | none => 0
+  let largeMods :=
+    (uncachedMods.filter fun m => modSize m ≥ 25000).mergeSort fun a b => modSize b ≤ modSize a
+  let smallMods := uncachedMods.filter fun m => modSize m < 25000
+  let smallBatches := planSharedBaseBatches smallMods importKeysMap localDepsMap maxBatchSize
+  let sortedSmall := smallBatches.mergeSort fun a b =>
+    let sa := a.foldl (fun acc m => acc + modSize m) 0
+    let sb := b.foldl (fun acc m => acc + modSize m) 0
+    sb ≤ sa
+  (largeMods.map fun m => [m]) ++ sortedSmall
 
 end AspergillusV2.Temper.BundleShrinkSupport

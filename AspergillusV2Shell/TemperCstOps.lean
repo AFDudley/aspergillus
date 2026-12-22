@@ -244,60 +244,36 @@ def applyCstCloneContractionPass (baseEnv : Lean.Environment) (fileName : String
   skipped := skipped.reverse ++ selSkips
   if selected.isEmpty then
     return .ok (src, mkCstContractReport [] skipped totalBeforeCst totalBeforeCst src.size src.size)
-  -- Validate each selected plan individually through full elaboration + kernel replay.
-  let mut accepted : List CstClonePlan := []
-  for plan in selected do
-    match buildPatchesForPlans [plan] with
-    | .error err =>
-      skipped := skipped ++ [.elabRejected (NonEmptyText.ofOr "patch error" err)]
+  -- Constructive single-shot batch validation first (1 full-file elaboration instead of 2N+1).
+  let tryCstBatch (plans : List CstClonePlan) : IO (Except NonEmptyText SourceBytes) := do
+    match buildPatchesForPlans plans with
+    | .error err => return .error (NonEmptyText.ofOr "patch error" err)
     | .ok dp =>
       match applyDisjointPatchesSourceChecked src dp with
-      | .error err =>
-        skipped := skipped ++ [.elabRejected (NonEmptyText.ofOr "splice error" err)]
-      | .ok candSrc =>
-        match ← validateCandidateSource baseEnv fileName candSrc baseElab.newConstants protectedNames with
-        | .error detail =>
-          skipped := skipped ++ [.elabRejected detail]
-        | .ok _ =>
-          accepted := accepted ++ [plan]
-  if accepted.isEmpty then
-    return .ok (src, mkCstContractReport [] skipped totalBeforeCst totalBeforeCst src.size src.size)
-  -- Apply all individually-verified disjoint plans together and verify the combined result.
-  let (finalSrc, finalSkipped, finalAccepted) ← do
-    match buildPatchesForPlans accepted with
-    | .error err =>
-      pure (src, skipped ++ [.elabRejected (NonEmptyText.ofOr "batch patch error" err)], [])
-    | .ok dp =>
-      match applyDisjointPatchesSourceChecked src dp with
-      | .error err =>
-        pure (src, skipped ++ [.elabRejected (NonEmptyText.ofOr "batch splice error" err)], [])
+      | .error err => return .error (NonEmptyText.ofOr "splice error" err)
       | .ok batchSrc =>
         match ← validateCandidateSource baseEnv fileName batchSrc baseElab.newConstants protectedNames with
-        | .ok _ =>
-          pure (batchSrc, skipped, accepted)
-        | .error batchErr =>
-          -- Record batch failure explicitly and apply the largest verified prefix greedily.
-          let mut curSrc := src
-          let mut curAcc : List CstClonePlan := []
-          let mut curSkip : List CstContractSkippedReason :=
-            skipped ++ [.elabRejected batchErr]
-          for plan in accepted do
-            let trialAcc := curAcc ++ [plan]
-            match buildPatchesForPlans trialAcc with
-            | .error pErr =>
-              curSkip := curSkip ++ [.elabRejected (NonEmptyText.ofOr "patch error" pErr)]
-            | .ok trialDp =>
-              match applyDisjointPatchesSourceChecked src trialDp with
-              | .error sErr =>
-                curSkip := curSkip ++ [.elabRejected (NonEmptyText.ofOr "splice error" sErr)]
-              | .ok trialSrc =>
-                match ← validateCandidateSource baseEnv fileName trialSrc baseElab.newConstants protectedNames with
-                | .ok _ =>
-                  curSrc := trialSrc
-                  curAcc := trialAcc
-                | .error d =>
-                  curSkip := curSkip ++ [.elabRejected d]
-          pure (curSrc, curSkip, curAcc)
+        | .ok _ => return .ok batchSrc
+        | .error e => return .error e
+  let (finalSrc, finalSkipped, finalAccepted) ←
+    match ← tryCstBatch selected with
+    | .ok batchSrc => pure (batchSrc, skipped, selected)
+    | .error batchErr =>
+      if selected.length ≤ 1 then
+        pure (src, skipped ++ [.elabRejected batchErr], [])
+      else
+        -- Bounded fallback: try at most the top 2 highest-savings plans individually (zero O(N) loop).
+        let mut curSrc := src
+        let mut curAcc : List CstClonePlan := []
+        let mut curSkip : List CstContractSkippedReason := skipped ++ [.elabRejected batchErr]
+        for plan in selected.take 2 do
+          match ← tryCstBatch (curAcc ++ [plan]) with
+          | .ok nextSrc =>
+            curSrc := nextSrc
+            curAcc := curAcc ++ [plan]
+          | .error e =>
+            curSkip := curSkip ++ [.elabRejected e]
+        pure (curSrc, curSkip, curAcc)
   let totalAfterCst ← do
     if finalAccepted.isEmpty then pure totalBeforeCst
     else
