@@ -916,7 +916,18 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         | .refused _ => pure ()
         let reuseDedupe? :=
           if selectedMods.length == targetMods.length then some curDedupeRep else none
-        return ← buildTemperAuditEvent repoRoot curLoaded targetMods roots.length certVerdict diags reuseDedupe?
+        let ev ← buildTemperAuditEvent repoRoot curLoaded targetMods roots.length certVerdict diags reuseDedupe?
+        match modSel, ev with
+        | .allModules, .temperClean summary =>
+          match summary.certVerdict with
+          | .unchangedExact =>
+            match ← AspergillusV2Shell.TemperCacheOps.computeRepoFixpointKey repoRoot with
+            | .ok repoKey =>
+              AspergillusV2Shell.TemperCacheOps.writeRepoFixpointSummary curLoaded.disc.buildDir repoKey summary
+            | .error _ => pure ()
+          | _ => pure ()
+        | _, _ => pure ()
+        return ev
     -- Atomically write all modified buffers to disk, tracking `snapshots` for full rollback on error.
     for (_, fp, newBytes) in pendingWrites do
       match ← (IO.FS.writeBinFile fp newBytes).toBaseIO with
@@ -963,11 +974,35 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           | .unchangedExact | .entailedByBridge _ =>
             let (stampDiags, postDedupe?) ← recordPostTemperStamps cacheCtx? postLoaded selectedMods targetMods enforcesNames
               curMetaMap uncachedActiveOrdered
-            buildTemperAuditEvent repoRoot postLoaded targetMods roots.length certVerdict (diags ++ stampDiags) postDedupe?
+            let ev ← buildTemperAuditEvent repoRoot postLoaded targetMods roots.length certVerdict (diags ++ stampDiags) postDedupe?
+            match modSel, ev with
+            | .allModules, .temperClean summary =>
+              match summary.certVerdict with
+              | .unchangedExact =>
+                match ← AspergillusV2Shell.TemperCacheOps.computeRepoFixpointKey repoRoot with
+                | .ok repoKey =>
+                  AspergillusV2Shell.TemperCacheOps.writeRepoFixpointSummary postLoaded.disc.buildDir repoKey summary
+                | .error _ => pure ()
+              | _ => pure ()
+            | _, _ => pure ()
+            return ev
 
 private def runTemperAudit (tMode : TemperMode) (modSel : ModuleSelection)
     (rebuild : RebuildPolicy) (repo : TargetRepo) : IO Event := do
   let repoRoot := System.FilePath.mk repo.path.raw
+  -- Fast content-addressed repo-fixpoint cache check (< 50 ms) BEFORE invoking Lake or loading
+  -- `.olean`s: only applies to full-repo mutating runs with `.rebuildAndVerify`, and fails closed
+  -- on any byte change in tool binary, toolchain, `lakefile.toml`, `invariants.md`, `glossary.md`,
+  -- or any `.lean` file.
+  match tMode, modSel, rebuild with
+  | .apply, .allModules, .rebuildAndVerify =>
+    match ← AspergillusV2Shell.TemperCacheOps.computeRepoFixpointKey repoRoot with
+    | .ok repoKey =>
+      let defaultBuildDir := repoRoot / ".lake" / "build"
+      if let some cachedSummary ← AspergillusV2Shell.TemperCacheOps.readRepoFixpointSummary defaultBuildDir repoKey then
+        return .temperClean cachedSummary
+    | .error _ => pure ()
+  | _, _, _ => pure ()
   match ← (checkBuildGraph repoRoot).run with
   | .error r => pure (.temperRefused r)
   | .ok (.noLeanProject pkgName) =>

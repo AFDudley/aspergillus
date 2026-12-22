@@ -30,6 +30,7 @@ import AspergillusV2.Certificate
 import AspergillusV2.Temper.Local
 import AspergillusV2.Temper.Hoist
 import AspergillusV2.Temper.PolyHoist
+import AspergillusV2.Temper.GenericSop
 import AspergillusV2.Temper.CstContract
 import AspergillusV2.Cli
 import AspergillusV2.Machine.Slice0

@@ -243,11 +243,22 @@ def detectHoistCandidateModules (env : Environment) (targetMods : List NonEmptyT
         else []
     if targets.length < 2 then acc
     else
-      let auRep := analyzeNearMissClones targets
-      if !auRep.clusters.isEmpty then acc.insert modStr
+      let hasSharedLeafStem : Bool :=
+        let leaves := targets.filterMap fun t =>
+          match (t.member.declName.raw.splitOn ".").reverse with
+          | leaf :: _ :: _ => if leaf.isEmpty then none else some leaf
+          | _ => none
+        let counts := leaves.foldl (init := ({} : Std.HashMap String Nat)) fun m l =>
+          let prev := match m[l]? with | some c => c | none => 0
+          m.insert l (prev + 1)
+        counts.toList.any fun (_, n) => n ≥ 2
+      if hasSharedLeafStem then acc.insert modStr
       else
-        let stitchRep := Stitch.analyzeStitchAbstractions (collectStitchItemsFromTargets targets)
-        if stitchRep.abstractions.isEmpty then acc else acc.insert modStr
+        let auRep := analyzeNearMissClones targets
+        if !auRep.clusters.isEmpty then acc.insert modStr
+        else
+          let stitchRep := Stitch.analyzeStitchAbstractions (collectStitchItemsFromTargets targets)
+          if stitchRep.abstractions.isEmpty then acc else acc.insert modStr
 
 /-- Pure fast-path predicate for `Temper.Local` only: true iff module `modName` has a
     `reexportWrapperTheorem`, `aliasHypothesis`, or `else if` scalar-chain candidate. -/
@@ -324,5 +335,55 @@ def applyCmdConstDeltas (baseConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
   deltas.foldl (init := baseConsts) fun acc (origCs, finalCs) =>
     let pruned := origCs.fold (init := acc) fun m nm _ => m.erase nm
     finalCs.fold (init := pruned) fun m nm ci => m.insert nm ci
+
+def countNewlinesInRange (raw : ByteArray) (hi i acc : Nat) : Nat :=
+  if h : i < hi then
+    if hsz : i < raw.size then
+      let acc' := if raw[i]'hsz == (10 : UInt8) then acc + 1 else acc
+      countNewlinesInRange raw hi (i + 1) acc'
+    else acc
+  else acc
+termination_by hi - i
+decreasing_by omega
+
+/-- Count LF (`\n`) bytes inside `[startByte, endByte)` of `src` (total, zero `!`, zero `partial`). -/
+def countNewlinesInSpan (src : SourceBytes) (startByte endByte : Nat) : Nat :=
+  let hi := Nat.min endByte src.raw.size
+  countNewlinesInRange src.raw hi (Nat.min startByte hi) 0
+
+/-- Retain only high-ROI multi-line tactic subtrees spanning at least `minSpanLines` source lines
+    (`minSpanLines - 1` newlines inside the span). -/
+def filterMultiLineGoalSpans (src : SourceBytes) (minSpanLines : Nat)
+    (snaps : List TacticSnapshot) : List TacticSnapshot :=
+  if minSpanLines ≤ 1 then snaps
+  else
+    let minNewlines := minSpanLines - 1
+    snaps.filter fun s =>
+      countNewlinesInSpan src s.span.startByte.val s.span.endByte.val ≥ minNewlines
+
+/-- Deterministic cumulative raw-heartbeat budget (`IO.getNumHeartbeats` units) for
+    single-command proof shrinking. -/
+def computeCmdHbBudget (origHb : Nat) : Nat :=
+  Nat.max 400000 (origHb * 4)
+
+def spansOverlap (a b : AspergillusV2.Contraction.SpanEdit) : Bool :=
+  !(a.anchor.span.endByte.val ≤ b.anchor.span.startByte.val ||
+    b.anchor.span.endByte.val ≤ a.anchor.span.startByte.val)
+
+/-- Greedily select a maximal pairwise-disjoint subset of `edits`, preserving priority order. -/
+def selectDisjointEdits (edits : List AspergillusV2.Contraction.SpanEdit) :
+    List AspergillusV2.Contraction.SpanEdit :=
+  (edits.foldl (init := []) fun kept e =>
+    if kept.any (spansOverlap e) then kept else e :: kept).reverse
+
+def isHaveOrLetEdit (e : AspergillusV2.Contraction.SpanEdit) : Bool :=
+  isRemovableHaveOrLetKind (parseDottedName e.anchor.nodeKind.raw)
+
+def isUnusedDiagnosticText (txt : String) : Bool :=
+  (txt.splitOn "unused simp argument").length > 1 ||
+  (txt.splitOn "This simp argument is unused").length > 1 ||
+  (txt.splitOn "unused variable").length > 1 ||
+  (txt.splitOn "unusedSimpArgs").length > 1 ||
+  (txt.splitOn "unusedVariables").length > 1
 
 end AspergillusV2.Temper.BundleShrinkSupport

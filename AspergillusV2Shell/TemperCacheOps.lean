@@ -175,11 +175,6 @@ def isDeclFixpointCached (cacheDir : System.FilePath) (key : ContentDigest) : IO
 def recordDeclFixpointClean (cacheDir : System.FilePath) (key : ContentDigest) : IO Unit :=
   writeStampAtomic cacheDir (declStampFileName key) key
 
-private def maxRepoScanDepth : Nat := 64
-
-private def isSkippedRepoDir (name : String) : Bool :=
-  name == ".lake" || name == ".git" || name == ".scratch"
-
 /-- Recursively collect and SHA-256-hash all regular `.lean` files under `dir`, skipping `.lake`,
     `.git`, `.scratch`, and symlinks (fail-closed on unreadable entries or depth overflow). -/
 private def scanLeanFilesRec (rem : Nat) (dir : System.FilePath) (relPrefix : String)

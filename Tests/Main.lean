@@ -15,6 +15,8 @@ import AspergillusV2.Certificate
 import AspergillusV2.ProofQuality
 import AspergillusV2.Temper.Local
 import AspergillusV2.Temper.Hoist
+import AspergillusV2.Temper.PolyHoist
+import AspergillusV2.Temper.GenericSop
 import AspergillusV2.Temper.CstContract
 import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
@@ -25,6 +27,7 @@ import AspergillusV2.CounterexampleGen
 import AspergillusV2Shell.ContractionOps
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperLocalHoistOps
+import AspergillusV2Shell.TemperGenericSopOps
 import AspergillusV2Shell.TemperCstOps
 import AspergillusV2Shell.TemperBundleShrinkOps
 import AspergillusV2Shell.TemperCacheOps
@@ -3787,11 +3790,11 @@ private def runTemperBundleShrinkE2E (ops : HarnessOps)
     --     passing `Certificate.verifyProtectedClosure` (`unchangedExact`).
     let protSrcStr :=
       "def protectedHelperVal (x : Nat) : Nat := x + 0\n" ++
-      "theorem protectedShrinkThm (a b : Nat) : (a + 0) + b = b + a := by\n" ++
+      "theorem protectedShrinkThm (a b : Nat) : (a + 0) + b = (a + b) + 0 := by\n" ++
       "  have h1 : a + 0 = a := Nat.add_zero a\n" ++
-      "  have h2 : a + b = b + a := Nat.add_comm a b\n" ++
-      "  rw [h1]\n" ++
-      "  exact h2\n"
+      "  have h2 : a + b = (a + b) + 0 := (Nat.add_zero (a + b)).symm\n" ++
+      "  have h3 : (a + 0) + b = a + b := congrArg (· + b) h1\n" ++
+      "  exact Eq.trans h3 h2\n"
     let protBytes ←
       match AspergillusV2.Types.Values.SourceBytes.parse protSrcStr.toUTF8 with
       | .ok sb => pure sb
@@ -5655,6 +5658,175 @@ private def runTemperCacheCliE2E (ops : HarnessOps) (bin template scratch : Syst
 
 /-- Verify `CounterexampleGen` structural invariants and fail-closed `runCounterexamplePlan`
     behavior on missing targets (all 36 `.binary` + 2 `.environmentOnly` plans execute in `tagJobs`). -/
+private def runTemperPolyHoistE2E (searchPathMutex : Std.Mutex Unit)
+    (_scratch : System.FilePath) : IO (Except String Unit) := do
+  let envRes ← searchPathMutex.atomically do
+    let sp ← Lean.searchPathRef.get
+    AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `Init }]
+  let env ←
+    match envRes with
+    | .ok e => pure e
+    | .error e => return .error s!"preloadEnvWithParsers failed: {e}"
+  let srcStr :=
+    "namespace PolyHoistFixture\n\n" ++
+    "def isNonEmpty (s : String) : Bool := !s.isEmpty && s.length ≤ 64\n\n" ++
+    "structure AlphaTok where\n  raw : String\n  valid : isNonEmpty raw = true\n\n" ++
+    "structure BetaTok where\n  raw : String\n  valid : isNonEmpty raw = true\n\n" ++
+    "structure GammaTok where\n  raw : String\n  valid : isNonEmpty raw = true\n\n" ++
+    "def AlphaTok.parse (s : String) : Except String AlphaTok :=\n" ++
+    "  match s.toList with\n" ++
+    "  | [] => .error \"empty\"\n" ++
+    "  | _ :: _ =>\n" ++
+    "    if h : isNonEmpty s = true then\n" ++
+    "      .ok (AlphaTok.mk s h)\n" ++
+    "    else\n" ++
+    "      .error \"too long\"\n\n" ++
+    "def BetaTok.parse (s : String) : Except String BetaTok :=\n" ++
+    "  match s.toList with\n" ++
+    "  | [] => .error \"empty\"\n" ++
+    "  | _ :: _ =>\n" ++
+    "    if h : isNonEmpty s = true then\n" ++
+    "      .ok (BetaTok.mk s h)\n" ++
+    "    else\n" ++
+    "      .error \"too long\"\n\n" ++
+    "def GammaTok.parse (s : String) : Except String GammaTok :=\n" ++
+    "  match s.toList with\n" ++
+    "  | [] => .error \"empty\"\n" ++
+    "  | _ :: _ =>\n" ++
+    "    if h : isNonEmpty s = true then\n" ++
+    "      .ok (GammaTok.mk s h)\n" ++
+    "    else\n" ++
+    "      .error \"too long\"\n\n" ++
+    "end PolyHoistFixture\n"
+  let srcBytes ←
+    match AspergillusV2.Types.Values.SourceBytes.parse srcStr.toUTF8 with
+    | .ok sb => pure sb
+    | .error e => return .error e
+  let modNe := AspergillusV2.Types.Values.NonEmptyText.ofLiteral "PolyHoistFixture"
+  let (afterSrc, rep, elab1) ←
+    match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass
+        env modNe "PolyHoistFixture.lean" srcBytes [] [modNe] with
+    | .ok r => pure r
+    | .error e => return .error s!"PolyHoist applyHoistPass failed: {e}"
+  if rep.accepted.isEmpty then
+    return .error s!"expected PolyHoist to hoist polymorphic parse cluster, errs={repr rep.skippedErrors}"
+  if !elab1.isAccepted || !elab1.warnings.isEmpty then
+    return .error s!"PolyHoist output failed elab/warnings: errs={repr elab1.errors} warns={repr elab1.warnings}"
+  if !(afterSrc.size < srcBytes.size) then
+    return .error s!"expected strict byte shrink from PolyHoist ({srcBytes.size} -> {afterSrc.size})"
+  let (after2, rep2, _) ←
+    match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass
+        env modNe "PolyHoistFixture.lean" afterSrc [] [modNe] with
+    | .ok r => pure r
+    | .error e => return .error s!"PolyHoist idempotence pass failed: {e}"
+  if !rep2.accepted.isEmpty || after2.raw != afterSrc.raw then
+    return .error "PolyHoist was not idempotent on second run"
+  return .ok ()
+
+private def runTemperGenericSopE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
+    (scratch : System.FilePath) : IO (Except String Unit) := do
+  let dir := scratch / "temper-generic-sop-e2e"
+  let ladderProof (name : String) : String :=
+    s!"private theorem {name} (p : TagQuad) (v : List Nat) (h : encQuad p = .ok v) :\n" ++
+    "    decQuad v = .ok p := by\n" ++
+    "  cases p with\n" ++
+    "  | quad a b c d =>\n" ++
+    "    unfold encQuad at h\n" ++
+    "    cases ha : encNat a with\n" ++
+    "    | error _ => simp [ha, bind, Except.bind] at h\n" ++
+    "    | ok va =>\n" ++
+    "      cases hb : encNat b with\n" ++
+    "      | error _ => simp [ha, hb, bind, Except.bind] at h\n" ++
+    "      | ok vb =>\n" ++
+    "        cases hc : encNat c with\n" ++
+    "        | error _ => simp [ha, hb, hc, bind, Except.bind] at h\n" ++
+    "        | ok vc =>\n" ++
+    "          cases hd : encNat d with\n" ++
+    "          | error _ => simp [ha, hb, hc, hd, bind, Except.bind] at h\n" ++
+    "          | ok vd =>\n" ++
+    "            simp [ha, hb, hc, hd, bind, Except.bind] at h\n" ++
+    "            subst h\n" ++
+    "            simp [decQuad, dec_enc a va ha, dec_enc b vb hb, dec_enc c vc hc, dec_enc d vd hd, bind, Except.bind]\n\n"
+  let srcStr :=
+    "namespace SopFixture\n\n" ++
+    "inductive TagQuad where\n  | quad (a b c d : Nat)\n\n" ++
+    "inductive IndexedVec : Nat → Type where\n  | vnil : IndexedVec 0\n\n" ++
+    "private def encNat (n : Nat) : Except String Nat := .ok n\n" ++
+    "private def decNat (n : Nat) : Except String Nat := .ok n\n" ++
+    "private theorem dec_enc (n v : Nat) (h : encNat n = .ok v) : decNat v = .ok n := by\n" ++
+    "  cases h; rfl\n\n" ++
+    "private def encQuad (p : TagQuad) : Except String (List Nat) :=\n" ++
+    "  match p with\n  | .quad a b c d => do\n    let va ← encNat a\n    let vb ← encNat b\n    let vc ← encNat c\n    let vd ← encNat d\n    .ok [va, vb, vc, vd]\n\n" ++
+    "private def decQuad : List Nat → Except String TagQuad\n" ++
+    "  | [va, vb, vc, vd] => do\n    let a ← decNat va\n    let b ← decNat vb\n    let c ← decNat vc\n    let d ← decNat vd\n    .ok (.quad a b c d)\n" ++
+    "  | _ => .error \"bad\"\n\n" ++
+    ladderProof "decQuad_encQuad1" ++
+    ladderProof "decQuad_encQuad2" ++
+    ladderProof "decQuad_encQuad3" ++
+    ladderProof "decQuad_encQuad4" ++
+    "end SopFixture\n"
+  try
+    IO.FS.createDirAll dir
+    let sysroot ←
+      match ← compileLeanFiles ops dir [("SopFixture", srcStr)] with
+      | .ok sr => pure sr
+      | .error e => return .error s!"compiling SopFixture failed: {e}"
+    let spBefore : Lean.SearchPath := [dir, sysroot / "lib" / "lean"]
+    let loadedPair : Except String (Lean.Environment × Lean.Environment) ←
+      searchPathMutex.atomically do
+        let prevSp ← Lean.searchPathRef.get
+        let ea ←
+          try
+            Lean.searchPathRef.set spBefore
+            let e ← Lean.importModules #[{ module := `SopFixture }] {} (loadExts := false)
+            pure (Except.ok e)
+          catch err =>
+            pure (Except.error s!"import SopFixture failed: {err}")
+          finally
+            Lean.searchPathRef.set prevSp
+        let eb ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers [sysroot / "lib" / "lean"]
+          #[{ module := `Init }]
+        match ea, eb with
+        | .ok a, .ok b => return Except.ok (a, b)
+        | .error e, _ => return Except.error e
+        | _, .error e => return Except.error s!"preload Init failed: {e}"
+    let (preEnv, baseEnv) ←
+      match loadedPair with
+      | .ok pair => pure pair
+      | .error e => return .error e
+    let srcBytes ←
+      match AspergillusV2.Types.Values.SourceBytes.parse srcStr.toUTF8 with
+      | .ok sb => pure sb
+      | .error e => return .error e
+    let (afterSrc, rep) ←
+      match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
+          baseEnv preEnv "SopFixture" "SopFixture.lean" srcBytes {} {} with
+      | .ok r => pure r
+      | .error e => return .error s!"GenericSop pass failed: {e}"
+    if rep.accepted.isEmpty then
+      return .error s!"expected GenericSop to contract bind-ladder roundtrip, skipped={repr rep.skipped}"
+    if !(afterSrc.size < srcBytes.size) then
+      return .error s!"expected strict byte shrink from GenericSop ({srcBytes.size} -> {afterSrc.size})"
+    let hasIndexedSkip := rep.skipped.any fun
+      | .indexedInductive .. => true
+      | _ => false
+    if !hasIndexedSkip then
+      return .error s!"expected GenericSop to refuse indexed family IndexedVec, skipped={repr rep.skipped}"
+    let postElab ← AspergillusV2Shell.TemperOps.elaborateCandidate
+      (baseEnv.setMainModule `SopFixture) "SopFixture.lean" afterSrc
+    if !postElab.isAccepted || !postElab.warnings.isEmpty then
+      return .error s!"GenericSop output failed elab/warnings: errs={repr postElab.errors} warns={repr postElab.warnings}"
+    let (after2, rep2) ←
+      match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
+          baseEnv preEnv "SopFixture" "SopFixture.lean" afterSrc {} {} with
+      | .ok r => pure r
+      | .error e => return .error s!"GenericSop idempotence pass failed: {e}"
+    if !rep2.accepted.isEmpty || after2.raw != afterSrc.raw then
+      return .error "GenericSop was not idempotent on second run"
+    return .ok ()
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runCounterexampleGenContracts (scratch : System.FilePath) : IO (Except String Unit) := do
   let plans := generateAllCounterexamplePlans fixtureSnapshot
   if plans.length != ViolationTag.all.length then
@@ -5842,6 +6014,10 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runPathDepSmugglingE2E ops bin template scratch lakeEnv "evil_std" "evilstd" "EvilStd" "Std.Data.Evil" "Std/Data/Evil.lean"),
     ("provenance / Batteries.Evil path-dep smuggling refused (provenance defeats prefix heuristic)",
       runPathDepSmugglingE2E ops bin template scratch lakeEnv "evil_bat" "evilbat" "EvilBat" "Batteries.Evil" "Batteries/Evil.lean"),
+    ("temper-poly-hoist / Pass A dependent MetaM polymorphic hoisting, strict shrink, zero warnings & idempotence",
+      runTemperPolyHoistE2E searchPathMutex scratch),
+    ("temper-generic-sop / Pass B flat SOP bind-ladder factoring, indexed family refusal, zero warnings & idempotence",
+      runTemperGenericSopE2E ops searchPathMutex scratch),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
       runCounterexampleGenContracts scratch)]
   let maxWorkers ← resolveMaxWorkers

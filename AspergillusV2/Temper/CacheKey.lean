@@ -1006,4 +1006,11 @@ private theorem sha256_abc_rounds :
     sha256_expand_abc, sha256InitState, mkState, sha256_abc_rounds]
   rfl
 
+/-- Maximum directory traversal depth for content-addressed repo-fixpoint hashing. -/
+def maxRepoScanDepth : Nat := 64
+
+/-- Repository directories excluded from content-addressed source hashing. -/
+def isSkippedRepoDir (name : String) : Bool :=
+  name == ".lake" || name == ".git" || name == ".scratch"
+
 end AspergillusV2.Temper.CacheKey

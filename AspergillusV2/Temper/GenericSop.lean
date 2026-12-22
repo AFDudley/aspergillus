@@ -882,41 +882,6 @@ private def parseBindLadderFrom : (rem : List String) → List BindLadderStep �
     if acc.length ≥ 2 then some (acc.reverse, hypAcc, rem) else none
 termination_by rem => rem.length
 
-private theorem parseBindLadderFrom_len_le : ∀ (rem : List String) (acc : List BindLadderStep) (h : String)
-    (steps : List BindLadderStep) (th : String) (leaf : List String),
-    parseBindLadderFrom rem acc h = some (steps, th, leaf) → leaf.length ≤ rem.length
-  | [], _, _, _, _, _, heq => by unfold parseBindLadderFrom at heq; cases heq
-  | [a], _, _, _, _, _, heq => by
-    unfold parseBindLadderFrom at heq; split at heq <;> cases heq; exact Nat.le_refl _
-  | [a, b], _, _, _, _, _, heq => by
-    unfold parseBindLadderFrom at heq; split at heq <;> cases heq; exact Nat.le_refl _
-  | hdr :: errLine :: okLine :: rest, acc, hypAcc, steps, th, leaf, heq => by
-    unfold parseBindLadderFrom at heq
-    split at heq
-    · split at heq <;> cases heq; exact Nat.le_refl _
-    · split at heq
-      · split at heq <;> cases heq; exact Nat.le_refl _
-      · dsimp only at heq
-        split at heq
-        · split at heq
-          · split at heq <;> cases heq; exact Nat.le_refl _
-          · split at heq
-            · cases rest with
-              | nil =>
-                dsimp only at heq
-                split at heq <;> cases heq; simp
-              | cons rwLine afterRw =>
-                dsimp only at heq
-                split at heq
-                · have ih := parseBindLadderFrom_len_le afterRw _ _ steps th leaf heq
-                  simp only [List.length_cons] at ih ⊢; omega
-                · have ih := parseBindLadderFrom_len_le (rwLine :: afterRw) _ _ steps th leaf heq
-                  simp only [List.length_cons] at ih ⊢; omega
-            · split at heq <;> cases heq
-              simp only [List.length_cons]; omega
-        · split at heq <;> cases heq; exact Nat.le_refl _
-termination_by rem => rem.length
-
 /-- Clean a ladder's immediate leaf line (`simp [...] at h`, `subst h`, `rw [...] at h; cases h`).
     Returns `(finalPat, cleanedLeafLines)`. -/
 private def rewriteLadderLeaf (targetHyp : String) (stepHyps : List String) (leafLines : List String) :
