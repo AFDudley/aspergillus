@@ -977,26 +977,37 @@ private def buildFormalContextFromRows (attrCount : Nat) (rows : Array (List Nat
       rw [← heq, hfold]
       simp }
 
-/-- Build a formal context over non-indexed domain `structure`s in `targetModules`
-    (`loadExts := false`-safe). Attributes are `(normalizedFieldStem, canonicalTypeHash)` plus
-    camelCase/snake_case prefix views when a field name has ≥ 2 tokens and prefix length ≥ 3. -/
-def buildStructFieldContext (env : Environment) (targetModules : List NonEmptyText) :
-    StructFieldContext :=
+/-- Fold over constants belonging to `modSet` (`O(|modSet|)` via `env.header.moduleData` + `map₂`
+    instead of scanning all 250k+ sysroot constants). -/
+def foldTargetModuleConstants {α : Type} (env : Environment) (modSet : Std.HashSet String)
+    (init : α) (f : α → Name → Name → ConstantInfo → α) : α :=
+  let fromMods :=
+    env.header.moduleNames.toList.zipIdx.foldl (init := init) fun acc (mn, idx) =>
+      if !modSet.contains mn.toString then acc
+      else if h : idx < env.header.moduleData.size then
+        let md := env.header.moduleData[idx]
+        (md.constNames.zip md.constants).foldl (init := acc) fun a (nm, ci) =>
+          f a mn nm ci
+      else acc
+  let mainMod := env.header.mainModule
+  if modSet.contains mainMod.toString then
+    env.constants.map₂.foldl (init := fromMods) fun a nm ci => f a mainMod nm ci
+  else fromMods
+
+/-- Build a formal context over non-indexed domain `structure`s in `targetModules` using a
+    precomputed `constMap` (`loadExts := false`-safe, `O(|targetModules|)`). -/
+def buildStructFieldContextWithMap (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
+    (targetModules : List NonEmptyText) : StructFieldContext :=
   let modSet := targetModules.foldl (fun s m => s.insert m.raw) ({} : Std.HashSet String)
-  let constMap := envConstMap env
   let instSet := userNameSet (collectInstanceSet env modSet)
   let structDecls : List (Name × Name × InductiveVal) :=
-    (constMap.fold (init := ([] : List (Name × Name × InductiveVal))) fun acc nm ci =>
+    (foldTargetModuleConstants env modSet ([] : List (Name × Name × InductiveVal)) fun acc mn nm ci =>
       match ci with
       | .inductInfo iv =>
         if iv.numIndices != 0 || iv.ctors.length != 1 then acc
         else if hasAuxComponent (userName nm) || hasNamePrefixIn instSet (userName nm) then acc
         else if isPropOrTypeFormer constMap iv.type && returnTypeOf iv.type == .sort .zero then acc
-        else
-          match moduleNameOf env nm with
-          | some mn =>
-            if modSet.contains mn.toString then (mn, nm, iv) :: acc else acc
-          | none => acc
+        else (mn, nm, iv) :: acc
       | _ => acc).mergeSort fun (_, n1, _) (_, n2, _) => n1.toString ≤ n2.toString
   let extracted : List (NonEmptyText × NonEmptyText × List StructFieldAttr) :=
     structDecls.filterMap fun (mn, nm, iv) =>
@@ -1029,9 +1040,16 @@ def buildStructFieldContext (env : Environment) (targetModules : List NonEmptyTe
     attrs         := attrArr
     ctx           := buildFormalContextFromRows attrArr.size rows }
 
+/-- Build a formal context over non-indexed domain `structure`s in `targetModules`
+    (`loadExts := false`-safe). Attributes are `(normalizedFieldStem, canonicalTypeHash)` plus
+    camelCase/snake_case prefix views when a field name has ≥ 2 tokens and prefix length ≥ 3. -/
+def buildStructFieldContext (env : Environment) (targetModules : List NonEmptyText) :
+    StructFieldContext :=
+  buildStructFieldContextWithMap env (envConstMap env) targetModules
+
 /-! ### Section 6: Theorem-Premise Formal Context Extractor (`loadExts := false`-Safe) -/
 
-private def collectSubsingletonClasses (env : Environment) (constMap : Std.HashMap Name ConstantInfo) :
+def collectSubsingletonClasses (env : Environment) (constMap : Std.HashMap Name ConstantInfo) :
     Std.HashSet Name :=
   env.header.moduleNames.toList.zipIdx.foldl (init := ({} : Std.HashSet Name)) fun acc (_, idx) =>
     (Lean.Meta.instanceExtension.ext.getModuleEntries env idx).foldl (init := acc) fun s se =>
@@ -1286,28 +1304,21 @@ private def extractDeclPremises (constMap : Std.HashMap Name ConstantInfo)
     (ty : Expr) : List PremiseAttr :=
   extractDeclPremisesGo constMap subClasses carrierSet 0 {} [] ty
 
-/-- Build a formal context over theorems/defs in `targetModules` (`loadExts := false`-safe).
-    Attributes are `And`-split, first-occurrence-bound-var canonicalized, `Subsingleton`-instance-
-    erased `Prop` hypotheses (with optional `carrierProjections` stripped before free-variable
-    canonicalization). -/
-def buildTheoremPremiseContext (env : Environment) (targetModules : List NonEmptyText)
+/-- Build a formal context over theorems/defs in `targetModules` using precomputed `constMap`
+    and `subClasses` (`loadExts := false`-safe, `O(|targetModules|)`). -/
+def buildTheoremPremiseContextWithMap (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
+    (subClasses : Std.HashSet Name) (targetModules : List NonEmptyText)
     (carrierProjections : List Name := []) : TheoremPremiseContext :=
   let modSet := targetModules.foldl (fun s m => s.insert m.raw) ({} : Std.HashSet String)
-  let constMap := envConstMap env
   let matchAux := userNameSet (collectMatchAuxSet env modSet)
-  let subClasses := collectSubsingletonClasses env constMap
   let carrierSet := carrierProjections.foldl (fun s n => s.insert n) ({} : Std.HashSet Name)
   let decls : List (Name × Name × ConstantInfo) :=
-    (constMap.fold (init := ([] : List (Name × Name × ConstantInfo))) fun acc nm ci =>
+    (foldTargetModuleConstants env modSet ([] : List (Name × Name × ConstantInfo)) fun acc mn nm ci =>
       match ci with
       | .thmInfo _ | .defnInfo _ =>
         if hasAuxComponent (userName nm) || matchAux.contains (userName nm) ||
            isCompilerSafeRecAux env nm || isCompilerParentInternalAux constMap nm then acc
-        else
-          match moduleNameOf env nm with
-          | some mn =>
-            if modSet.contains mn.toString then (mn, nm, ci) :: acc else acc
-          | none => acc
+        else (mn, nm, ci) :: acc
       | _ => acc).mergeSort fun (_, n1, _) (_, n2, _) => n1.toString ≤ n2.toString
   let extracted : List (NonEmptyText × NonEmptyText × List PremiseAttr) :=
     decls.filterMap fun (mn, nm, ci) =>
@@ -1333,5 +1344,15 @@ def buildTheoremPremiseContext (env : Environment) (targetModules : List NonEmpt
     objectModules := objMods
     attrs         := attrArr
     ctx           := buildFormalContextFromRows attrArr.size rows }
+
+/-- Build a formal context over theorems/defs in `targetModules` (`loadExts := false`-safe).
+    Attributes are `And`-split, first-occurrence-bound-var canonicalized, `Subsingleton`-instance-
+    erased `Prop` hypotheses (with optional `carrierProjections` stripped before free-variable
+    canonicalization). -/
+def buildTheoremPremiseContext (env : Environment) (targetModules : List NonEmptyText)
+    (carrierProjections : List Name := []) : TheoremPremiseContext :=
+  let constMap := envConstMap env
+  let subClasses := collectSubsingletonClasses env constMap
+  buildTheoremPremiseContextWithMap env constMap subClasses targetModules carrierProjections
 
 end AspergillusV2.Fca

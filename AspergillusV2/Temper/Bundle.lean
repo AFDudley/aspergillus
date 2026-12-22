@@ -961,6 +961,25 @@ private def countSimpleStructsInModule (env : Lean.Environment) (modName : Strin
         | _ => c
     else 0
 
+/-- Compute the closed set of modules in `env` that are in `targetModSet` or transitively import
+    a module in `targetModSet` (single linear topological pass over `env.header.moduleNames`). -/
+private def collectImportingModules (env : Lean.Environment) (targetModSet : Std.HashSet String) :
+    Std.HashSet String :=
+  let reach :=
+    env.header.moduleNames.toList.zipIdx.foldl (init := targetModSet) fun acc (mn, idx) =>
+      if acc.contains mn.toString then acc
+      else if h : idx < env.header.moduleData.size then
+        let md := env.header.moduleData[idx]
+        if md.imports.any (fun imp => acc.contains imp.module.toString) then
+          acc.insert mn.toString
+        else acc
+      else acc
+  let mainMod := env.header.mainModule
+  if reach.contains mainMod.toString then reach
+  else if env.header.imports.any (fun imp => reach.contains imp.module.toString) then
+    reach.insert mainMod.toString
+  else reach
+
 /-- Fast pre-loaded detector returning modules that have at least one unprotected `Fca`
     `structure` concept bundle candidate (`≥ 2` shared fields across `≥ 2` unprotected simple
     unparametrized single-constructor non-`Prop` structures). Used by `moduleNeedsTemperPass` so
@@ -970,11 +989,13 @@ def detectBundleCandidateModules (env : Lean.Environment)
     Std.HashSet String :=
   let protSet : Std.HashSet String :=
     protectedRoots.foldl (fun s n => s.insert n.toString) {}
-  targetModules.foldl (init := ({} : Std.HashSet String)) fun acc modNe =>
-    let simpleCount := countSimpleStructsInModule env modNe.raw protSet
-    if simpleCount < 2 then acc
-    else
-      let sctx := Fca.buildStructFieldContext env [modNe]
+  let candidateMods := targetModules.filter fun modNe =>
+    countSimpleStructsInModule env modNe.raw protSet ≥ 2
+  if candidateMods.isEmpty then {}
+  else
+    let constMap := KernelEnv.envConstMap env
+    candidateMods.foldl (init := ({} : Std.HashSet String)) fun acc modNe =>
+      let sctx := Fca.buildStructFieldContextWithMap env constMap [modNe]
       let concepts := Fca.cover (Fca.concepts2Plus sctx.ctx)
       let hasBundle := concepts.any fun c =>
         if c.intent.popCount < 2 || c.extent.popCount < 2 then false
@@ -996,36 +1017,30 @@ def detectBundleCandidateModules (env : Lean.Environment)
 def collectExternallyDestructuredStructs (env : Lean.Environment)
     (targetModules : List NonEmptyText) (allLocalModules : List NonEmptyText) :
     List Lean.Name :=
-  let constMap := KernelEnv.envConstMap env
   let targetModSet : Std.HashSet String := targetModules.foldl (fun s m => s.insert m.raw) {}
   let localModSet : Std.HashSet String := allLocalModules.foldl (fun s m => s.insert m.raw) {}
   let ctorOrElimParent? (dep : Lean.Name) : Option Lean.Name :=
     match dep with
     | .str parent s =>
       if s == "mk" || s == "rec" || s == "recOn" || s == "casesOn" || s == "ndrec" || s == "ndrecOn" then
-        match constMap[parent]? with
+        match env.find? parent with
         | some (.inductInfo iv) =>
           if iv.ctors.length == 1 then some parent else none
         | _ => none
       else none
     | _ => none
   let found : Std.HashSet Lean.Name :=
-    KernelEnv.foldConstants env {} fun acc nm ci =>
-      match KernelEnv.moduleNameOf env nm with
-      | none => acc
-      | some callerMod =>
-        if !localModSet.contains callerMod.toString then acc
-        else
-          ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
-            match ctorOrElimParent? dep with
-            | none => s
-            | some structNm =>
-              match KernelEnv.moduleNameOf env structNm with
-              | none => s
-              | some structMod =>
-                if structMod != callerMod && targetModSet.contains structMod.toString then
-                  s.insert (KernelEnv.userName structNm)
-                else s
+    Fca.foldTargetModuleConstants env localModSet {} fun acc callerMod _ ci =>
+      ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
+        match ctorOrElimParent? dep with
+        | none => s
+        | some structNm =>
+          match KernelEnv.moduleNameOf env structNm with
+          | none => s
+          | some structMod =>
+            if structMod != callerMod && targetModSet.contains structMod.toString then
+              s.insert (KernelEnv.userName structNm)
+            else s
   found.toList
 
 /-- Shared namespace prefix of a concept bundle's member declarations (`.anonymous` if empty). -/
@@ -1455,25 +1470,22 @@ private def collectTargetTheorems (env : Lean.Environment) (targetModules : List
     Std.HashMap Lean.Name (Lean.Name × Lean.ConstantInfo) × Std.HashSet Lean.Name :=
   let modSet : Std.HashSet String :=
     targetModules.foldl (fun s m => s.insert m.toString) {}
-  KernelEnv.foldConstants env ({}, {}) fun (thmMap, targetSet) nm ci =>
+  Fca.foldTargetModuleConstants env modSet ({}, {}) fun (thmMap, targetSet) _ nm ci =>
     match ci with
     | .thmInfo _ =>
-      match KernelEnv.moduleNameOf env nm with
-      | some mn =>
-        if modSet.contains mn.toString then
-          let un := KernelEnv.userName nm
-          if !KernelEnv.hasAuxComponent un then
-            (thmMap.insert un (nm, ci), targetSet.insert nm)
-          else (thmMap, targetSet)
-        else (thmMap, targetSet)
-      | none => (thmMap, targetSet)
+      let un := KernelEnv.userName nm
+      if !KernelEnv.hasAuxComponent un then
+        (thmMap.insert un (nm, ci), targetSet.insert nm)
+      else (thmMap, targetSet)
     | _ => (thmMap, targetSet)
 
 private def collectReferencedTargets (env : Lean.Environment)
+    (targetModSet : Std.HashSet String)
     (targetConsts : Std.HashSet Lean.Name) : Std.HashSet Lean.Name :=
   if targetConsts.isEmpty then {}
   else
-    KernelEnv.foldConstants env {} fun acc caller ci =>
+    let scanMods := collectImportingModules env targetModSet
+    Fca.foldTargetModuleConstants env scanMods {} fun acc _ caller ci =>
       let callerUser := KernelEnv.userName caller
       ci.getUsedConstantsAsSet.foldl (init := acc) fun s dep =>
         if targetConsts.contains dep && KernelEnv.userName dep != callerUser then
@@ -1484,8 +1496,10 @@ private def collectSimpleTheorems (env : Lean.Environment) (targetModules : List
     (cmds : List ShellSupport.ParsedCommand) (src : SourceBytes) :
     Std.HashMap Lean.Name ParsedTheoremInfo × Std.HashSet Lean.Name :=
   let constMap := KernelEnv.envConstMap env
+  let targetModSet : Std.HashSet String :=
+    targetModules.foldl (fun s m => s.insert m.toString) {}
   let (userThmMap, targetSet) := collectTargetTheorems env targetModules
-  let referenced := collectReferencedTargets env targetSet
+  let referenced := collectReferencedTargets env targetModSet targetSet
   let rec go (nsStack : List Lean.Name) (acc : Std.HashMap Lean.Name ParsedTheoremInfo) :
       List ShellSupport.ParsedCommand → Std.HashMap Lean.Name ParsedTheoremInfo
     | [] => acc
@@ -2111,32 +2125,42 @@ private theorem synthesizePremiseFromConcepts_cardinalities
 def detectPremiseBundleCandidateModules (env : Lean.Environment)
     (targetModules : List NonEmptyText) (protectedRoots : List Lean.Name := []) :
     Std.HashSet String :=
-  let protSet : Std.HashSet String :=
-    protectedRoots.foldl (fun s n => s.insert n.toString) {}
-  targetModules.foldl (init := ({} : Std.HashSet String)) fun acc modNe =>
-    let modName := modNe.raw.toName
-    let (userThmMap, targetSet) := collectTargetTheorems env [modName]
-    if userThmMap.size < 2 then acc
+  if targetModules.isEmpty then {}
+  else
+    let protSet : Std.HashSet String :=
+      protectedRoots.foldl (fun s n => s.insert n.toString) {}
+    let allTargetModSet : Std.HashSet String :=
+      targetModules.foldl (fun s m => s.insert m.raw) {}
+    let perMod := targetModules.filterMap fun modNe =>
+      let (userThmMap, targetSet) := collectTargetTheorems env [modNe.raw.toName]
+      if userThmMap.size < 2 then none else some (modNe, userThmMap, targetSet)
+    if perMod.isEmpty then {}
     else
-      let referenced := collectReferencedTargets env targetSet
-      let pctx := Fca.buildTheoremPremiseContext env [modNe]
-      let concepts := Fca.cover (Fca.concepts2Plus pctx.ctx)
-      let hasBundle := concepts.any fun c =>
-        if c.intent.popCount < 2 || c.extent.popCount < 2 then false
-        else
-          let unprot : Nat := (List.range pctx.objects.size).foldl (init := (0 : Nat)) fun n g =>
-            if c.extent.get g then
-              match pctx.objects[g]? with
-              | some objNm =>
-                if protSet.contains objNm.raw then n
-                else
-                  match userThmMap[objNm.raw.toName]? with
-                  | some (constNm, _) => if referenced.contains constNm then n else n + 1
-                  | none => n
-              | none => n
-            else n
-          unprot ≥ 2
-      if hasBundle then acc.insert modNe.raw else acc
+      let allTargetSet : Std.HashSet Lean.Name :=
+        perMod.foldl (init := {}) fun acc (_, _, ts) =>
+          ts.fold (init := acc) fun s nm => s.insert nm
+      let referenced := collectReferencedTargets env allTargetModSet allTargetSet
+      let constMap := KernelEnv.envConstMap env
+      let subClasses := Fca.collectSubsingletonClasses env constMap
+      perMod.foldl (init := ({} : Std.HashSet String)) fun acc (modNe, userThmMap, _) =>
+        let pctx := Fca.buildTheoremPremiseContextWithMap env constMap subClasses [modNe]
+        let concepts := Fca.cover (Fca.concepts2Plus pctx.ctx)
+        let hasBundle := concepts.any fun c =>
+          if c.intent.popCount < 2 || c.extent.popCount < 2 then false
+          else
+            let unprot : Nat := (List.range pctx.objects.size).foldl (init := (0 : Nat)) fun n g =>
+              if c.extent.get g then
+                match pctx.objects[g]? with
+                | some objNm =>
+                  if protSet.contains objNm.raw then n
+                  else
+                    match userThmMap[objNm.raw.toName]? with
+                    | some (constNm, _) => if referenced.contains constNm then n else n + 1
+                    | none => n
+                | none => n
+              else n
+            unprot ≥ 2
+        if hasBundle then acc.insert modNe.raw else acc
 
 /-- Automatically synthesize deterministic `ConceptBundleSpec`s from a module's theorems via
     `Fca.buildTheoremPremiseContext → Fca.concepts2Plus → Fca.cover`.
