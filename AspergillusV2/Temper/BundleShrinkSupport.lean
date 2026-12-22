@@ -409,7 +409,8 @@ def mkPrebuiltBaselineElab (baseEnv preEnv : Environment)
     (baseEnv.find? r.name).isSome || modConsts.contains r.name
   (preElab, modProtRoots)
 
-/-- Extract identifier tokens directly targeted by `unfold <id1> <id2> ...` in Lean source text. -/
+/-- Extract identifier tokens directly targeted by `unfold <id>` or `simp`/`dsimp`/`rw` `[<id>, ...]`
+    tactic lemma lists in Lean source text. -/
 private def extractUnfoldTokens (src : String) : List String :=
   let isIdentCh (c : Char) : Bool := c.isAlphanum || c == '_' || c == '.' || c == '\''
   let parseSeg (seg : String) : List String :=
@@ -421,12 +422,32 @@ private def extractUnfoldTokens (src : String) : List String :=
         else if tok.length < w.length then [tok]
         else tok :: go ws
     go ((seg.splitOn " ").filter (!·.isEmpty))
-  (src.splitOn "\n").foldl (init := []) fun acc rawLine =>
-    let line := match rawLine.splitOn "--" with | code :: _ => code | [] => rawLine
+  let codeLines := (src.splitOn "\n").map fun rawLine =>
+    match rawLine.splitOn "--" with | code :: _ => code | [] => rawLine
+  let unfoldToks := codeLines.foldl (init := []) fun acc line =>
     let parts := line.splitOn "unfold "
     (parts.zip (parts.drop 1)).foldl (init := acc) fun acc' (prev, seg) =>
       let prevOk := match prev.toList.reverse with | c :: _ => !isIdentCh c | [] => true
       if prevOk then parseSeg seg ++ acc' else acc'
+  let fullCode := String.intercalate "\n" codeLines
+  let bracketKws := ["simp", "dsimp", "rw", "erw", "delta"]
+  bracketKws.foldl (init := unfoldToks) fun acc kw =>
+    let parts := fullCode.splitOn kw
+    (parts.zip (parts.drop 1)).foldl (init := acc) fun acc' (prev, seg) =>
+      let prevOk := match prev.toList.reverse with | c :: _ => !isIdentCh c | [] => true
+      let nextOk := match seg.toList with | c :: _ => !isIdentCh c || c == '_' | [] => false
+      if !prevOk || !nextOk then acc'
+      else
+        match seg.splitOn "[" with
+        | head :: afterOpen :: _ =>
+          if head.length > 24 || head.contains '\n' || head.contains ';' then acc'
+          else
+            let inside := match afterOpen.splitOn "]" with | b :: _ => b | [] => ""
+            (inside.splitOn ",").foldl (init := acc') fun a item =>
+              let w := ((item.replace "←" " ").replace "<-" " ").trimAsciiStart.toString
+              let tok := String.ofList (w.toList.takeWhile isIdentCh)
+              if tok.isEmpty then a else tok :: a
+        | _ => acc'
 
 private def nameMatchesUnfoldSet (toks : Std.HashSet String) (full : String) : Bool :=
   let rec go (revParts : List String) (acc : String) : Bool :=
