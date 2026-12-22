@@ -12,18 +12,9 @@ import AspergillusV2.Temper.GenericSop
   Pure kernel-`Expr` + `ParsedCommand` structural planner for Family 1 (`SopRefinedEquiv`)
   nominal refined wrapper factoring (`AspergillusV2.Temper.GenericSop.RefinedPlan`).
 
-  Every candidate is a closed `RefinedTarget` carrying:
-  - its resolved kernel `Lean.Name` from `preEnv`,
-  - a `RefinedTargetKind` verified directly from `ConstantInfo.type` and `ConstantInfo.value?`,
-  - an exact `ByteSpan` taken directly from a real `ParsedCommand`.
-
-  Hard invariants:
-  - Zero `IO`, zero `Lean.Json`, zero `partial`, zero `unsafe`, zero `sorry`, zero fuel.
-  - Zero raw primitives (`String`, `Nat`, `Bool`, `Option`, `ByteArray`, ...) in any
-    `structure` or `inductive` field.
-  - Zero `!`, `getD`, `headD`, `getLastD`, `getDM`, `panic*`, or `outOfBounds`.
-  - Zero raw source text scanning or fabricated commands.
-  - Standard axioms only (`propext`, `Classical.choice`, `Quot.sound`).
+  Every candidate is a closed `RefinedTarget` carrying its resolved kernel `Lean.Name`,
+  a `RefinedTargetKind` verified directly from `ConstantInfo.type` and `ConstantInfo.value?`,
+  and an exact `ByteSpan` from a real `ParsedCommand`. Total, closed-type, standard axioms only.
 -/
 
 namespace AspergillusV2.Temper.GenericSop
@@ -94,148 +85,98 @@ private def moduleInductivesForRefined (env : Environment) (modName : String) :
         if nm.isInternal || nm.hasMacroScopes || isPrivateName nm then acc else iv :: acc
       | _ => acc
 
+private def detectWrapperKernel? (env : Environment) (iv : InductiveVal) :
+    Option (Except SopSkipReason RefinedWrapperKernel) := do
+  let .flat np := classifyInductiveIndexStatus iv | none
+  guard (np.val == 0)
+  let [ctorNm] := iv.ctors | none
+  let some (.ctorInfo cv) := env.find? ctorNm | none
+  guard (cv.numFields == 2)
+  let some (.forallE f0Name f0Ty (.forallE f1Name f1Ty _ _) _) := stripForalls cv.numParams cv.type | none
+  guard (!isPropExpr env f0Ty && isPropExpr env f1Ty)
+  let nmNe := NonEmptyText.ofOr "<wrapper>" iv.name.toString
+  match (peelMData f0Ty).constName? with
+  | none => some (.error (.nonMatchingShape nmNe))
+  | some baseConst =>
+    let cleanF0 := if f0Name.isAnonymous || f0Name.hasMacroScopes then `x else f0Name
+    let projCand := iv.name ++ cleanF0
+    let privCand := mkPrivateName env projCand
+    let rawProjConst :=
+      if (env.find? projCand).isSome then projCand
+      else if (env.find? privCand).isSome then privCand
+      else projCand
+    some (.ok {
+      info := {
+        wrapperName   := nmNe
+        ctorName      := NonEmptyText.ofOr "mk" ctorNm.toString
+        rawFieldName  := NonEmptyText.ofOr "raw" cleanF0.toString
+        predFieldName := NonEmptyText.ofOr "valid" f1Name.toString
+        baseTypeName  := NonEmptyText.ofOr "Base" baseConst.toString
+        numParams     := np
+        indexStatus   := .flat np
+      }
+      wrapperConst := iv.name
+      ctorConst    := ctorNm
+      rawProjConst := rawProjConst
+      baseConst    := baseConst
+      predExpr     := Expr.lam cleanF0 f0Ty f1Ty .default
+    })
+
 /-- Extract all flat nominal refined wrappers in `modName` directly from `InductiveVal` and
     `ConstructorVal.type`, including the kernel predicate `Expr` (`Expr.lam f0Name f0Ty f1Ty .default`). -/
 def detectRefinedWrappersKernel (env : Environment) (modName : String) :
     List RefinedWrapperKernel × List SopSkipReason :=
   (moduleInductivesForRefined env modName).foldl (init := ([], [])) fun (wrappers, skips) iv =>
-    let nmNe := NonEmptyText.ofOr "<wrapper>" iv.name.toString
-    match classifyInductiveIndexStatus iv with
-    | .indexed _ => (wrappers, skips)
-    | .flat np =>
-      if np.val != 0 then (wrappers, skips)
-      else
-        match iv.ctors with
-        | [ctorNm] =>
-          match env.find? ctorNm with
-          | some (.ctorInfo cv) =>
-            if cv.numFields != 2 then (wrappers, skips)
-            else
-              match stripForalls cv.numParams cv.type with
-              | some (.forallE f0Name f0Ty (.forallE f1Name f1Ty _ _) _) =>
-                if !isPropExpr env f0Ty && isPropExpr env f1Ty then
-                  let f0Head := peelMData f0Ty
-                  match f0Head.getAppFn with
-                  | .const baseConst _ =>
-                    if f0Head.getAppArgs.isEmpty then
-                      let cleanF0 :=
-                        if f0Name.isAnonymous || f0Name.hasMacroScopes then `x else f0Name
-                      let projCand := iv.name ++ cleanF0
-                      let rawProjConst :=
-                        match env.find? projCand with
-                        | some _ => projCand
-                        | none =>
-                          let privCand := mkPrivateName env projCand
-                          match env.find? privCand with
-                          | some _ => privCand
-                          | none => projCand
-                      let predExpr := Expr.lam cleanF0 f0Ty f1Ty .default
-                      let info : RefinedWrapperInfo := {
-                        wrapperName   := nmNe
-                        ctorName      := NonEmptyText.ofOr "mk" ctorNm.toString
-                        rawFieldName  := NonEmptyText.ofOr "raw" cleanF0.toString
-                        predFieldName := NonEmptyText.ofOr "valid" f1Name.toString
-                        baseTypeName  := NonEmptyText.ofOr "Base" baseConst.toString
-                        numParams     := np
-                        indexStatus   := .flat np
-                      }
-                      let wk : RefinedWrapperKernel := {
-                        info         := info
-                        wrapperConst := iv.name
-                        ctorConst    := ctorNm
-                        rawProjConst := rawProjConst
-                        baseConst    := baseConst
-                        predExpr     := predExpr
-                      }
-                      (wk :: wrappers, skips)
-                    else (wrappers, .nonMatchingShape nmNe :: skips)
-                  | _ => (wrappers, .nonMatchingShape nmNe :: skips)
-                else (wrappers, skips)
-              | _ => (wrappers, skips)
-          | _ => (wrappers, skips)
-        | _ => (wrappers, skips)
+    match detectWrapperKernel? env iv with
+    | some (.ok wk)    => (wk :: wrappers, skips)
+    | some (.error sk) => (wrappers, sk :: skips)
+    | none             => (wrappers, skips)
 
 /-! ### Section 3: Exact `ParsedCommand` <-> `ConstantInfo` Resolution -/
+
+private def stxNodeChild? (stx : Lean.Syntax) (kind : Name) (idx : Nat) : Option Lean.Syntax :=
+  match stx with
+  | .node _ k args => if k == kind then args[idx]? else none
+  | _ => none
 
 /-- True iff `stx` is a `Lean.Parser.Command.declaration` whose inner node is
     `Lean.Parser.Command.instance`. -/
 def isInstanceDeclSyntax (stx : Lean.Syntax) : Bool :=
-  match stx with
-  | .node _ kind args =>
-    if kind == ``Lean.Parser.Command.declaration then
-      match (args[1]? : Option Lean.Syntax) with
-      | some (.node _ innerKind _) => innerKind == ``Lean.Parser.Command.instance
-      | _ => false
-    else false
+  match stxNodeChild? stx ``Lean.Parser.Command.declaration 1 with
+  | some (.node _ innerKind _) => innerKind == ``Lean.Parser.Command.instance
   | _ => false
 
 /-- Extract explicit instance name from `Lean.Parser.Command.instance` (`args[3]` `optDeclId`),
     returning `.unnamed` for anonymous `instance : ...` commands. -/
 private def instanceDeclNameSpec (stx : Lean.Syntax) : InstanceNameSpec :=
-  match stx with
-  | .node _ kind args =>
-    if kind == ``Lean.Parser.Command.declaration then
-      match (args[1]? : Option Lean.Syntax) with
-      | some (.node _ innerKind innerArgs) =>
-        if innerKind == ``Lean.Parser.Command.instance then
-          match (innerArgs[3]? : Option Lean.Syntax) with
-          | some (.node _ `null optArgs) =>
-            match (optArgs[0]? : Option Lean.Syntax) with
-            | some (.node _ dKind dArgs) =>
-              if dKind == ``Lean.Parser.Command.declId then
-                match (dArgs[0]? : Option Lean.Syntax) with
-                | some (.ident _ _ nm _) => .named nm
-                | _ => .unnamed
-              else .unnamed
-            | _ => .unnamed
-          | _ => .unnamed
-        else .unnamed
-      | _ => .unnamed
-    else .unnamed
-  | _ => .unnamed
+  let nm? : Option Name := do
+    let inst ← stxNodeChild? stx ``Lean.Parser.Command.declaration 1
+    let opt ← stxNodeChild? inst ``Lean.Parser.Command.instance 3
+    let declId ← stxNodeChild? opt `null 0
+    let .ident _ _ nm _ ← stxNodeChild? declId ``Lean.Parser.Command.declId 0 | none
+    some nm
+  match nm? with | some nm => .named nm | none => .unnamed
 
 /-- Pure structural check whether a `Lean.Parser.Command.declaration` carries `@[simp]` in its
     `Lean.Parser.Term.attributes` modifier syntax. -/
 private def syntaxHasSimpAttr (stx : Lean.Syntax) : Bool :=
-  match stx with
-  | .node _ kind args =>
-    if kind == ``Lean.Parser.Command.declaration then
-      match (args[0]? : Option Lean.Syntax) with
-      | some (.node _ modKind modArgs) =>
-        if modKind == ``Lean.Parser.Command.declModifiers then
-          match (modArgs[1]? : Option Lean.Syntax) with
-          | some (.node _ `null attrWrapper) =>
-            attrWrapper.any fun aw =>
-              match aw with
-              | .node _ aKind aArgs =>
-                if aKind == ``Lean.Parser.Term.attributes then
-                  match (aArgs[1]? : Option Lean.Syntax) with
-                  | some (.node _ `null attrList) =>
-                    attrList.any fun ai =>
-                      match ai with
-                      | .node _ aiKind aiArgs =>
-                        if aiKind == ``Lean.Parser.Term.attrInstance then
-                          match (aiArgs[1]? : Option Lean.Syntax) with
-                          | some (.node _ ak _) => ak == ``Lean.Parser.Attr.simp
-                          | _ => false
-                        else false
-                      | _ => false
-                  | _ => false
-                else false
-              | _ => false
+  let found? : Option Unit := do
+    let mods ← stxNodeChild? stx ``Lean.Parser.Command.declaration 0
+    let .node _ `null attrWrapper ← stxNodeChild? mods ``Lean.Parser.Command.declModifiers 1 | none
+    guard <| attrWrapper.any fun aw =>
+      match stxNodeChild? aw ``Lean.Parser.Term.attributes 1 with
+      | some (.node _ `null attrList) =>
+        attrList.any fun ai =>
+          match stxNodeChild? ai ``Lean.Parser.Term.attrInstance 1 with
+          | some (.node _ ak _) => ak == ``Lean.Parser.Attr.simp
           | _ => false
-        else false
       | _ => false
-    else false
-  | _ => false
+  found?.isSome
 
-/-- Pure lookup of declaration ranges in `env` (matching `Lean.findDeclarationRangesCore?`). -/
 private def declRangesPure (env : Environment) (nm : Name) : Option DeclarationRanges :=
   Lean.declRangeExt.find? env nm <|>
     Lean.declRangeExt.find? env nm Lean.declRangeExt.toEnvExtension.asyncMode .server
 
-/-- Extract all non-auxiliary constants of `modName` from `env` (supporting both `.olean`
-    module data and in-process elaborated `map₂` constants). -/
 private def moduleConstsForRefined (env : Environment) (modName : String) :
     Std.HashMap Name ConstantInfo :=
   let fromMod := moduleConstsFromEnv env modName
@@ -246,17 +187,13 @@ private def moduleConstsForRefined (env : Environment) (modName : String) :
          AspergillusV2.TypeDoctrine.isStructuralAuxDecl env nm then m
       else m.insert nm ci
 
-/-- Collect all `@[simp]` theorem names declared in `modName` from `Lean.Meta.simpExtension`. -/
 private def moduleSimpNames (env : Environment) (modName : String) : Std.HashSet Name :=
   match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
   | some idx =>
     (Lean.Meta.simpExtension.ext.getModuleEntries env idx).foldl (init := {}) fun acc se =>
       let entry := match se with | .global e => e | .scoped _ e => e
       match entry with
-      | .thm t =>
-        match t.origin with
-        | .decl nm _ _ => acc.insert nm
-        | _ => acc
+      | .thm t => match t.origin with | .decl nm _ _ => acc.insert nm | _ => acc
       | _ => acc
   | none => {}
 
@@ -279,26 +216,20 @@ def resolveRefinedCommands
     modConsts.fold (init := []) fun acc nm ci =>
       match declRangesPure env nm with
       | some dr =>
-        let rStart := (fileMap.ofPosition dr.range.pos).byteIdx
-        let rEnd := (fileMap.ofPosition dr.range.endPos).byteIdx
-        (nm, ci, rStart, rEnd) :: acc
+        (nm, ci, (fileMap.ofPosition dr.range.pos).byteIdx,
+          (fileMap.ofPosition dr.range.endPos).byteIdx) :: acc
       | none => acc
   let resolveNamed (fullNm : Name) : Option (Name × ConstantInfo) :=
-    match modConsts[fullNm]? with
-    | some ci => some (fullNm, ci)
-    | none => byUserName[fullNm]?
+    match modConsts[fullNm]? with | some ci => some (fullNm, ci) | none => byUserName[fullNm]?
+  let uniqueRange (p : Nat → Nat → Bool) : Option (Name × ConstantInfo) :=
+    match rangedConsts.filter fun (_, _, rs, re) => p rs re with
+    | [(nm, ci, _, _)] => some (nm, ci)
+    | _ => none
   let resolveInstance (span : ByteSpan) : Option (Name × ConstantInfo) :=
     let s := span.startByte.val
     let e := span.endByte.val
-    let exact := rangedConsts.filter fun (_, _, rs, re) => rs == s && re == e
-    match exact with
-    | [(nm, ci, _, _)] => some (nm, ci)
-    | _ :: _ :: _ => none
-    | [] =>
-      let contained := rangedConsts.filter fun (_, _, rs, re) => s ≤ rs && re ≤ e
-      match contained with
-      | [(nm, ci, _, _)] => some (nm, ci)
-      | _ => none
+    uniqueRange (fun rs re => rs == s && re == e) <|>
+    uniqueRange (fun rs re => s ≤ rs && re ≤ e)
   let rec go (remaining : List ParsedCommand) (nsStack : List Name)
       (acc : List (ParsedCommand × Name × Name × ConstantInfo)) :
       List (ParsedCommand × Name × Name × ConstantInfo) :=
@@ -310,29 +241,32 @@ def resolveRefinedCommands
       let nextNsStack :=
         if k == ``Lean.Parser.Command.namespace then
           match (cmd.stx.getArgs[1]? : Option Lean.Syntax) with
-          | some (Lean.Syntax.ident _ _ nm _) => (curNs ++ nm) :: nsStack
+          | some (.ident _ _ nm _) => (curNs ++ nm) :: nsStack
           | _ => nsStack
-        else if k == ``Lean.Parser.Command.section then
-          curNs :: nsStack
-        else if k == ``Lean.Parser.Command.end then
-          nsStack.drop 1
+        else if k == ``Lean.Parser.Command.section then curNs :: nsStack
+        else if k == ``Lean.Parser.Command.end then nsStack.drop 1
         else nsStack
-      let acc' :=
+      let resolved? :=
         match commandDeclName? cmd.stx with
-        | some rawNm =>
-          match resolveNamed (curNs ++ rawNm) with
-          | some (constNm, ci) => (cmd, curNs, constNm, ci) :: acc
-          | none => acc
-        | none =>
-          if isInstanceDeclSyntax cmd.stx then
-            match resolveInstance cmd.anchor.span with
-            | some (constNm, ci) => (cmd, curNs, constNm, ci) :: acc
-            | none => acc
-          else acc
+        | some rawNm => resolveNamed (curNs ++ rawNm)
+        | none => if isInstanceDeclSyntax cmd.stx then resolveInstance cmd.anchor.span else none
+      let acc' := match resolved? with | some (constNm, ci) => (cmd, curNs, constNm, ci) :: acc | none => acc
       go rest nextNsStack acc'
   go cmds [] []
 
-/-! ### Section 4: Strict Kernel `Expr` Classifiers -/
+/-! ### Section 4: Shared `Expr` Helpers & Strict Kernel Classifiers -/
+
+private def isConstExpr (e : Expr) (nm : Name) : Bool :=
+  (peelMData e).constName? == some nm
+
+private def appConstArgs? (e : Expr) (nm : Name) : Option (List Expr) :=
+  let e' := peelMData e
+  if isConstExpr e'.getAppFn nm then some e'.getAppArgs.toList else none
+
+private def eqAppArgs? (e : Expr) : Option (Expr × Expr) :=
+  match appConstArgs? e ``Eq with
+  | some [_, lhs, rhs] => some (lhs, rhs)
+  | _ => none
 
 private def exprReferencesLeaf (e : Expr) (leaf : String) : Bool :=
   e.getUsedConstants.any fun nm => lastNameComponent (userName nm) == leaf
@@ -346,275 +280,122 @@ private def isProtectedRefinedName (protectedNames : Std.HashSet String) (declCo
 private def isCarrierProjOfBVar (w : RefinedWrapperKernel) (idx : Nat) (e : Expr) : Bool :=
   match peelMData e with
   | .proj nm 0 inner => nm == w.wrapperConst && peelMData inner == .bvar idx
-  | .app fn arg =>
-    match peelMData fn with
-    | .const nm _ => nm == w.rawProjConst && peelMData arg == .bvar idx
+  | _ =>
+    match appConstArgs? e w.rawProjConst with
+    | some [arg] => peelMData arg == .bvar idx
     | _ => false
-  | _ => false
 
-/-- Check whether `ci` is a semantic `Hashable W` projection instance:
-    `Hashable.mk W (fun x => Hashable.hash B _ (proj_0 x))` not referencing `rHash`. -/
+/-- Check whether `ci` is `Hashable.mk W (fun x => Hashable.hash B _ (proj_0 x))` not referencing `rHash`. -/
 private def matchHashableInst (w : RefinedWrapperKernel) (ci : ConstantInfo) : Bool :=
-  match ci with
-  | .defnInfo dv =>
-    let ty := peelMData dv.type
-    let tyOk :=
-      !ty.isForall &&
-      ty.getAppFn.constName? == some ``Hashable &&
-      match ty.getAppArgs.toList with
-      | [wArg] => (peelMData wArg).constName? == some w.wrapperConst
-      | _ => false
-    if !tyOk || exprReferencesLeaf dv.value "rHash" then false
-    else
-      let v := peelMData dv.value
-      if v.getAppFn.constName? != some ``Hashable.mk then false
-      else
-        match v.getAppArgs.toList with
-        | [_, fnArg] =>
-          match peelMData fnArg with
-          | .lam _ _ body _ =>
-            let b := peelMData body
-            b.getAppFn.constName? == some ``Hashable.hash &&
-            match b.getAppArgs.toList with
-            | [tyArg, _, valArg] =>
-              (peelMData tyArg).constName? == some w.baseConst &&
-              isCarrierProjOfBVar w 0 valArg
-            | _ => false
-          | _ => false
-        | _ => false
-  | _ => false
+  (do
+    let .defnInfo dv := ci | none
+    guard (!exprReferencesLeaf dv.value "rHash")
+    let [wArg] ← appConstArgs? dv.type ``Hashable | none
+    guard (isConstExpr wArg w.wrapperConst)
+    let [_, fnArg] ← appConstArgs? dv.value ``Hashable.mk | none
+    let .lam _ _ body _ := peelMData fnArg | none
+    let [tyArg, _, valArg] ← appConstArgs? body ``Hashable.hash | none
+    guard (isConstExpr tyArg w.baseConst && isCarrierProjOfBVar w 0 valArg)
+    some ()).isSome
 
-/-- Check whether `ci` is a `LawfulHashable W` instance (`.defnInfo` or `.thmInfo`) not
-    referencing `rLHash`. -/
+/-- Check whether `ci` is a `LawfulHashable W` instance (`.defnInfo` or `.thmInfo`) not referencing `rLHash`. -/
 private def matchLawfulHashableInst (w : RefinedWrapperKernel) (ci : ConstantInfo) : Bool :=
-  let (ty, val?) :=
-    match ci with
-    | .defnInfo dv => (dv.type, some dv.value)
-    | .thmInfo tv => (tv.type, some tv.value)
-    | _ => (Expr.sort .zero, none)
-  match val? with
-  | none => false
-  | some v =>
-    let t := peelMData ty
-    !t.isForall &&
-    !exprReferencesLeaf v "rLHash" &&
-    t.getAppFn.constName? == some ``LawfulHashable &&
-    match t.getAppArgs.toList with
-    | [wArg, _, _] => (peelMData wArg).constName? == some w.wrapperConst
-    | _ => false
+  (do
+    let (ty, v) ← match ci with
+      | .defnInfo dv => some (dv.type, dv.value)
+      | .thmInfo tv  => some (tv.type, tv.value)
+      | _ => none
+    guard (!exprReferencesLeaf v "rLHash")
+    let [wArg, _, _] ← appConstArgs? ty ``LawfulHashable | none
+    guard (isConstExpr wArg w.wrapperConst)
+    some ()).isSome
 
-/-- Check whether `ci` is a semantic `Ord W` projection instance:
-    `Ord.mk W (fun a b => Ord.compare B _ (proj_0 a) (proj_0 b))` not referencing `rOrd`. -/
+/-- Check whether `ci` is `Ord.mk W (fun a b => Ord.compare B _ (proj_0 a) (proj_0 b))` not referencing `rOrd`. -/
 private def matchOrdInst (w : RefinedWrapperKernel) (ci : ConstantInfo) : Bool :=
-  match ci with
-  | .defnInfo dv =>
-    let ty := peelMData dv.type
-    let tyOk :=
-      !ty.isForall &&
-      ty.getAppFn.constName? == some ``Ord &&
-      match ty.getAppArgs.toList with
-      | [wArg] => (peelMData wArg).constName? == some w.wrapperConst
-      | _ => false
-    if !tyOk || exprReferencesLeaf dv.value "rOrd" then false
-    else
-      let v := peelMData dv.value
-      if v.getAppFn.constName? != some ``Ord.mk then false
-      else
-        match v.getAppArgs.toList with
-        | [_, fnArg] =>
-          match peelMData fnArg with
-          | .lam _ _ b1 _ =>
-            match peelMData b1 with
-            | .lam _ _ body _ =>
-              let b := peelMData body
-              b.getAppFn.constName? == some ``Ord.compare &&
-              match b.getAppArgs.toList with
-              | [tyArg, _, lhsArg, rhsArg] =>
-                (peelMData tyArg).constName? == some w.baseConst &&
-                isCarrierProjOfBVar w 1 lhsArg &&
-                isCarrierProjOfBVar w 0 rhsArg
-              | _ => false
-            | _ => false
-          | _ => false
-        | _ => false
-  | _ => false
+  (do
+    let .defnInfo dv := ci | none
+    guard (!exprReferencesLeaf dv.value "rOrd")
+    let [wArg] ← appConstArgs? dv.type ``Ord | none
+    guard (isConstExpr wArg w.wrapperConst)
+    let [_, fnArg] ← appConstArgs? dv.value ``Ord.mk | none
+    let .lam _ _ b1 _ := peelMData fnArg | none
+    let .lam _ _ body _ := peelMData b1 | none
+    let [tyArg, _, lhsArg, rhsArg] ← appConstArgs? body ``Ord.compare | none
+    guard (isConstExpr tyArg w.baseConst &&
+      isCarrierProjOfBVar w 1 lhsArg && isCarrierProjOfBVar w 0 rhsArg)
+    some ()).isSome
 
 /-- Check whether `ci` is a `DecidableEq W` instance over `ByteArray` not referencing `rBaDecEq`. -/
 private def matchByteArrayDecEqInst (w : RefinedWrapperKernel) (ci : ConstantInfo) : Bool :=
-  if w.baseConst != ``ByteArray then false
-  else
-    match ci with
-    | .defnInfo dv =>
-      let ty := peelMData dv.type
-      !ty.isForall &&
-      !exprReferencesLeaf dv.value "rBaDecEq" &&
-      ty.getAppFn.constName? == some ``DecidableEq &&
-      match ty.getAppArgs.toList with
-      | [wArg] => (peelMData wArg).constName? == some w.wrapperConst
-      | _ => false
-    | _ => false
+  (do
+    guard (w.baseConst == ``ByteArray)
+    let .defnInfo dv := ci | none
+    guard (!exprReferencesLeaf dv.value "rBaDecEq")
+    let [wArg] ← appConstArgs? dv.type ``DecidableEq | none
+    guard (isConstExpr wArg w.wrapperConst)
+    some ()).isSome
 
-/-- Check whether `ci` is a single-`dite` refined parser `B → Except E W`:
-    `fun b => dite _ _ _ (fun h => Except.ok (W.mk b h)) (fun _ => Except.error err)`
-    where `!err.hasLooseBVars` and `ci.value` does not reference `rParse`. -/
+/-- Check whether `ci` is a single-`dite` refined parser `B → Except E W` not referencing `rParse`. -/
 private def matchRefinedParse? (w : RefinedWrapperKernel) (ci : ConstantInfo) :
-    Option (Name × Expr × Expr) :=
-  match ci with
-  | .defnInfo dv =>
-    if exprReferencesLeaf dv.value "rParse" then none
-    else
-      match peelMData dv.type with
-      | .forallE tyParamNm domTy retTy _ =>
-        if (peelMData domTy).constName? != some w.baseConst || retTy.hasLooseBVars then none
-        else
-          let ret := peelMData retTy
-          if ret.getAppFn.constName? != some ``Except then none
-          else
-            match ret.getAppArgs.toList with
-            | [errTy, wTy] =>
-              if (peelMData wTy).constName? != some w.wrapperConst then none
-              else
-                match peelMData dv.value with
-                | .lam lamParamNm _ lamBody _ =>
-                  let body := peelMData lamBody
-                  if body.getAppFn.constName? != some ``dite then none
-                  else
-                    match body.getAppArgs.toList with
-                    | [_, _, _, thenBr, elseBr] =>
-                      let thenOk :=
-                        match peelMData thenBr with
-                        | .lam _ _ tBody _ =>
-                          let tb := peelMData tBody
-                          tb.getAppFn.constName? == some ``Except.ok &&
-                          match tb.getAppArgs.toList with
-                          | [_, _, okVal] =>
-                            let ov := peelMData okVal
-                            ov.getAppFn.constName? == some w.ctorConst &&
-                            match ov.getAppArgs.toList with
-                            | [argB, argH] =>
-                              peelMData argB == .bvar 1 && peelMData argH == .bvar 0
-                            | _ => false
-                          | _ => false
-                        | _ => false
-                      let errVal? : Option Expr :=
-                        match peelMData elseBr with
-                        | .lam _ _ eBody _ =>
-                          let eb := peelMData eBody
-                          if eb.getAppFn.constName? == some ``Except.error then
-                            match eb.getAppArgs.toList with
-                            | [_, _, errExpr] =>
-                              if !errExpr.hasLooseBVars then some errExpr else none
-                            | _ => none
-                          else none
-                        | _ => none
-                      if !thenOk then none
-                      else
-                        match errVal? with
-                        | some errVal =>
-                          let pNm :=
-                            if !tyParamNm.isAnonymous && !tyParamNm.hasMacroScopes then tyParamNm
-                            else if !lamParamNm.isAnonymous && !lamParamNm.hasMacroScopes then lamParamNm
-                            else `b
-                          some (pNm, errTy, errVal)
-                        | none => none
-                    | _ => none
-                | _ => none
-            | _ => none
-      | _ => none
-  | _ => none
+    Option (Name × Expr × Expr) := do
+  let .defnInfo dv := ci | none
+  guard (!exprReferencesLeaf dv.value "rParse")
+  let .forallE tyParamNm domTy retTy _ := peelMData dv.type | none
+  guard (isConstExpr domTy w.baseConst && !retTy.hasLooseBVars)
+  let [errTy, wTy] ← appConstArgs? retTy ``Except | none
+  guard (isConstExpr wTy w.wrapperConst)
+  let .lam lamParamNm _ lamBody _ := peelMData dv.value | none
+  let [_, _, _, thenBr, elseBr] ← appConstArgs? lamBody ``dite | none
+  let .lam _ _ tBody _ := peelMData thenBr | none
+  let [_, _, okVal] ← appConstArgs? tBody ``Except.ok | none
+  let [argB, argH] ← appConstArgs? okVal w.ctorConst | none
+  guard (peelMData argB == .bvar 1 && peelMData argH == .bvar 0)
+  let .lam _ _ eBody _ := peelMData elseBr | none
+  let [_, _, errVal] ← appConstArgs? eBody ``Except.error | none
+  guard (!errVal.hasLooseBVars)
+  let pNm :=
+    if !tyParamNm.isAnonymous && !tyParamNm.hasMacroScopes then tyParamNm
+    else if !lamParamNm.isAnonymous && !lamParamNm.hasMacroScopes then lamParamNm
+    else `b
+  some (pNm, errTy, errVal)
 
-/-- Check whether `ci` is a `.thmInfo` of kernel type `∀ (x : W), fn (proj_0 x) = Except.ok x`
-    (with zero dependence on the theorem's name). -/
+private def matchParseOkEq (parseFn : Name) (argPred : Expr → Bool) (e : Expr) : Bool :=
+  (do
+    let (lhs, rhs) ← eqAppArgs? e
+    let [argE] ← appConstArgs? lhs parseFn | none
+    let [_, _, v] ← appConstArgs? rhs ``Except.ok | none
+    guard (argPred argE && peelMData v == Expr.bvar 0)
+    some ()).isSome
+
+/-- Check whether `ci` is a `.thmInfo` of type `∀ (x : W), fn (proj_0 x) = Except.ok x`. -/
 private def matchParseSelfThm? (w : RefinedWrapperKernel) (parseFn : Name) (ci : ConstantInfo) :
-    Option (Name × BinderInfo) :=
-  match ci with
-  | .thmInfo tv =>
-    match peelMData tv.type with
-    | .forallE xNm xTy body biX =>
-      if (peelMData xTy).constName? != some w.wrapperConst then none
-      else
-        let eqE := peelMData body
-        if eqE.getAppFn.constName? != some ``Eq then none
-        else
-          match eqE.getAppArgs.toList with
-          | [_, lhs, rhs] =>
-            let lhsOk :=
-              match peelMData lhs with
-              | .app fnE argE =>
-                (peelMData fnE).constName? == some parseFn &&
-                isCarrierProjOfBVar w 0 argE
-              | _ => false
-            let rhsOk :=
-              let r := peelMData rhs
-              r.getAppFn.constName? == some ``Except.ok &&
-              match r.getAppArgs.toList with
-              | [_, _, v] => peelMData v == .bvar 0
-              | _ => false
-            if lhsOk && rhsOk then some (xNm, biX) else none
-          | _ => none
-    | _ => none
-  | _ => none
+    Option (Name × BinderInfo) := do
+  let .thmInfo tv := ci | none
+  let .forallE xNm xTy body biX := peelMData tv.type | none
+  guard (isConstExpr xTy w.wrapperConst && matchParseOkEq parseFn (isCarrierProjOfBVar w 0) body)
+  some (xNm, biX)
 
 private def isAcceptableQuantBinder : BinderInfo → Bool
   | .default | .implicit | .strictImplicit => true
   | .instImplicit => false
 
-/-- Check whether `ci` is a `.thmInfo` of kernel type
-    `∀ (b : B) (x : W), fn b = Except.ok x → proj_0 x = b`
-    accepting explicit, implicit, or strict-implicit binders on `b` and `x`, with zero
-    dependence on the theorem's name. -/
+/-- Check whether `ci` is a `.thmInfo` of type `∀ (b : B) (x : W), fn b = Except.ok x → proj_0 x = b`. -/
 private def matchParseOkValThm? (w : RefinedWrapperKernel) (parseFn : Name) (ci : ConstantInfo) :
-    Option (Name × BinderInfo × Name × BinderInfo × Name) :=
-  match ci with
-  | .thmInfo tv =>
-    match peelMData tv.type with
-    | .forallE bNm bTy body1 biB =>
-      if (peelMData bTy).constName? != some w.baseConst || !isAcceptableQuantBinder biB then none
-      else
-        match peelMData body1 with
-        | .forallE xNm xTy body2 biX =>
-          if (peelMData xTy).constName? != some w.wrapperConst || !isAcceptableQuantBinder biX then none
-          else
-            match peelMData body2 with
-            | .forallE hNm hTy conclTy biH =>
-              if biH != .default then none
-              else
-                let hypOk :=
-                  let he := peelMData hTy
-                  he.getAppFn.constName? == some ``Eq &&
-                  match he.getAppArgs.toList with
-                  | [_, lhs, rhs] =>
-                    let lhsOk :=
-                      match peelMData lhs with
-                      | .app fnE argE =>
-                        (peelMData fnE).constName? == some parseFn &&
-                        peelMData argE == .bvar 1
-                      | _ => false
-                    let rhsOk :=
-                      let r := peelMData rhs
-                      r.getAppFn.constName? == some ``Except.ok &&
-                      match r.getAppArgs.toList with
-                      | [_, _, v] => peelMData v == .bvar 0
-                      | _ => false
-                    lhsOk && rhsOk
-                  | _ => false
-                let conclOk :=
-                  let ce := peelMData conclTy
-                  ce.getAppFn.constName? == some ``Eq &&
-                  match ce.getAppArgs.toList with
-                  | [_, cLhs, cRhs] =>
-                    isCarrierProjOfBVar w 1 cLhs && peelMData cRhs == .bvar 2
-                  | _ => false
-                if hypOk && conclOk then some (bNm, biB, xNm, biX, hNm) else none
-            | _ => none
-        | _ => none
-    | _ => none
-  | _ => none
+    Option (Name × BinderInfo × Name × BinderInfo × Name) := do
+  let .thmInfo tv := ci | none
+  let .forallE bNm bTy body1 biB := peelMData tv.type | none
+  guard (isConstExpr bTy w.baseConst && isAcceptableQuantBinder biB)
+  let .forallE xNm xTy body2 biX := peelMData body1 | none
+  guard (isConstExpr xTy w.wrapperConst && isAcceptableQuantBinder biX)
+  let .forallE hNm hTy conclTy .default := peelMData body2 | none
+  guard (matchParseOkEq parseFn (fun argE => peelMData argE == .bvar 1) hTy)
+  let (cLhs, cRhs) ← eqAppArgs? conclTy
+  guard (isCarrierProjOfBVar w 1 cLhs && peelMData cRhs == .bvar 2)
+  some (bNm, biB, xNm, biX, hNm)
 
 /-- Classify all resolved commands in `modName` into kernel-verified `RefinedTarget` values.
-    Two passes: Pass 1 classifies instances and single-`dite` parsers; Pass 2 classifies
-    roundtrip theorems (`parseSelfThm`, `parseOkValThm`) against matched parsers with zero
-    theorem-name dependence. -/
+    Pass 1 classifies instances and single-`dite` parsers; Pass 2 classifies roundtrip theorems
+    strictly by kernel type against matched Pass 1 parsers. -/
 def classifyRefinedTargets
     (env : Environment)
     (modName : String)
@@ -623,79 +404,53 @@ def classifyRefinedTargets
     (protectedNames : Std.HashSet String) :
     List RefinedTarget × List SopSkipReason :=
   let simpNames := moduleSimpNames env modName
-  -- Pass 1: instances and single-`dite` parsers.
+  let recordTarget (ts : List RefinedTarget) (sks : List SopSkipReason)
+      (cmd : ParsedCommand) (curNs constNm : Name) (w : RefinedWrapperKernel)
+      (kind : RefinedTargetKind) : List RefinedTarget × List SopSkipReason :=
+    if isProtectedRefinedName protectedNames constNm then
+      (ts, .protectedDecl (NonEmptyText.ofOr "<decl>" constNm.toString) :: sks)
+    else
+      ({ declConst := constNm, enclosingNs := curNs, span := cmd.anchor.span,
+         wrapper := w, kind := kind } :: ts, sks)
   let (pass1Rev, parseByWrapper, skips1Rev) :=
     resolvedCmds.foldl
       (init := (([] : List RefinedTarget), ([] : List (Name × Name × Name)), ([] : List SopSkipReason)))
       fun (ts, ps, sks) (cmd, curNs, constNm, ci) =>
         let isInst := isInstanceDeclSyntax cmd.stx
         let instSpec := instanceDeclNameSpec cmd.stx
-        let matched? : Option (RefinedWrapperKernel × RefinedTargetKind × Option (Name × Name × Name)) :=
-          wrappers.findSome? fun w =>
-            if isInst && matchHashableInst w ci then
-              some (w, .hashableInst instSpec, none)
-            else if isInst && matchLawfulHashableInst w ci then
-              some (w, .lawfulHashableInst instSpec, none)
-            else if isInst && matchOrdInst w ci then
-              some (w, .ordInst instSpec, none)
-            else if isInst && matchByteArrayDecEqInst w ci then
-              some (w, .byteArrayDecEqInst instSpec, none)
-            else if !isInst then
-              match matchRefinedParse? w ci with
-              | some (pNm, errTy, errVal) =>
-                some (w, .refinedParse pNm errTy errVal, some (w.wrapperConst, constNm, curNs))
-              | none => none
-            else none
+        let matched? := wrappers.findSome? fun w =>
+          if isInst && matchHashableInst w ci then some (w, RefinedTargetKind.hashableInst instSpec, none)
+          else if isInst && matchLawfulHashableInst w ci then some (w, .lawfulHashableInst instSpec, none)
+          else if isInst && matchOrdInst w ci then some (w, .ordInst instSpec, none)
+          else if isInst && matchByteArrayDecEqInst w ci then some (w, .byteArrayDecEqInst instSpec, none)
+          else if !isInst then
+            (matchRefinedParse? w ci).map fun (pNm, errTy, errVal) =>
+              (w, .refinedParse pNm errTy errVal, some (w.wrapperConst, constNm, curNs))
+          else none
         match matched? with
         | none => (ts, ps, sks)
         | some (w, kind, newParse?) =>
-          if isProtectedRefinedName protectedNames constNm then
-            (ts, ps, .protectedDecl (NonEmptyText.ofOr "<decl>" constNm.toString) :: sks)
-          else
-            let t : RefinedTarget := {
-              declConst   := constNm
-              enclosingNs := curNs
-              span        := cmd.anchor.span
-              wrapper     := w
-              kind        := kind
-            }
-            let ps' := match newParse? with | some p => p :: ps | none => ps
-            (t :: ts, ps', sks)
-  -- Pass 2: roundtrip theorems matched strictly by kernel type against Pass 1 parsers.
+          let (ts', sks') := recordTarget ts sks cmd curNs constNm w kind
+          let ps' := match newParse? with
+            | some p => if isProtectedRefinedName protectedNames constNm then ps else p :: ps
+            | none => ps
+          (ts', ps', sks')
   let (pass2Rev, skips2Rev) :=
     resolvedCmds.foldl (init := (([] : List RefinedTarget), skips1Rev))
       fun (ts, sks) (cmd, curNs, constNm, ci) =>
         let simpAttr : SimpAttrPresence :=
           if simpNames.contains constNm || syntaxHasSimpAttr cmd.stx then .withSimp else .plain
-        let matched? : Option (RefinedWrapperKernel × RefinedTargetKind) :=
-          parseByWrapper.findSome? fun (wConst, parseFn, parseNs) =>
-            if parseNs != curNs then none
-            else
-              match wrappers.find? (fun w => w.wrapperConst == wConst) with
-              | none => none
-              | some w =>
-                match matchParseSelfThm? w parseFn ci with
-                | some (xNm, biX) =>
-                  some (w, .parseSelfThm parseFn xNm biX simpAttr)
-                | none =>
-                  match matchParseOkValThm? w parseFn ci with
-                  | some (bNm, biB, xNm, biX, hNm) =>
-                    some (w, .parseOkValThm parseFn bNm biB xNm biX hNm simpAttr)
-                  | none => none
+        let matched? := parseByWrapper.findSome? fun (wConst, parseFn, parseNs) => do
+          guard (parseNs == curNs)
+          let w ← wrappers.find? fun w => w.wrapperConst == wConst
+          match matchParseSelfThm? w parseFn ci with
+          | some (xNm, biX) => some (w, RefinedTargetKind.parseSelfThm parseFn xNm biX simpAttr)
+          | none =>
+            (matchParseOkValThm? w parseFn ci).map fun (bNm, biB, xNm, biX, hNm) =>
+              (w, .parseOkValThm parseFn bNm biB xNm biX hNm simpAttr)
         match matched? with
         | none => (ts, sks)
-        | some (w, kind) =>
-          if isProtectedRefinedName protectedNames constNm then
-            (ts, .protectedDecl (NonEmptyText.ofOr "<decl>" constNm.toString) :: sks)
-          else
-            let t : RefinedTarget := {
-              declConst   := constNm
-              enclosingNs := curNs
-              span        := cmd.anchor.span
-              wrapper     := w
-              kind        := kind
-            }
-            (t :: ts, sks)
+        | some (w, kind) => recordTarget ts sks cmd curNs constNm w kind
   let allTargets := (pass1Rev.reverse ++ pass2Rev.reverse).mergeSort fun a b =>
     a.span.startByte.val ≤ b.span.startByte.val
   (allTargets, skips2Rev.reverse)
@@ -713,8 +468,7 @@ def collectRefinedPpRequests
     targets.foldl (init := ([], [])) fun (tys, vals) t =>
       match t.kind with
       | .refinedParse _ errTy errVal =>
-        ((t.declConst, t.enclosingNs, errTy) :: tys,
-         (t.declConst, t.enclosingNs, errVal) :: vals)
+        ((t.declConst, t.enclosingNs, errTy) :: tys, (t.declConst, t.enclosingNs, errVal) :: vals)
       | _ => (tys, vals)
   (predReqs, errTyReqs.reverse, errValReqs.reverse)
 
@@ -751,8 +505,6 @@ private def instHeaderOf (declConst : Name) (spec : InstanceNameSpec) : String :
   | .unnamed  => s!"{priv}instance :"
   | .named nm => s!"{priv}instance {nm} :"
 
-/-- Render a closed `Expr` structurally from a `Meta.ppExpr` map, falling back to local constant
-    naming or `renderTypeExpr?`. -/
 private def renderClosedExpr? (ns : Name) (declConst : Name) (e : Expr)
     (renderedMap : Std.HashMap Name NonEmptyText) : Option String :=
   match renderedMap[declConst]? with
@@ -794,7 +546,6 @@ def planRefinedWrapperEdits
   else if moduleHasSopRefinedEquiv env modName then
     ([], wrappers.map fun w => .alreadyFactored w.info.wrapperName)
   else
-    -- Map each matched `refinedParse` constant to its rendered error value string.
     let parseErrRendered : Std.HashMap Name String :=
       targets.foldl (init := {}) fun m t =>
         match t.kind with
@@ -803,7 +554,6 @@ def planRefinedWrapperEdits
           | some s => m.insert t.declConst s
           | none => m
         | _ => m
-    -- Render each verified `RefinedTarget` into `(RefinedTarget × SopCandidateEdit)`.
     let rendered : List (RefinedTarget × SopCandidateEdit) :=
       targets.filterMap fun t =>
         let w := t.wrapper
@@ -811,15 +561,14 @@ def planRefinedWrapperEdits
         let wLocal := localNameInNs t.enclosingNs w.wrapperConst
         let baseLocal := localNameInNs t.enclosingNs w.baseConst
         let rawLeaf := sopLeafName w.info.rawFieldName.raw
-        let nsNe := NonEmptyText.ofOr "<root>" t.enclosingNs.toString
-        let declNe := NonEmptyText.ofOr "<decl>" t.declConst.toString
         let mkCand (rep : String) (needs : List RefinedHelperNeed) :
             Option (RefinedTarget × SopCandidateEdit) :=
           match SourceBytes.parse rep.toUTF8 with
           | .ok sb =>
             some (t, {
-              edit        := { declName := declNe, span := t.span, replacement := sb, family := .refinedWrapper }
-              enclosingNs := nsNe
+              edit        := { declName := NonEmptyText.ofOr "<decl>" t.declConst.toString,
+                               span := t.span, replacement := sb, family := .refinedWrapper }
+              enclosingNs := NonEmptyText.ofOr "<root>" t.enclosingNs.toString
               needs       := needs
               wrapperName := w.info.wrapperName
               indexStatus := w.info.indexStatus
@@ -839,8 +588,7 @@ def planRefinedWrapperEdits
           | some errTyStr, some errValStr =>
             let fnLocal := localNameInNs t.enclosingNs (userName t.declConst)
             let pStr := cleanBinderIdent paramNm "b"
-            let vis := visPrefixOf env t.declConst
-            mkCand s!"{vis}def {fnLocal} ({pStr} : {baseLocal}) : Except {sopParenTy errTyStr} {wLocal} := rParse {isoNm} {sopParenTy errValStr} {pStr}" [.parseCombinator]
+            mkCand s!"{visPrefixOf env t.declConst}def {fnLocal} ({pStr} : {baseLocal}) : Except {sopParenTy errTyStr} {wLocal} := rParse {isoNm} {sopParenTy errValStr} {pStr}" [.parseCombinator]
           | _, _ => none
         | .parseSelfThm parseFn paramNm biX simpAttr =>
           match parseErrRendered[parseFn]? with
@@ -848,9 +596,7 @@ def planRefinedWrapperEdits
             let thmLocal := localNameInNs t.enclosingNs (userName t.declConst)
             let fnLocal := localNameInNs t.enclosingNs (userName parseFn)
             let pStr := cleanBinderIdent paramNm "x"
-            let sPfx := simpPrefixOf simpAttr
-            let vis := visPrefixOf env t.declConst
-            mkCand s!"{sPfx}{vis}theorem {thmLocal} {fmtQuantBinder biX pStr wLocal} : {fnLocal} {pStr}.{rawLeaf} = .ok {pStr} := rParse_self {isoNm} {sopParenTy errValStr} {pStr}" [.parseCombinator]
+            mkCand s!"{simpPrefixOf simpAttr}{visPrefixOf env t.declConst}theorem {thmLocal} {fmtQuantBinder biX pStr wLocal} : {fnLocal} {pStr}.{rawLeaf} = .ok {pStr} := rParse_self {isoNm} {sopParenTy errValStr} {pStr}" [.parseCombinator]
           | none => none
         | .parseOkValThm parseFn bNm biB xNm biX hNm simpAttr =>
           match parseErrRendered[parseFn]? with
@@ -862,49 +608,35 @@ def planRefinedWrapperEdits
             let xStr := if xRaw == bStr then "x" else xRaw
             let hRaw := cleanBinderIdent hNm "h"
             let hStr := if hRaw == bStr || hRaw == xStr then "h" else hRaw
-            let sPfx := simpPrefixOf simpAttr
-            let vis := visPrefixOf env t.declConst
-            mkCand s!"{sPfx}{vis}theorem {thmLocal} {fmtQuantBinder biB bStr baseLocal} {fmtQuantBinder biX xStr wLocal} ({hStr} : {fnLocal} {bStr} = .ok {xStr}) : {xStr}.{rawLeaf} = {bStr} := rParse_ok {isoNm} {sopParenTy errValStr} {hStr}" [.parseCombinator]
+            mkCand s!"{simpPrefixOf simpAttr}{visPrefixOf env t.declConst}theorem {thmLocal} {fmtQuantBinder biB bStr baseLocal} {fmtQuantBinder biX xStr wLocal} ({hStr} : {fnLocal} {bStr} = .ok {xStr}) : {xStr}.{rawLeaf} = {bStr} := rParse_ok {isoNm} {sopParenTy errValStr} {hStr}" [.parseCombinator]
           | none => none
-    -- Enforce coupling invariants:
-    -- 1. `lawfulHashableInst` for wrapper `W` requires a retained `hashableInst` for `W`.
-    -- 2. `parseSelfThm` / `parseOkValThm` for `parseFn` requires `parseFn` to be retained.
     let enforceCoupling (xs : List (RefinedTarget × SopCandidateEdit)) :
         List (RefinedTarget × SopCandidateEdit) :=
-      let hashWrappers : Std.HashSet Name :=
-        xs.foldl (init := {}) fun s (t, _) =>
+      let (hashWrappers, parseFns) :=
+        xs.foldl (init := (({} : Std.HashSet Name), ({} : Std.HashSet Name))) fun (hs, ps) (t, _) =>
           match t.kind with
-          | .hashableInst _ => s.insert t.wrapper.wrapperConst
-          | _ => s
-      let parseFns : Std.HashSet Name :=
-        xs.foldl (init := {}) fun s (t, _) =>
-          match t.kind with
-          | .refinedParse .. => s.insert t.declConst
-          | _ => s
+          | .hashableInst _   => (hs.insert t.wrapper.wrapperConst, ps)
+          | .refinedParse ..  => (hs, ps.insert t.declConst)
+          | _ => (hs, ps)
       xs.filter fun (t, _) =>
         match t.kind with
         | .lawfulHashableInst _ => hashWrappers.contains t.wrapper.wrapperConst
-        | .parseSelfThm fn ..   => parseFns.contains fn
-        | .parseOkValThm fn ..  => parseFns.contains fn
+        | .parseSelfThm fn .. | .parseOkValThm fn .. => parseFns.contains fn
         | _ => true
-    let selectMode (useParse : Bool) (applyPrune : Bool) : List SopCandidateEdit × Nat :=
-      let initItems :=
-        enforceCoupling (if useParse then rendered else rendered.filter fun (_, c) => !c.needs.contains .parseCombinator)
-      let prune (xs : List (RefinedTarget × SopCandidateEdit)) :=
-        let curNeeds := (xs.flatMap fun (_, x) => x.needs).eraseDups
-        let curLibSz := (refinedHelperLibSrc curNeeds).source.raw.utf8ByteSize
-        enforceCoupling <| xs.filter fun (_, c) =>
-          c.needs.all fun n =>
-            let ns := xs.filter fun (_, x) => x.needs.contains n
-            let withoutN := xs.filter fun (_, x) => !x.needs.contains n
-            let remNeeds := (withoutN.flatMap fun (_, x) => x.needs).eraseDups
-            let marginalCost := curLibSz - (refinedHelperLibSrc remNeeds).source.raw.utf8ByteSize
-            ns.foldl (fun a (_, x) => a + x.edit.span.len) 0 >
-              ns.foldl (fun a (_, x) => a + x.edit.replacement.size) marginalCost
-      let c1 := if applyPrune then prune (prune initItems) else initItems
+    let prune (xs : List (RefinedTarget × SopCandidateEdit)) :=
+      let curNeeds := (xs.flatMap fun (_, x) => x.needs).eraseDups
+      let curLibSz := (refinedHelperLibSrc curNeeds).source.raw.utf8ByteSize
+      enforceCoupling <| xs.filter fun (_, c) =>
+        c.needs.all fun n =>
+          let ns := xs.filter fun (_, x) => x.needs.contains n
+          let remNeeds := ((xs.filter fun (_, x) => !x.needs.contains n).flatMap fun (_, x) => x.needs).eraseDups
+          let marginalCost := curLibSz - (refinedHelperLibSrc remNeeds).source.raw.utf8ByteSize
+          ns.foldl (fun a (_, x) => a + x.edit.span.len) 0 >
+            ns.foldl (fun a (_, x) => a + x.edit.replacement.size) marginalCost
+    let evalMode (useParse : Bool) (xs : List (RefinedTarget × SopCandidateEdit)) :
+        List SopCandidateEdit × Nat :=
       let kept := wrappers.flatMap fun w =>
-        let ws := c1.filter fun (t, _) => t.wrapper.wrapperConst == w.wrapperConst
-        match ws with
+        match xs.filter fun (t, _) => t.wrapper.wrapperConst == w.wrapperConst with
         | [] => []
         | (firstT, firstC) :: rest =>
           let isoSrc? : Option String :=
@@ -915,36 +647,30 @@ def planRefinedWrapperEdits
           match isoSrc? with
           | none => []
           | some isoSrc =>
-            if !(ws.length ≥ 2 || ws.any (fun (_, c) => c.needs.contains .byteArrayDecEq)) then []
-            else
-              let firstRepStr :=
-                match String.fromUTF8? firstC.edit.replacement.raw with
-                | some s => s
-                | none => ""
-              match SourceBytes.parse (isoSrc ++ "\n\n" ++ firstRepStr).toUTF8 with
-              | .ok sb =>
-                let ws' := { firstC with edit := { firstC.edit with replacement := sb } } :: rest.map Prod.snd
-                if ws'.foldl (fun a c => a + c.edit.span.len) 0 >
-                   ws'.foldl (fun a c => a + c.edit.replacement.size) 0 then ws'
-                else []
-              | .error _ => []
+            let firstRepStr := match String.fromUTF8? firstC.edit.replacement.raw with | some s => s | none => ""
+            match SourceBytes.parse (isoSrc ++ "\n\n" ++ firstRepStr).toUTF8 with
+            | .ok sb =>
+              let ws' := { firstC with edit := { firstC.edit with replacement := sb } } :: rest.map Prod.snd
+              if ws'.foldl (fun a c => a + c.edit.span.len) 0 >
+                 ws'.foldl (fun a c => a + c.edit.replacement.size) 0 then ws'
+              else []
+            | .error _ => []
       let rem := kept.foldl (fun a c => a + c.edit.span.len) 0
       let ins := kept.foldl (fun a c => a + c.edit.replacement.size)
         (refinedHelperLibSrc ((kept.flatMap (·.needs)).eraseDups)).source.raw.utf8ByteSize
       if (kept.map (·.wrapperName.raw)).eraseDups.length ≥ 2 && rem > ins then (kept, rem - ins)
       else ([], 0)
-    -- Prefer the most complete strictly-shrinking factoring (preferring full `useParse` when it
-    -- includes parse combinators and strictly shrinks, else pruned `useParse`, else instances-only).
-    let (ePF, sPF) := selectMode true false
-    let (ePP, sPP) := selectMode true true
-    let (eNF, sNF) := selectMode false false
-    let (eNP, sNP) := selectMode false true
-    let chosen :=
-      if sPF > 0 && ePF.any (·.needs.contains .parseCombinator) then ePF
-      else if sPP > 0 && ePP.any (·.needs.contains .parseCombinator) then ePP
-      else if sNF > 0 && eNF.length ≥ eNP.length then eNF
-      else if sNP > 0 then eNP
-      else []
-    (chosen, [])
+    let selectMode (useParse : Bool) : List SopCandidateEdit :=
+      let initItems := enforceCoupling <|
+        if useParse then rendered else rendered.filter fun (_, c) => !c.needs.contains .parseCombinator
+      let isValid (edits : List SopCandidateEdit) (sav : Nat) : Bool :=
+        sav > 0 && (!useParse || edits.any (·.needs.contains .parseCombinator))
+      let (fullEdits, fullSav) := evalMode useParse initItems
+      if isValid fullEdits fullSav then fullEdits
+      else
+        let (prunedEdits, prunedSav) := evalMode useParse (prune (prune initItems))
+        if isValid prunedEdits prunedSav then prunedEdits else []
+    let withParse := selectMode true
+    (if !withParse.isEmpty then withParse else selectMode false, [])
 
 end AspergillusV2.Temper.GenericSop

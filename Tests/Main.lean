@@ -5837,9 +5837,28 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
     s!"def {fnNm} (raw : ByteArray) : Except ArbErr {nm} :=\n  if h : isGoodBytes raw = true then\n    .ok ({nm}.mk raw h)\n  else\n    .error .{errCtor}\n\n" ++
     s!"@[simp] theorem {selfNm} (t : {nm}) : {fnNm} t.payload = .ok t := by\n  rcases t with ⟨raw, h⟩\n  simp [{fnNm}, h]\n\n" ++
     s!"theorem {okNm} {okBinders} (h : {fnNm} raw = .ok t) : t.payload = raw := by\n  unfold {fnNm} at h\n  by_cases hc : isGoodBytes raw = true\n  · simp [hc] at h\n    subst h\n    rfl\n  · simp [hc] at h\n\n"
+  let mkOrdOnlyWrap (nm : String) : String :=
+    s!"structure {nm} where\n  private mk ::\n  score : Nat\n  valid : isBoundedRank score = true\n\n" ++
+    s!"instance : Ord {nm} := by\n" ++
+    s!"  show Ord {nm}\n" ++
+    s!"  refine ⟨?cmp⟩\n" ++
+    s!"  case cmp =>\n" ++
+    s!"    show {nm} → {nm} → Ordering\n" ++
+    s!"    intro leftWrapper\n" ++
+    s!"    show {nm} → Ordering\n" ++
+    s!"    intro rightWrapper\n" ++
+    s!"    show Ordering\n" ++
+    s!"    refine Ord.compare (α := Nat) ?leftScore ?rightScore\n" ++
+    s!"    case leftScore =>\n" ++
+    s!"      show Nat\n" ++
+    s!"      exact ({nm}.score leftWrapper : Nat)\n" ++
+    s!"    case rightScore =>\n" ++
+    s!"      show Nat\n" ++
+    s!"      exact ({nm}.score rightWrapper : Nat)\n\n"
   try
     freshCopy template dir
     let valF := "FixtureDomain/Types/Values.lean"
+    let ordF := "FixtureDomain/Types/Values/OrdOnly.lean"
     applyEdit dir (.write valF (
       "namespace FixtureDomain.Types.Values\n\n" ++
       "inductive ArbErr\n  | badToken\n  | badTag\n  | badKey\n  | badSeal\n  | badBadge\n  deriving Repr, BEq, DecidableEq\n\n" ++
@@ -5851,10 +5870,17 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
       mkArbWrap "MySeal" "checkSeal" "eta_law" "theta_law" "badSeal" true ++
       mkArbWrap "MyBadge" "checkBadge" "iota_law" "kappa_law" "badBadge" false ++
       "end FixtureDomain.Types.Values\n"))
-    applyEdit dir (.prepend domainFile "import FixtureDomain.Types.Values\n")
+    applyEdit dir (.write ordF (
+      "namespace FixtureDomain.Types.Values.OrdOnly\n\n" ++
+      "def isBoundedRank (n : Nat) : Bool := n < 1000\n\n" ++
+      mkOrdOnlyWrap "OrdRank1" ++ mkOrdOnlyWrap "OrdRank2" ++ mkOrdOnlyWrap "OrdRank3" ++
+      mkOrdOnlyWrap "OrdRank4" ++ mkOrdOnlyWrap "OrdRank5" ++ mkOrdOnlyWrap "OrdRank6" ++
+      "end FixtureDomain.Types.Values.OrdOnly\n"))
+    applyEdit dir (.prepend domainFile "import FixtureDomain.Types.Values\nimport FixtureDomain.Types.Values.OrdOnly\n")
     let built0 ← runIn ops dir "lake" #["build"] lakeEnv
     if built0.exitCode != 0 then return .error (failureText "generic-sop-arb initial build failed" built0)
     let beforeVal := (← IO.FS.readBinFile (dir / valF)).size
+    let beforeOrd := (← IO.FS.readBinFile (dir / ordF)).size
     let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
     if run1.exitCode != 0 then return .error (failureText "generic-sop-arb temper run1 failed" run1)
     match Json.parse run1.stdout.trimAscii.toString with
@@ -5863,8 +5889,11 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
       | _, _ => return .error s!"unexpected generic-sop-arb run1 JSON: {run1.stdout}"
     | .error e => return .error s!"invalid JSON from generic-sop-arb run1 ({e})\n{run1.stdout}"
     let valA ← IO.FS.readFile (dir / valF)
+    let ordA ← IO.FS.readFile (dir / ordF)
     let afterVal := (← IO.FS.readBinFile (dir / valF)).size
+    let afterOrd := (← IO.FS.readBinFile (dir / ordF)).size
     if !(afterVal < beforeVal) then return .error s!"expected strict shrink ({beforeVal} -> {afterVal})"
+    if !(afterOrd < beforeOrd) then return .error s!"expected Ord-only module strict shrink ({beforeOrd} -> {afterOrd})"
     for needle in [
         "private structure SopRefinedEquiv",
         "rIso_MyToken", "rIso_MyTag", "rIso_MyKey", "rIso_MySeal", "rIso_MyBadge",
@@ -5883,6 +5912,15 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
         "@[simp] theorem beta_law (t : MyTag) : checkTag t.payload = .ok t := rParse_self rIso_MyTag ArbErr.badTag t",
         "theorem delta_law (raw : ByteArray) (t : MyTag) (h : checkTag raw = .ok t) : t.payload = raw := rParse_ok rIso_MyTag ArbErr.badTag h"] do
       if !hasSub valA needle then return .error s!"missing '{needle}' in arbitrary-name tempered output:\n{valA}"
+    for needle in [
+        "private structure SopRefinedEquiv",
+        "private def rOrd",
+        "rIso_OrdRank1", "rIso_OrdRank2", "rIso_OrdRank3", "rIso_OrdRank4", "rIso_OrdRank5",
+        "instance : Ord OrdRank1 := rOrd rIso_OrdRank1",
+        "instance : Ord OrdRank5 := rOrd rIso_OrdRank5"] do
+      if !hasSub ordA needle then return .error s!"missing '{needle}' in Ord-only tempered output:\n{ordA}"
+    for forbidden in ["rBaDecEq", "rHash", "rParse"] do
+      if hasSub ordA forbidden then return .error s!"unexpected '{forbidden}' in Ord-only tempered output:\n{ordA}"
     let built1 ← runIn ops dir "lake" #["build"] lakeEnv
     if built1.exitCode != 0 then return .error (failureText "generic-sop-arb post-temper build failed" built1)
     match ← runCheck ops bin dir lakeEnv with
@@ -5890,7 +5928,7 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
     | .ok v => if !(v.exitCode == 0 && v.ok && v.tags.isEmpty) then return .error s!"post-temper check failed:\n{v.raw}"
     let run2 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
     if run2.exitCode != 0 then return .error (failureText "generic-sop-arb temper run2 failed" run2)
-    if (← IO.FS.readFile (dir / valF)) != valA then
+    if (← IO.FS.readFile (dir / valF)) != valA || (← IO.FS.readFile (dir / ordF)) != ordA then
       return .error "generic-sop-arb temper was NOT byte-identical on Run 2"
     return .ok ()
   catch e => return .error s!"IO error: {e}"
