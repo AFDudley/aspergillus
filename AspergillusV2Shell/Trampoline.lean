@@ -568,7 +568,7 @@ private def planSopLcaAppend (preLoaded : LoadedRepoEnv) (orderedNames : List St
             | some wireOps => AspergillusV2.Temper.GenericSop.planSopCodecEdits modEnv flatCodes cmdsWithNs sb protectedDefNames wireOps fieldCodecs true
             | none => ([], [])
           let (c3, d3) := AspergillusV2.Temper.GenericSop.planSopBeqEdits modEnv flatCodes cmdsWithNs protectedDefNames fieldBeqs true
-          let (plans, _) := AspergillusV2.Temper.GenericSop.buildSopPlans sb baseCst dummyLib c2 d2 c3 d3
+          let (plans, _) := AspergillusV2.Temper.GenericSop.buildSopPlans modEnv modName sb baseCst dummyLib c2 d2 c3 d3
           for p in plans do
             totalSavings := totalSavings + (p.beforeBytes.val - p.afterBytes.val)
             match p.family with

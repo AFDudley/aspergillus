@@ -151,7 +151,7 @@ def applyGenericSopPass
     | some wireOps => planSopCodecEdits preEnv flatCodes cmdsWithNs src defGuard wireOps (discoverFieldCodecs preEnv) true
     | none => ([], [])
   let (beqCands, beqDecls) := planSopBeqEdits preEnv flatCodes cmdsWithNs defGuard (discoverFieldBeqs preEnv) true
-  let (sopPlans, sopPlanSkips) := buildSopPlans src totalBeforeCst sharedLibImport? codecCands codecDecls beqCands beqDecls
+  let (sopPlans, sopPlanSkips) := buildSopPlans preEnv modName src totalBeforeCst sharedLibImport? codecCands codecDecls beqCands beqDecls
   let allSkips := idxSkips ++ wrapSkips ++ refinedSkips ++ rPlanSkips ++ sopPlanSkips
   let allPlans := refinedPlans.reverse ++ sopPlans
   if allPlans.isEmpty then
@@ -186,8 +186,8 @@ def applyGenericSopPass
     if allPlans.length > 1 then
       let singles : List (List GenericSopPlan) :=
         [refinedPlans.reverse,
-         (buildSopPlans src totalBeforeCst sharedLibImport? codecCands codecDecls [] []).1,
-         (buildSopPlans src totalBeforeCst sharedLibImport? [] [] beqCands beqDecls).1].filter (!·.isEmpty)
+         (buildSopPlans preEnv modName src totalBeforeCst sharedLibImport? codecCands codecDecls [] []).1,
+         (buildSopPlans preEnv modName src totalBeforeCst sharedLibImport? [] [] beqCands beqDecls).1].filter (!·.isEmpty)
       for ps in singles do
         if let .ok (finalSrc, afterCst) := ← tryPlans ps then
           return .ok (finalSrc, mkGenericSopReport ps (allSkips ++ [.elabRejected batchErr]) src.size finalSrc.size totalBeforeCst afterCst)

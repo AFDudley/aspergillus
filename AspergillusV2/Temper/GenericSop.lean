@@ -371,18 +371,22 @@ def moduleConstsFromEnv (env : Environment) (modName : String) :
           m.insert nm ci
     else {}
 
+/-- True iff `modName` in `env` (or `env.constants.map₂`) defines a constant with leaf `leaf`. -/
+def moduleHasConstLeaf (env : Environment) (modName leaf : String) : Bool :=
+  let hasLeaf (nm : Name) : Bool :=
+    AspergillusV2.KernelEnv.lastNameComponent (AspergillusV2.KernelEnv.userName nm) == leaf
+  let inMod :=
+    match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
+    | some idx =>
+      if h : idx < env.header.moduleData.size then
+        env.header.moduleData[idx].constNames.any hasLeaf
+      else false
+    | none => false
+  inMod || env.constants.map₂.foldl (init := false) fun acc nm _ => acc || hasLeaf nm
+
 /-- True iff `modName` in `env` already defines a `SopRefinedEquiv` constant. -/
 def moduleHasSopRefinedEquiv (env : Environment) (modName : String) : Bool :=
-  match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
-  | some idx =>
-    if h : idx < env.header.moduleData.size then
-      env.header.moduleData[idx].constNames.any fun nm =>
-        AspergillusV2.KernelEnv.lastNameComponent (AspergillusV2.KernelEnv.userName nm) == "SopRefinedEquiv"
-    else false
-  | none =>
-    env.constants.map₂.foldl (init := false) fun acc nm _ =>
-      acc ||
-      AspergillusV2.KernelEnv.lastNameComponent (AspergillusV2.KernelEnv.userName nm) == "SopRefinedEquiv"
+  moduleHasConstLeaf env modName "SopRefinedEquiv"
 
 /-- True iff `ci`'s kernel type matches a Family 1 target class (`Hashable W`, `LawfulHashable W`,
     `Ord W`, `DecidableEq W`) or refined parser signature (`B → Except _ W`) for `w`. -/
@@ -580,27 +584,17 @@ def discoverFieldBeqs (env : Environment) : Std.HashMap String String :=
         | _, _ => m
       | _ => m
 
-private def containsSub (haystack needle : String) : Bool :=
-  AspergillusV2.Temper.Local.containsSubstring haystack needle
-
-private def sliceUtf8 (raw : ByteArray) (startOff endOff : Nat) : String :=
-  if startOff ≤ endOff && endOff ≤ raw.size then
-    match String.fromUTF8? (raw.extract startOff endOff) with
-    | some s => s
-    | none   => ""
-  else ""
-
 /-- Assemble Family 2 (`taggedCodecRoundTrip`) and Family 3 (`flatInductiveLaws`) SOP plans,
     deduplicating per-inductive `sopEquiv_<Leaf>` onto the earliest edit and omitting shared
-    libraries when `sharedLibImport?.isSome` or already present in `src`. -/
-def buildSopPlans (src : SourceBytes) (baseCst : Nat) (sharedLibImport? : Option NonEmptyText)
+    libraries when `sharedLibImport?.isSome` or already defined in `env` for `modName`. -/
+def buildSopPlans (env : Environment) (modName : String) (src : SourceBytes) (baseCst : Nat)
+    (sharedLibImport? : Option NonEmptyText)
     (c2 : List SopCandidateEdit) (d2 : List SopLibraryDecl) (c3 : List SopCandidateEdit) (d3 : List SopLibraryDecl) :
     List GenericSopPlan × List SopSkipReason :=
-  let srcTxt := sliceUtf8 src.raw 0 src.size
   let (needCore, needCodec, needBeq) :=
-    (sharedLibImport?.isNone && !containsSub srcTxt "SopNP",
-     sharedLibImport?.isNone && !containsSub srcTxt "SopCodec",
-     sharedLibImport?.isNone && !containsSub srcTxt "SopBeq")
+    (sharedLibImport?.isNone && !moduleHasConstLeaf env modName "SopNP",
+     sharedLibImport?.isNone && !moduleHasConstLeaf env modName "SopCodec",
+     sharedLibImport?.isNone && !moduleHasConstLeaf env modName "SopBeq")
   let minStart (cs : List SopCandidateEdit) : Option Nat :=
     cs.foldl (init := none) fun b c => let s := c.edit.span.startByte.val; match b with | none => some s | some x => some (min x s)
   let findSrc (ds : List SopLibraryDecl) (sym : String) : String :=
@@ -608,7 +602,7 @@ def buildSopPlans (src : SourceBytes) (baseCst : Nat) (sharedLibImport? : Option
   let prependAt (cs : List SopCandidateEdit) (st : Nat) (pfx : String) : List SopCandidateEdit :=
     if pfx.isEmpty then cs else cs.map fun c =>
       if c.edit.span.startByte.val == st then
-        let cur := sliceUtf8 c.edit.replacement.raw 0 c.edit.replacement.size
+        let cur := match String.fromUTF8? c.edit.replacement.raw with | some s => s | none => ""
         match SourceBytes.parse (pfx ++ "\n" ++ cur).toUTF8 with | .ok sb => { c with edit := { c.edit with replacement := sb } } | .error _ => c
       else c
   let assemblePair (g2 g3 : List SopCandidateEdit) : Option GenericSopPlan × Option GenericSopPlan × List SopSkipReason :=
