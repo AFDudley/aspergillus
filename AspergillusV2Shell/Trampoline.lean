@@ -22,6 +22,7 @@ import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperLocalHoistOps
 import AspergillusV2Shell.TemperBundleShrinkOps
 import AspergillusV2Shell.TemperCstOps
+import AspergillusV2Shell.TemperGenericSopOps
 import AspergillusV2Shell.TemperCacheOps
 
 /-!
@@ -350,10 +351,27 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       pure (nextSrc, rwSites, rejectDiags)
     | .error e =>
       pure (afterBundle, [], [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
+  -- Pass 3.75: datatype-generic flat n-ary SOP (`SopNP`/`SopNS`/`SopEquiv`) +
+  -- `SopRefinedEquiv` factoring directly over `InductiveVal`/`ConstructorVal` (`numIndices = 0`).
+  let (afterSop, sopRewritten, sopDiags) ←
+    match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
+        baseEnv preEnv modName relPath afterCst protectedNameSet protectedDefNames with
+    | .ok (nextSrc, sopRep) =>
+      let rwDecls := sopRep.accepted.flatMap fun p => p.edits.map (·.declName.raw)
+      let rejectDiags := sopRep.skipped.filterMap fun
+        | .elabRejected detail =>
+          some (mkDiag "generic-sop: " s!"'{relPath}': {detail.raw}")
+        | .indexedInductive ty =>
+          some (mkDiag "generic-sop-indexed: " s!"'{relPath}': refused indexed family '{ty.raw}'")
+        | _ => none
+      pure (nextSrc, rwDecls, rejectDiags)
+    | .error e =>
+      pure (afterCst, [], [mkDiag "generic-sop: " s!"'{relPath}': {e}"])
   let rewrittenOrBloated : Std.HashSet String :=
     let withLocal := localHoistRewritten.fold (init := bloatHotspotNames) fun s nm => s.insert nm
     let withBundle := bundleRewritten.foldl (init := withLocal) fun s nm => s.insert nm.toString
-    cstRewritten.foldl (init := withBundle) fun s nm => s.insert nm
+    let withCst := cstRewritten.foldl (init := withBundle) fun s nm => s.insert nm
+    sopRewritten.foldl (init := withCst) fun s nm => s.insert nm
   -- Pass 4: two-phase parallel per-command GoalProofClass-driven Temper.ShrinkProof + zero-oracle
   -- dead-private batch deletion (verified once by `Trampoline`'s final `lake build` + `Certificate`
   -- with atomic rollback) + isolated single-command targeted contraction.
@@ -361,11 +379,11 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
   -- while non-theorem `protectedDefNames` are never altered.
   let (afterShrink, validPostEnv?) ←
     match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPassWithEnv
-        baseEnv relPath afterCst 200000 true protectedNameSet rewrittenOrBloated false
+        baseEnv relPath afterSop 200000 true protectedNameSet rewrittenOrBloated false
         maxIntraFileProbeThreads declCacheCtx? protectedDefNames with
     | .ok (rep, pEnv?) => pure (rep.afterSource, pEnv?)
     | .error e => return .error s!"ShrinkProof failed on '{relPath}': {e}"
-  return .ok (afterShrink.raw, baseEnv, validPostEnv?, bundleDiags ++ cstDiags)
+  return .ok (afterShrink.raw, baseEnv, validPostEnv?, bundleDiags ++ cstDiags ++ sopDiags)
 
 private def workerStageDir (buildDir : System.FilePath) : System.FilePath :=
   buildDir / "aspergillus-temper-stage"
@@ -528,7 +546,9 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
             return .temperRefused (mkRefusal "temper: " s!"cannot parse header of '{relPath}': {e}"
               (NonEmptyText.ofLiteral "fix syntax errors before running `aspergillus temper`"))
         if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
-            preLoaded.env m.raw sb deadPrivMods hoistMods bundleMods roots then
+              preLoaded.env m.raw sb deadPrivMods hoistMods bundleMods roots ||
+           AspergillusV2.Temper.GenericSop.moduleHasGenericSopCandidates
+              preLoaded.env m.raw sb then
           activeMods := activeMods.insert m.raw
         let localDeps := (imports.toList.map (·.module.toString)).filter targetSet.contains
         snapshots := (fp, origBytes) :: snapshots
@@ -719,7 +739,9 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         diags := diags ++ [mkDiag "source-parse: " s!"'{relPath}': {e}"]
       | .ok sb =>
         if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
-            curLoaded.env m.raw sb curDeadPrivMods curHoistMods curBundleMods roots then
+              curLoaded.env m.raw sb curDeadPrivMods curHoistMods curBundleMods roots ||
+           AspergillusV2.Temper.GenericSop.moduleHasGenericSopCandidates
+              curLoaded.env m.raw sb then
           activeMods2 := activeMods2.insert m.raw
   let activeOrdered := orderedNames.filter activeMods2.contains
   let preMemoRef ← IO.mkRef ({} : Std.HashMap String ContentDigest)
@@ -759,14 +781,14 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   let uncachedActiveOrdered := uncachedRev.reverse
   -- Plan shared-`.olean`-base batches:
   -- - Explicit `--module A[,B...]` always runs as a single in-process shared-base batch.
-  -- - `--allModules` groups exact-import siblings and linearly chained `A → B` deps (≤ 6 mods)
-  --   and runs independent batches across a bounded parallel pool (`4 × 4 = 16` active cores).
+  -- - `--allModules` groups exact-import siblings and linearly chained `A → B` deps (≤ 4 mods)
+  --   and runs independent batches across a bounded parallel pool (up to 8 workers).
   let batches : List (List String) :=
     match modSel with
     | .single _ | .batch _ =>
       if uncachedActiveOrdered.isEmpty then [] else [uncachedActiveOrdered]
     | .allModules =>
-      planSharedBaseBatches uncachedActiveOrdered importKeysMap localDepsMap 6
+      planSharedBaseBatches uncachedActiveOrdered importKeysMap localDepsMap 4
   let stageDir := workerStageDir curLoaded.disc.buildDir
   let mut pendingWrites : List (String × System.FilePath × ByteArray) := []
   match batches with
@@ -813,7 +835,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           else
             pure ()
       loop batchesArr.size
-    let numWorkers := Nat.min maxParallelTemperWorkers batchesArr.size
+    let numWorkers := Nat.min (Nat.max maxParallelTemperWorkers 8) batchesArr.size
     let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
     for _ in List.range numWorkers do
       let task ← IO.asTask (prio := .dedicated) workerLoop
