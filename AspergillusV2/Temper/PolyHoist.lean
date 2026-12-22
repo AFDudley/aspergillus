@@ -1,0 +1,1225 @@
+import Lean
+import AspergillusV2.Types.Values
+import AspergillusV2.Types.Values.Count
+import AspergillusV2.Dedupe
+import AspergillusV2.SyntaxPatch
+import AspergillusV2.ShellSupport
+import AspergillusV2.Temper.Local
+import AspergillusV2.Temper.Hoist
+
+/-!
+  Pure core for higher-order / dependent pattern anti-unification hoisting
+  (`AspergillusV2.Temper.PolyHoist`, Pass A).
+
+  Implements the pure half of the two-phase dependent pattern anti-unification pass
+  (Pfenning LICS 1991 + Baumgartner, Kutsia, Levy & Villaret JAR 2017):
+  - Closed domain types with ZERO raw primitives (`String`, `Nat`, `Bool`, `Option`, `ByteArray`)
+    in any `structure` or `inductive` field.
+  - Closed `PolyHoleKind`: `universeLevel | typeParam | instanceParam | predOrCtor | valueParam`.
+  - Closed `PolyHoistSkipReason` diagnostics (zero silent swallows).
+  - Pure well-founded topological hole sorter `sortPolyHoles` ordering holes strictly in
+    `(dependency order, PolyHoleKind rank, PolyHoleId index)` order (zero `sorry`, zero fuel,
+    zero `partial`), with kernel theorems proving permutation preservation (`sortPolyHoles_perm`)
+    and topological dependency soundness (`sortPolyHoles_deps_before`).
+  - General lockstep source-AST template extractor `extractAstTemplateMulti` preserving original
+    source syntax, whitespace, dependent `if h :` / `match` forms, and tactic proofs verbatim
+    (zero proof-term decompilation, zero `Eq.ndrec` / `fun v hv =>` / `suffices hAlias` /
+    `generalize` adapter residue).
+  - Pure polymorphic helper & resilient `@[simp]` unfolding lemma renderer
+    (`:= rfl` → `:= by unfold <stem>; rfl` → `:= by simp [<stem>]` → omitted).
+
+  Invariants:
+  - Zero `IO`, zero `Lean.Json`, zero `partial`, zero `unsafe`, zero `sorry`, zero fuel,
+    zero `!`/`getD`/`headD`/`getLastD`/`getDM`/`panic*`/`outOfBounds`, standard axioms only.
+-/
+
+namespace AspergillusV2.Temper.PolyHoist
+
+open Lean
+open AspergillusV2.Types.Values
+open AspergillusV2.Dedupe
+open AspergillusV2.SyntaxPatch
+open AspergillusV2.ShellSupport
+open AspergillusV2.Temper.Local
+open AspergillusV2.Temper.Hoist
+
+/-! ### Section 1: Closed Domain Types (Zero Raw Primitives) -/
+
+/-- Maximum permitted total hole arity (including type/instance/predicate/constructor/value holes)
+    for a synthesized polymorphic hoisted helper. -/
+def maxPolyHoleArity : Nat := 6
+
+/-- Closed identifier for a higher-order / dependent pattern hole in a `PolyHoist` telescope. -/
+structure PolyHoleId where
+  index : FiniteCount
+  deriving Repr, BEq, DecidableEq
+
+namespace PolyHoleId
+
+instance : LawfulBEq PolyHoleId where
+  rfl := fun {a} => by
+    change (a.index.val == a.index.val) = true
+    exact beq_self_eq_true a.index.val
+  eq_of_beq := fun {a b} h => by
+    have hv : a.index.val = b.index.val :=
+      beq_iff_eq.mp (show (a.index.val == b.index.val) = true from h)
+    cases a; cases b
+    rename_i ia ib
+    cases ia; cases ib
+    dsimp only at hv
+    subst hv
+    rfl
+
+instance : Ord PolyHoleId := ⟨fun a b => compare a.index.val b.index.val⟩
+
+def ofNat (n : Nat) : PolyHoleId := ⟨FiniteCount.saturate n⟩
+
+@[simp] theorem ofNat_index_val_eq_min (n : Nat) :
+    (ofNat n).index.val = min n (UInt64.size - 1) :=
+  FiniteCount.saturate_val_eq_min n
+
+end PolyHoleId
+
+/-- Closed classification of a polymorphic pattern hole, determining its canonical telescope
+    order: `universeLevel` → `typeParam` → `instanceParam` → `predOrCtor` → `valueParam`. -/
+inductive PolyHoleKind where
+  | universeLevel
+  | typeParam
+  | instanceParam
+  | predOrCtor
+  | valueParam
+  deriving Repr, BEq, DecidableEq
+
+namespace PolyHoleKind
+
+def all : List PolyHoleKind := [
+  .universeLevel,
+  .typeParam,
+  .instanceParam,
+  .predOrCtor,
+  .valueParam
+]
+
+def rank : PolyHoleKind → Nat
+  | .universeLevel => 0
+  | .typeParam     => 1
+  | .instanceParam => 2
+  | .predOrCtor    => 3
+  | .valueParam    => 4
+
+def code : PolyHoleKind → NonEmptyText
+  | .universeLevel => NonEmptyText.ofLiteral "universeLevel"
+  | .typeParam     => NonEmptyText.ofLiteral "typeParam"
+  | .instanceParam => NonEmptyText.ofLiteral "instanceParam"
+  | .predOrCtor    => NonEmptyText.ofLiteral "predOrCtor"
+  | .valueParam    => NonEmptyText.ofLiteral "valueParam"
+
+@[simp] theorem mem_all (k : PolyHoleKind) : k ∈ all := by
+  cases k <;> simp [all]
+
+theorem all_nodup : all.Nodup := by decide
+
+theorem rank_injective (a b : PolyHoleKind) (h : a.rank = b.rank) : a = b := by
+  cases a <;> cases b <;> first | rfl | (exfalso; revert h; decide)
+
+theorem code_injective (a b : PolyHoleKind) (h : a.code = b.code) : a = b := by
+  cases a <;> cases b <;> first | rfl | (exfalso; revert h; decide)
+
+end PolyHoleKind
+
+/-- Closed binder visibility for rendering a `PolyHoleSpec` in a Lean 4 declaration header. -/
+inductive PolyBinderVis where
+  | levelParam
+  | implicit
+  | instanceImp
+  | explicit
+  deriving Repr, BEq, DecidableEq
+
+namespace PolyBinderVis
+
+def defaultForKind : PolyHoleKind → PolyBinderVis
+  | .universeLevel => .levelParam
+  | .typeParam     => .implicit
+  | .instanceParam => .instanceImp
+  | .predOrCtor    => .explicit
+  | .valueParam    => .explicit
+
+end PolyBinderVis
+
+/-- Closed specification of one lifted higher-order / dependent pattern hole.
+    Zero raw primitives (`String`, `Nat`, `Bool`, `Option`). -/
+structure PolyHoleSpec where
+  id         : PolyHoleId
+  kind       : PolyHoleKind
+  visibility : PolyBinderVis
+  binderName : NonEmptyText
+  typeText   : NonEmptyText
+  deps       : List PolyHoleId
+  boundVars  : List NonEmptyText
+  argTexts   : List NonEmptyText
+  deriving Repr, DecidableEq
+
+instance : BEq PolyHoleSpec := ⟨fun a b => decide (a = b)⟩
+
+instance : LawfulBEq PolyHoleSpec where
+  rfl := decide_eq_true rfl
+  eq_of_beq h := of_decide_eq_true h
+
+/-- Closed diagnostic enum explaining why a candidate polymorphic hoist was skipped or refused.
+    Zero silent `.error _` swallows. -/
+inductive PolyHoistSkipReason where
+  | nonPatternHoleApp
+  | arityExceeded
+  | typeCheckFailed
+  | elabOrReplayFailed
+  | warningEmitted
+  | escapeHatchDetected
+  | noStrictShrink
+  | nameCollision
+  | protectedConflict
+  | cyclicDependency
+  | insufficientMembers
+  | missingBodyOrSig
+  | anchorBuildFailed
+  | adapterResidueDetected
+  deriving Repr, BEq, DecidableEq
+
+namespace PolyHoistSkipReason
+
+def all : List PolyHoistSkipReason := [
+  .nonPatternHoleApp,
+  .arityExceeded,
+  .typeCheckFailed,
+  .elabOrReplayFailed,
+  .warningEmitted,
+  .escapeHatchDetected,
+  .noStrictShrink,
+  .nameCollision,
+  .protectedConflict,
+  .cyclicDependency,
+  .insufficientMembers,
+  .missingBodyOrSig,
+  .anchorBuildFailed,
+  .adapterResidueDetected
+]
+
+def code : PolyHoistSkipReason → NonEmptyText
+  | .nonPatternHoleApp      => NonEmptyText.ofLiteral "nonPatternHoleApp"
+  | .arityExceeded          => NonEmptyText.ofLiteral "arityExceeded"
+  | .typeCheckFailed        => NonEmptyText.ofLiteral "typeCheckFailed"
+  | .elabOrReplayFailed     => NonEmptyText.ofLiteral "elabOrReplayFailed"
+  | .warningEmitted         => NonEmptyText.ofLiteral "warningEmitted"
+  | .escapeHatchDetected    => NonEmptyText.ofLiteral "escapeHatchDetected"
+  | .noStrictShrink         => NonEmptyText.ofLiteral "noStrictShrink"
+  | .nameCollision          => NonEmptyText.ofLiteral "nameCollision"
+  | .protectedConflict      => NonEmptyText.ofLiteral "protectedConflict"
+  | .cyclicDependency       => NonEmptyText.ofLiteral "cyclicDependency"
+  | .insufficientMembers    => NonEmptyText.ofLiteral "insufficientMembers"
+  | .missingBodyOrSig       => NonEmptyText.ofLiteral "missingBodyOrSig"
+  | .anchorBuildFailed      => NonEmptyText.ofLiteral "anchorBuildFailed"
+  | .adapterResidueDetected => NonEmptyText.ofLiteral "adapterResidueDetected"
+
+@[simp] theorem mem_all (r : PolyHoistSkipReason) : r ∈ all := by
+  cases r <;> simp [all]
+
+theorem code_injective (a b : PolyHoistSkipReason) (h : a.code = b.code) : a = b := by
+  cases a <;> cases b <;> first | rfl | (exfalso; revert h; decide)
+
+end PolyHoistSkipReason
+
+/-- Structured diagnostic emitted whenever `PolyHoist` skips or refuses a candidate cluster. -/
+structure PolyHoistDiagnostic where
+  clusterStem : NonEmptyText
+  reason      : PolyHoistSkipReason
+  detail      : NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
+namespace PolyHoistDiagnostic
+
+def mkText (stem : String) (reason : PolyHoistSkipReason) (detail : String) :
+    PolyHoistDiagnostic :=
+  { clusterStem := NonEmptyText.ofOr "cluster" stem
+    reason      := reason
+    detail      := NonEmptyText.ofOr "skipped" detail }
+
+def toNonEmptyText (d : PolyHoistDiagnostic) : NonEmptyText :=
+  NonEmptyText.ofOr "polyHoist error"
+    s!"[polyHoist:{d.reason.code.raw}] {d.clusterStem.raw}: {d.detail.raw}"
+
+def toHoistDiagnostic (d : PolyHoistDiagnostic) : HoistDiagnostic :=
+  HoistDiagnostic.mkText s!"polyHoist:{d.reason.code.raw}" s!"{d.clusterStem.raw}: {d.detail.raw}"
+
+end PolyHoistDiagnostic
+
+/-! ### Section 2: Pure Well-Founded Topological Hole Sorter & Kernel Proofs -/
+
+/-- Canonical tie-breaking priority between two ready holes: kind rank first
+    (`universeLevel` → `typeParam` → `instanceParam` → `predOrCtor` → `valueParam`),
+    then `PolyHoleId.index.val`. -/
+def polyHolePriorityLt (a b : PolyHoleSpec) : Bool :=
+  a.kind.rank < b.kind.rank ||
+  (a.kind.rank == b.kind.rank && a.id.index.val < b.id.index.val)
+
+/-- True iff every dependency of `h` has already been placed (none remain in `remaining`). -/
+def isPolyHoleReady (remaining : List PolyHoleSpec) (h : PolyHoleSpec) : Bool :=
+  h.deps.all fun depId => !remaining.any fun r => r.id == depId
+
+/-- Choose the highest-priority ready hole from `candidates`, keeping `best` on ties. -/
+private def pickBestReady (best : PolyHoleSpec) : List PolyHoleSpec → PolyHoleSpec
+  | [] => best
+  | c :: rest =>
+    if polyHolePriorityLt c best then pickBestReady c rest
+    else pickBestReady best rest
+
+private theorem pickBestReady_mem (best : PolyHoleSpec) (cs : List PolyHoleSpec) :
+    pickBestReady best cs = best ∨ pickBestReady best cs ∈ cs := by
+  induction cs generalizing best with
+  | nil => exact Or.inl rfl
+  | cons c rest ih =>
+    simp only [pickBestReady]
+    split
+    · rcases ih c with hEq | hIn
+      · rw [hEq]; exact Or.inr List.mem_cons_self
+      · exact Or.inr (List.mem_cons_of_mem c hIn)
+    · rcases ih best with hEq | hIn
+      · exact Or.inl hEq
+      · exact Or.inr (List.mem_cons_of_mem c hIn)
+
+private theorem pickBestReady_preserves_pred (P : PolyHoleSpec → Bool)
+    (best : PolyHoleSpec) (cs : List PolyHoleSpec)
+    (hBest : P best = true) (hCs : ∀ c ∈ cs, P c = true) :
+    P (pickBestReady best cs) = true := by
+  rcases pickBestReady_mem best cs with hEq | hIn
+  · rw [hEq]; exact hBest
+  · exact hCs _ hIn
+
+/-- Select the highest-priority ready hole in `remaining` (returns `none` iff a dependency cycle
+    exists among non-empty `remaining`). -/
+private def selectNextReady? (remaining : List PolyHoleSpec) : Option PolyHoleSpec :=
+  match remaining.filter (isPolyHoleReady remaining) with
+  | [] => none
+  | first :: rest => some (pickBestReady first rest)
+
+private theorem selectNextReady?_spec (remaining : List PolyHoleSpec) (h : PolyHoleSpec)
+    (hSel : selectNextReady? remaining = some h) :
+    h ∈ remaining ∧ isPolyHoleReady remaining h = true := by
+  unfold selectNextReady? at hSel
+  cases hFilt : remaining.filter (isPolyHoleReady remaining) with
+  | nil => simp [hFilt] at hSel
+  | cons first rest =>
+    simp only [hFilt, Option.some.injEq] at hSel
+    subst hSel
+    have hMemFilt : ∀ x ∈ first :: rest, x ∈ remaining ∧ isPolyHoleReady remaining x = true := by
+      intro x hx
+      rw [← hFilt] at hx
+      exact List.mem_filter.mp hx
+    have hFirst := hMemFilt first List.mem_cons_self
+    have hRest : ∀ c ∈ rest, isPolyHoleReady remaining c = true :=
+      fun c hc => (hMemFilt c (List.mem_cons_of_mem first hc)).2
+    have hMemPicked : pickBestReady first rest ∈ first :: rest := by
+      rcases pickBestReady_mem first rest with hEq | hIn
+      · rw [hEq]; exact List.mem_cons_self
+      · exact List.mem_cons_of_mem first hIn
+    exact ⟨(hMemFilt _ hMemPicked).1,
+      pickBestReady_preserves_pred (isPolyHoleReady remaining) first rest hFirst.2 hRest⟩
+
+/-- Pure well-founded Kahn topological sort over `PolyHoleSpec`s.
+    Terminates strictly on `remaining.length` (zero fuel, zero `partial`, zero `sorry`).
+    Fails closed with `.error .cyclicDependency` when a cycle prevents ordering. -/
+private def sortPolyHolesGo (remaining : List PolyHoleSpec) :
+    Except PolyHoistSkipReason (List PolyHoleSpec) :=
+  if hEmpty : remaining.isEmpty then
+    .ok []
+  else
+    match hSel : selectNextReady? remaining with
+    | none => .error .cyclicDependency
+    | some h =>
+      have hMem : h ∈ remaining := (selectNextReady?_spec remaining h hSel).1
+      have hLt : (remaining.erase h).length < remaining.length := by
+        rw [List.length_erase_of_mem hMem]
+        have hPos : 0 < remaining.length := List.length_pos_of_mem hMem
+        omega
+      match sortPolyHolesGo (remaining.erase h) with
+      | .error e => .error e
+      | .ok tail => .ok (h :: tail)
+termination_by remaining.length
+
+/-- Topologically sort a list of `PolyHoleSpec`s strictly in dependency + kind order
+    (`universeLevel` → `typeParam` → `instanceParam` → `predOrCtor` → `valueParam`).
+    Returns `.error .cyclicDependency` on any dependency cycle. -/
+def sortPolyHoles (holes : List PolyHoleSpec) : Except PolyHoistSkipReason (List PolyHoleSpec) :=
+  sortPolyHolesGo holes
+
+private theorem sortPolyHolesGo_perm (remaining out : List PolyHoleSpec)
+    (h : sortPolyHolesGo remaining = .ok out) :
+    out.Perm remaining := by
+  rw [sortPolyHolesGo] at h
+  split at h
+  · rename_i hEmpty
+    injection h with hOut
+    subst hOut
+    have hNil : remaining = [] := List.isEmpty_iff.mp hEmpty
+    subst hNil
+    exact List.Perm.nil
+  · split at h
+    · cases h
+    · rename_i next hSel
+      have hMem : next ∈ remaining := (selectNextReady?_spec remaining next hSel).1
+      cases hRec : sortPolyHolesGo (remaining.erase next) with
+      | error e => simp [hRec] at h
+      | ok tail =>
+        simp only [hRec, Except.ok.injEq] at h
+        subst h
+        have hPermTail : tail.Perm (remaining.erase next) :=
+          sortPolyHolesGo_perm (remaining.erase next) tail hRec
+        exact (hPermTail.cons next).trans (List.perm_cons_erase hMem).symm
+termination_by remaining.length
+decreasing_by
+  rw [List.length_erase_of_mem hMem]
+  have hPos : 0 < remaining.length := List.length_pos_of_mem hMem
+  omega
+
+/-- Kernel theorem: `sortPolyHoles` preserves the exact multiset of holes (zero dropped or
+    duplicated holes). -/
+theorem sortPolyHoles_perm (holes sorted : List PolyHoleSpec)
+    (hOk : sortPolyHoles holes = .ok sorted) :
+    sorted.Perm holes :=
+  sortPolyHolesGo_perm holes sorted hOk
+
+/-- Predicate stating that every dependency `d ∈ h.deps` which exists somewhere in `ordered`
+    strictly precedes `h` in `ordered`. -/
+def IsTopologicallyOrdered (ordered : List PolyHoleSpec) : Prop :=
+  ∀ (pfx : List PolyHoleSpec) (h : PolyHoleSpec) (sfx : List PolyHoleSpec),
+    ordered = pfx ++ h :: sfx →
+    ∀ depId ∈ h.deps,
+      (∃ x ∈ ordered, x.id = depId) →
+      ∃ x ∈ pfx, x.id = depId
+
+private theorem isPolyHoleReady_no_dep_in (remaining : List PolyHoleSpec) (h : PolyHoleSpec)
+    (hReady : isPolyHoleReady remaining h = true) (depId : PolyHoleId) (hDep : depId ∈ h.deps) :
+    ∀ x ∈ remaining, x.id ≠ depId := by
+  unfold isPolyHoleReady at hReady
+  have hAll := List.all_eq_true.mp hReady depId hDep
+  simp only [Bool.not_eq_true', List.any_eq_false, beq_iff_eq] at hAll
+  intro x hx hEq
+  exact absurd hEq (by simpa using hAll x hx)
+
+private theorem sortPolyHolesGo_deps_before (remaining out : List PolyHoleSpec)
+    (h : sortPolyHolesGo remaining = .ok out) :
+    IsTopologicallyOrdered out := by
+  rw [sortPolyHolesGo] at h
+  split at h
+  · injection h with hOut
+    subst hOut
+    intro pfx hd sfx hEq
+    cases pfx <;> simp at hEq
+  · split at h
+    · cases h
+    · rename_i next hSel
+      have ⟨hMem, hReady⟩ := selectNextReady?_spec remaining next hSel
+      cases hRec : sortPolyHolesGo (remaining.erase next) with
+      | error e => simp [hRec] at h
+      | ok tail =>
+        simp only [hRec, Except.ok.injEq] at h
+        subst h
+        have hPermTail : tail.Perm (remaining.erase next) :=
+          sortPolyHolesGo_perm (remaining.erase next) tail hRec
+        have hTailOrd : IsTopologicallyOrdered tail :=
+          sortPolyHolesGo_deps_before (remaining.erase next) tail hRec
+        intro pfx hd sfx hSplit depId hDep ⟨w, hwMem, hwId⟩
+        cases pfx with
+        | nil =>
+          simp only [List.nil_append, List.cons.injEq] at hSplit
+          rcases hSplit with ⟨rfl, rfl⟩
+          have hwInRem : w ∈ remaining := by
+            rcases List.mem_cons.mp hwMem with rfl | hwTail
+            · exact hMem
+            · exact List.mem_of_mem_erase (hPermTail.subset hwTail)
+          exact absurd hwId (isPolyHoleReady_no_dep_in remaining next hReady depId hDep w hwInRem)
+        | cons p0 pRest =>
+          simp only [List.cons_append, List.cons.injEq] at hSplit
+          rcases hSplit with ⟨rfl, hTailEq⟩
+          by_cases hNextEq : next.id = depId
+          · exact ⟨next, List.mem_cons_self, hNextEq⟩
+          · have hwInTail : w ∈ tail := by
+              rcases List.mem_cons.mp hwMem with rfl | hwT
+              · exact absurd hwId hNextEq
+              · exact hwT
+            obtain ⟨x, hxInPRest, hxId⟩ :=
+              hTailOrd pRest hd sfx hTailEq depId hDep ⟨w, hwInTail, hwId⟩
+            exact ⟨x, List.mem_cons_of_mem next hxInPRest, hxId⟩
+termination_by remaining.length
+decreasing_by
+  rw [List.length_erase_of_mem hMem]
+  have hPos : 0 < remaining.length := List.length_pos_of_mem hMem
+  omega
+
+/-- Kernel theorem: every hole list accepted by `sortPolyHoles` is strictly topologically ordered —
+    no hole ever references a later hole in the emitted telescope. -/
+theorem sortPolyHoles_deps_before (holes sorted : List PolyHoleSpec)
+    (hOk : sortPolyHoles holes = .ok sorted) :
+    IsTopologicallyOrdered sorted :=
+  sortPolyHolesGo_deps_before holes sorted hOk
+
+/-- Corollary: `sortPolyHoles` preserves exact hole count. -/
+theorem sortPolyHoles_length (holes sorted : List PolyHoleSpec)
+    (hOk : sortPolyHoles holes = .ok sorted) :
+    sorted.length = holes.length :=
+  (sortPolyHoles_perm holes sorted hOk).length_eq
+
+/-! ### Section 3: Adapter-Residue Guard & Polymorphic Helper Rendering -/
+
+/-- Reject any synthesized candidate source containing forbidden PUMPKIN Pi adapter residue
+    (`Eq.ndrec`, `suffices hAlias`, `generalize `). -/
+def containsAdapterResidue (src : String) : Bool :=
+  let hasSub (needle : String) : Bool := (src.splitOn needle).length > 1
+  hasSub "Eq.ndrec" || hasSub "Eq.rec " || hasSub "suffices hAlias" || hasSub "generalize "
+
+/-- Render a single term-level `PolyHoleSpec` binder according to its `PolyBinderVis`. -/
+def renderPolyBinder (h : PolyHoleSpec) : NonEmptyText :=
+  let txt :=
+    match h.visibility with
+    | .levelParam  => h.binderName.raw
+    | .implicit    => "{" ++ h.binderName.raw ++ " : " ++ h.typeText.raw ++ "}"
+    | .instanceImp => "[" ++ h.binderName.raw ++ " : " ++ h.typeText.raw ++ "]"
+    | .explicit    => "(" ++ h.binderName.raw ++ " : " ++ h.typeText.raw ++ ")"
+  NonEmptyText.ofOr h.binderName.raw txt h.binderName.valid
+
+/-- Render the universe-level parameter suffix `.{u, v}` when `.universeLevel` holes exist. -/
+def renderLevelSuffix (holes : List PolyHoleSpec) : String :=
+  let levels := holes.filterMap fun h =>
+    match h.kind with
+    | .universeLevel => some h.binderName.raw
+    | _              => none
+  match levels with
+  | [] => ""
+  | ls => ".{" ++ String.intercalate ", " ls ++ "}"
+
+/-- Split topologically sorted holes into `(prefixHoles, suffixValueHoles)`: the longest trailing
+    suffix of `.valueParam` holes is placed after `baseBinders` for idiomatic Lean 4 call sites
+    (e.g. `evalSpine n 10`), while preserving exact topological dependency order across the entire
+    telescope (any `.valueParam` depended on by a later hole remains in `prefixHoles`). -/
+def splitPolyHolesAroundBase (sortedHoles : List PolyHoleSpec) :
+    List PolyHoleSpec × List PolyHoleSpec :=
+  let trailingRev := sortedHoles.reverse.takeWhile (fun h => h.kind == .valueParam)
+  let suffix := trailingRev.reverse
+  let prefixLen := sortedHoles.length - suffix.length
+  (sortedHoles.take prefixLen, suffix)
+
+/-- Render a polymorphic hoisted helper definition and its companion `@[simp]` unfolding lemma
+    using sorted `PolyHoleSpec` holes, base binders, return type, body, and lemma proof text. -/
+def renderPolyHelperAndLemmaWithProof
+    (isPrivate : Bool)
+    (hoistedName : NonEmptyText)
+    (sortedHoles : List PolyHoleSpec)
+    (baseBinders : List NonEmptyText)
+    (baseNames : List NonEmptyText)
+    (retTy : NonEmptyText)
+    (bodyText : NonEmptyText)
+    (proofText : String) :
+    NonEmptyText × NonEmptyText :=
+  let visPrefix := if isPrivate then "private " else ""
+  let lvlSuffix := renderLevelSuffix sortedHoles
+  let termHoles := sortedHoles.filter (fun h => h.kind != .universeLevel)
+  let (prefHoles, suffHoles) := splitPolyHolesAroundBase termHoles
+  let allBinders := prefHoles.map renderPolyBinder ++ baseBinders ++ suffHoles.map renderPolyBinder
+  let explicitNames (hs : List PolyHoleSpec) : List NonEmptyText :=
+    hs.filterMap fun h =>
+      match h.visibility with
+      | .explicit => some h.binderName
+      | _         => none
+  let allAppNames := explicitNames prefHoles ++ baseNames ++ explicitNames suffHoles
+  let bindersStr := String.intercalate " " (allBinders.map (·.raw))
+  let namesStr := String.intercalate " " (allAppNames.map (·.raw))
+  let defSig :=
+    if bindersStr.isEmpty then s!"{visPrefix}def {hoistedName.raw}{lvlSuffix} : {retTy.raw}"
+    else s!"{visPrefix}def {hoistedName.raw}{lvlSuffix} {bindersStr} : {retTy.raw}"
+  let defSrc := s!"{defSig} :=\n  {bodyText.raw}\n"
+  let lhsApp :=
+    if namesStr.isEmpty then hoistedName.raw
+    else s!"{hoistedName.raw} {namesStr}"
+  let lemSig :=
+    if bindersStr.isEmpty then s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix}"
+    else s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix} {bindersStr}"
+  let lemSrc := s!"{lemSig} :\n    {lhsApp} = {bodyText.raw} := {proofText}\n"
+  (NonEmptyText.ofOr "def" defSrc, NonEmptyText.ofOr "@[simp] theorem" lemSrc)
+
+/-- Render resilient candidate `(defText, simpLemmaText?)` variants in strict preference order:
+    `:= rfl` → `:= by unfold <name>; rfl` → `:= by simp [<name>]` → omitted (`none`). -/
+def renderPolyHelperCandidates
+    (isPrivate : Bool)
+    (hoistedName : NonEmptyText)
+    (sortedHoles : List PolyHoleSpec)
+    (baseBinders : List NonEmptyText)
+    (baseNames : List NonEmptyText)
+    (retTy : NonEmptyText)
+    (bodyText : NonEmptyText) :
+    List (NonEmptyText × Option NonEmptyText) :=
+  let (defTxt, rflLem) :=
+    renderPolyHelperAndLemmaWithProof isPrivate hoistedName sortedHoles baseBinders baseNames
+      retTy bodyText "rfl"
+  let (_, unfoldLem) :=
+    renderPolyHelperAndLemmaWithProof isPrivate hoistedName sortedHoles baseBinders baseNames
+      retTy bodyText s!"by unfold {hoistedName.raw}; rfl"
+  let (_, simpLem) :=
+    renderPolyHelperAndLemmaWithProof isPrivate hoistedName sortedHoles baseBinders baseNames
+      retTy bodyText s!"by simp [{hoistedName.raw}]"
+  [(defTxt, some rflLem), (defTxt, some unfoldLem), (defTxt, some simpLem), (defTxt, none)]
+
+/-- Render a clean caller delegation expression applying only explicit term holes + base args
+    (implicit `{α}`, universe `.{u}`, and instance `[inst]` holes are inferred by Lean 4), matching
+    `splitPolyHolesAroundBase` order exactly. -/
+def renderPolyDelegationCall (hoistedName : NonEmptyText)
+    (sortedHoles : List PolyHoleSpec) (memberIdx : Nat) (baseArgs : List NonEmptyText) :
+    NonEmptyText :=
+  let termHoles := sortedHoles.filter (fun h => h.kind != .universeLevel)
+  let (prefHoles, suffHoles) := splitPolyHolesAroundBase termHoles
+  let explicitArgs (hs : List PolyHoleSpec) : List NonEmptyText :=
+    hs.filterMap fun h =>
+      match h.visibility with
+      | .explicit => h.argTexts[memberIdx]?
+      | _         => none
+  renderDelegationCall hoistedName (explicitArgs prefHoles ++ baseArgs ++ explicitArgs suffHoles)
+
+/-! ### Section 4: General Lockstep AST Template Extractor (Zero Proof-Term Decompilation) -/
+
+/-- Raw extracted hole from lockstep source-AST anti-unification, before `MetaM` dependent typing. -/
+structure RawAstHole where
+  paramName : NonEmptyText
+  argTexts  : List NonEmptyText
+  boundVars : List NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
+/-- Result of lockstep source-AST anti-unification across a member cluster (covering return type
+    AND body simultaneously so polymorphic clusters like `DiagnosticText.parse` / `UlexText.parse`
+    share a single hole `α` across return type and constructor!). -/
+structure AstTemplateResult where
+  templateBodyText  : NonEmptyText
+  templateRetTyText : NonEmptyText
+  holes             : List RawAstHole
+  sharedNodes       : FiniteCount
+  deriving Repr, BEq, DecidableEq
+
+/-- Extract the `idx`-th child from every `.node` in `ss` (for lockstep AST anti-unification). -/
+private def extractAstChildSlice (idx : Nat) : List Lean.Syntax → Option (List Lean.Syntax)
+  | [] => some []
+  | .node _ _ args :: tl =>
+    match args[idx]?, extractAstChildSlice idx tl with
+    | some ch, some rest => some (ch :: rest)
+    | _, _               => none
+  | _ :: _ => none
+
+private theorem sizeOf_extractAstChildSlice_le (idx : Nat) :
+    ∀ (ss cs : List Lean.Syntax),
+      extractAstChildSlice idx ss = some cs → sizeOf cs ≤ sizeOf ss
+  | [], cs, h => by
+    simp [extractAstChildSlice] at h; subst h; simp
+  | .node _ _ args :: tl, cs, h => by
+    simp only [extractAstChildSlice] at h
+    cases hGet : args[idx]? with
+    | none => simp [hGet] at h
+    | some ch =>
+      cases hTl : extractAstChildSlice idx tl with
+      | none => simp [hGet, hTl] at h
+      | some rest =>
+        simp only [hGet, hTl, Option.some.injEq] at h
+        subst h
+        have hMem : ch ∈ args := by
+          rcases Array.getElem?_eq_some_iff.mp hGet with ⟨hlt, heq⟩
+          rw [← heq]
+          exact Array.getElem_mem hlt
+        have hcLt : sizeOf ch < sizeOf args := Array.sizeOf_lt_of_mem hMem
+        have hTlLe := sizeOf_extractAstChildSlice_le idx tl rest hTl
+        simp only [List.cons.sizeOf_spec, Syntax.node.sizeOf_spec]
+        omega
+  | .missing :: _, _, h | .atom .. :: _, _, h | .ident .. :: _, _, h => by
+    simp [extractAstChildSlice] at h
+
+private theorem sizeOf_extractAstChildSlice_lt (idx : Nat) (ss cs : List Lean.Syntax)
+    (hne : ss ≠ []) (h : extractAstChildSlice idx ss = some cs) : sizeOf cs < sizeOf ss := by
+  cases ss with
+  | nil => exact absurd rfl hne
+  | cons hd tl =>
+    cases hd with
+    | node _ _ args =>
+      simp only [extractAstChildSlice] at h
+      cases hGet : args[idx]? with
+      | none => simp [hGet] at h
+      | some ch =>
+        cases hTl : extractAstChildSlice idx tl with
+        | none => simp [hGet, hTl] at h
+        | some rest =>
+          simp only [hGet, hTl, Option.some.injEq] at h
+          subst h
+          have hMem : ch ∈ args := by
+            rcases Array.getElem?_eq_some_iff.mp hGet with ⟨hlt, heq⟩
+            rw [← heq]
+            exact Array.getElem_mem hlt
+          have hcLt : sizeOf ch < sizeOf args := Array.sizeOf_lt_of_mem hMem
+          have hTlLe := sizeOf_extractAstChildSlice_le idx tl rest hTl
+          simp only [List.cons.sizeOf_spec, Syntax.node.sizeOf_spec]
+          omega
+    | missing => simp [extractAstChildSlice] at h
+    | atom _ _ => simp [extractAstChildSlice] at h
+    | ident _ _ _ _ => simp [extractAstChildSlice] at h
+
+private def extractAstChildSliceLt (idx : Nat) (ss : List Lean.Syntax) (hne : ss ≠ []) :
+    Option { cs : List Lean.Syntax // sizeOf cs < sizeOf ss } :=
+  match h : extractAstChildSlice idx ss with
+  | none    => none
+  | some cs => some ⟨cs, sizeOf_extractAstChildSlice_lt idx ss cs hne h⟩
+
+private inductive AstSlotPolicy where
+  | expr
+  | exprList
+  | structural
+  | mustMatch
+  deriving Repr, BEq, DecidableEq
+
+/-- Nodes treated as atomic leaves during lockstep AST templating (never split into sub-holes). -/
+private def isAtomicAstNode (k : Lean.SyntaxNodeKind) : Bool :=
+  k == numLitKind || k == strLitKind || k == charLitKind || k == scientificLitKind ||
+  k == interpolatedStrKind || k == interpolatedStrLitKind || k == `termS!_ ||
+  k == ``Lean.Parser.Term.byTactic || k == ``Lean.Parser.Term.hole ||
+  k == ``Lean.Parser.Term.explicit || k == ``Lean.Parser.Term.proj ||
+  k == ``Lean.Parser.Term.quotedName || k == ``Lean.Parser.Term.doubleQuotedName ||
+  k == ``Lean.Parser.Term.typeSpec
+
+/-- Nodes that must never be abstracted directly as a standalone parameter hole (e.g., dot-idents
+    `.ok` / `.error` without expected type, match arm wrappers, let/have/if control blocks,
+    tactic proofs). -/
+private def isNeverAbstractAstNode (k : Lean.SyntaxNodeKind) : Bool :=
+  k == ``Lean.Parser.Term.dotIdent || k == `null ||
+  k == ``Lean.Parser.Term.matchAlts || k == ``Lean.Parser.Term.matchAlt ||
+  k == ``Lean.Parser.Term.matchDiscr || k == ``Lean.Parser.Term.letConfig ||
+  k == ``Lean.Parser.Term.letDecl || k == ``Lean.Parser.Term.letIdDecl ||
+  k == ``Lean.Parser.Term.letPatDecl || k == ``Lean.Parser.Term.letRecDecl ||
+  k == ``Lean.Parser.Term.letId || k == ``Lean.Parser.Term.basicFun ||
+  k == ``Lean.Parser.Term.have || k == ``Lean.Parser.Term.let ||
+  k == `termIfThenElse || k == `termDepIfThenElse ||
+  k == ``Lean.Parser.Term.match || k == ``Lean.Parser.Term.byTactic ||
+  k == ``Lean.Parser.Term.doSeq || k == ``Lean.Parser.Term.doSeqIndent ||
+  k == ``Lean.Parser.Term.doSeqBracketed || k == ``Lean.Parser.Term.doSeqItem ||
+  k == ``Lean.Parser.Term.doExpr || k == ``Lean.Parser.Term.doLet ||
+  k == ``Lean.Parser.Term.doLetRec || k == ``Lean.Parser.Term.doIdDecl ||
+  k == ``Lean.Parser.Term.doPatDecl || k == ``Lean.Parser.Term.doLetArrow ||
+  k == ``Lean.Parser.Term.structInstFields || k == ``Lean.Parser.Term.structInstField ||
+  k == ``Lean.Parser.Term.structInstLVal || k == ``Lean.Parser.Term.structInstFieldDef ||
+  k == ``Lean.Parser.Term.optEllipsis || k == ``Lean.Parser.Term.namedArgument ||
+  k == ``Lean.binderIdent || k == ``Lean.Parser.Term.typeSpec
+
+private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList : Bool) :
+    AstSlotPolicy :=
+  if k == `null then
+    if inExprList then .expr else .structural
+  else if k == ``Lean.Parser.Term.match then
+    if i == 1 || i == 2 then .mustMatch
+    else if i == 3 || i == 5 then .structural
+    else .expr
+  else if k == ``Lean.Parser.Term.matchAlts then .structural
+  else if k == ``Lean.Parser.Term.matchAlt then
+    if i == 1 then .mustMatch
+    else if i == 3 then .expr
+    else .structural
+  else if k == ``Lean.Parser.Term.matchDiscr then
+    if i == 0 then .mustMatch else .expr
+  else if k == `termDepIfThenElse then
+    if i == 1 then .mustMatch else .expr
+  else if k == ``Lean.Parser.Term.let then
+    if i == 1 || i == 2 then .structural else .expr
+  else if k == ``Lean.Parser.Term.letDecl then .structural
+  else if k == ``Lean.Parser.Term.letIdDecl then
+    if i == 0 || i == 1 || i == 2 then .mustMatch else .expr
+  else if k == ``Lean.Parser.Term.letPatDecl then
+    if i == 0 || i == 1 then .mustMatch
+    else if i == 3 then .expr
+    else .mustMatch
+  else if k == ``Lean.Parser.Term.letRecDecl then .mustMatch
+  else if k == ``Lean.Parser.Term.fun then
+    if i == 1 then .structural else .expr
+  else if k == ``Lean.Parser.Term.basicFun then
+    if i + 1 == arity then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.do || k == ``Lean.Parser.Term.doSeq ||
+      k == ``Lean.Parser.Term.doSeqIndent || k == ``Lean.Parser.Term.doSeqBracketed ||
+      k == ``Lean.Parser.Term.doSeqItem || k == ``Lean.Parser.Term.doLet ||
+      k == ``Lean.Parser.Term.doLetRec || k == ``Lean.Parser.Term.doLetArrow then .structural
+  else if k == ``Lean.Parser.Term.doExpr then .expr
+  else if k == ``Lean.Parser.Term.doIdDecl then
+    if i + 1 == arity then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.doPatDecl then
+    if i == 2 then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.structInst then
+    if i == 2 then .structural else if i == 1 || i == 3 || i == 4 then .mustMatch else .expr
+  else if k == ``Lean.Parser.Term.structInstFields || k == ``Lean.Parser.Term.structInstField then
+    if k == ``Lean.Parser.Term.structInstField && i == 0 then .mustMatch else .structural
+  else if k == ``Lean.Parser.Term.structInstFieldDef then
+    if i == 2 then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.namedArgument then
+    if i == 1 then .mustMatch else .expr
+  else if k == ``Lean.Parser.Term.app then
+    if i == 1 then .exprList else .expr
+  else if k == ``Lean.Parser.Term.anonymousCtor || k == `«term[_]» ||
+      k == `«term#[_,]» || k == ``Lean.Parser.Term.tuple ||
+      k == ``Lean.Parser.Term.paren then
+    if i == 1 then .exprList else .expr
+  else if k == ``Lean.Parser.Term.dotIdent then .mustMatch
+  else if k == ``Lean.Parser.Term.have then
+    if i == 1 then .structural else .expr
+  else .expr
+
+/-- Reuse an existing `RawAstHole` when the concrete argument tuple matches verbatim, or allocate
+    a fresh `p{holes.length}` respecting `maxPolyHoleArity` (`6`). -/
+private def internAstHole (texts : List String) (holes : List RawAstHole)
+    (bvars : List NonEmptyText) :
+    Except PolyHoistSkipReason (NonEmptyText × List RawAstHole) :=
+  if texts.any (·.isEmpty) then .error .missingBodyOrSig
+  else
+    let wrapped := texts.map (NonEmptyText.ofOr "0")
+    match holes.find? (fun h => h.argTexts == wrapped) with
+    | some existing => .ok (existing.paramName, holes)
+    | none =>
+      if holes.length ≥ maxPolyHoleArity then .error .arityExceeded
+      else
+        let pName := NonEmptyText.ofOr "p" s!"p{holes.length}"
+        let hole : RawAstHole := { paramName := pName, argTexts := wrapped, boundVars := bvars }
+        .ok (pName, holes ++ [hole])
+
+/-- Apply disjoint byte-range replacements inside `[rootStart, rootEnd)` of `src`, preserving all
+    untouched bytes verbatim (whitespace, indentation, comments, tactics, dot-notation). -/
+private def applyAstByteEdits (src : SourceBytes) (rootStart rootEnd : Nat)
+    (edits : List (Nat × Nat × String)) : String :=
+  let sorted := edits.mergeSort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2.1 ≤ b.2.1)
+  let (acc, cursor) := sorted.foldl (init := ("", rootStart)) fun (out, pos) (s, e, repl) =>
+    if s < pos || e < s || e > rootEnd then (out, pos)
+    else (out ++ sliceSourceUtf8 src pos s ++ repl, e)
+  (acc ++ sliceSourceUtf8 src cursor rootEnd).trimAscii.toString
+
+/-- True iff `texts` contains any locally bound identifier name from `localBvars` (used to enforce
+    Pfenning's pattern restriction when introducing a hole under a binder). -/
+private def collectCapturedLocalNames (stx : Lean.Syntax) (localBvars : List NonEmptyText) :
+    List NonEmptyText :=
+  if localBvars.isEmpty then []
+  else
+    let idents := (collectAllIdentNames stx).map (·.toString)
+    localBvars.filter fun bv => idents.contains bv.raw
+
+/-- Collect binder names introduced directly by `stx` for tracking local scope during AST walking. -/
+private def directBinderNames (stx : Lean.Syntax) : List NonEmptyText :=
+  match stx with
+  | .node _ kind args =>
+    if kind == ``Lean.Parser.Term.letIdDecl then
+      match (args[0]? : Option Lean.Syntax) with
+      | some (.ident _ _ nm _) => [NonEmptyText.ofOr "h" nm.toString]
+      | some (.node _ _ sub) =>
+        match (sub[0]? : Option Lean.Syntax) with
+        | some (.ident _ _ nm _) => [NonEmptyText.ofOr "h" nm.toString]
+        | _ => []
+      | _ => []
+    else if kind == `termDepIfThenElse then
+      match (args[1]? : Option Lean.Syntax) with
+      | some (.ident _ _ nm _) => [NonEmptyText.ofOr "h" nm.toString]
+      | _ => []
+    else []
+  | _ => []
+
+/-- True iff `stx` contains a `by` tactic block (never abstracted as a hole — zero proof-term
+    decompilation). -/
+private def containsByTacticAst (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ k args =>
+    k == ``Lean.Parser.Term.byTactic || args.attach.any fun ⟨a, _⟩ => containsByTacticAst a
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Abstract a differing AST site into a `RawAstHole`, rejecting non-pattern local captures
+    (`.nonPatternHoleApp`), tactic blocks, and arity overflow (`.arityExceeded`). -/
+private def tryAbstractAstHole (src0 : SourceBytes) (first : Lean.Syntax)
+    (texts : List String) (holes : List RawAstHole) (localBvars : List NonEmptyText)
+    (canAbstractHere : Bool) :
+    Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
+  if !canAbstractHere then .error .nonPatternHoleApp
+  else if containsByTacticAst first then .error .nonPatternHoleApp
+  else
+    let okNode :=
+      match first with
+      | .node _ k _ => !isNeverAbstractAstNode k
+      | .ident ..   => true
+      | .missing    => false
+      | .atom ..    => false
+    if !okNode then .error .nonPatternHoleApp
+    else
+      match first.getPos?, first.getTailPos? with
+      | some p, some q =>
+        if p.byteIdx < q.byteIdx && q.byteIdx ≤ src0.raw.size then
+          let captured := collectCapturedLocalNames first localBvars
+          match internAstHole texts holes captured with
+          | .error e => .error e
+          | .ok (pName, hs') =>
+            let repl :=
+              if captured.isEmpty then pName.raw
+              else s!"({pName.raw} {String.intercalate " " (captured.map (·.raw))})"
+            .ok ([(p.byteIdx, q.byteIdx, repl)], hs', 0)
+        else .error .anchorBuildFailed
+      | _, _ => .error .anchorBuildFailed
+
+/-- General lockstep recursive AST anti-unifier over ANY `Lean.Syntax.node kind args`.
+    Tracks locally introduced binder names so any hole referencing a binder inside a `have`/`let`/`if h :`
+    either captures it cleanly (higher-order pattern) or returns `.nonPatternHoleApp`. -/
+private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Syntax)
+    (holes : List RawAstHole) (localBvars : List NonEmptyText)
+    (canAbstractHere : Bool) (inExprList : Bool) :
+    Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
+  match srcs, stxs with
+  | _, [] => .error .insufficientMembers
+  | [], _ => .error .insufficientMembers
+  | src0 :: _, first :: rest =>
+    let texts := (srcs.zip stxs).map fun (s, stx) => syntaxText s stx
+    match texts with
+    | [] => .error .insufficientMembers
+    | t0 :: tRest =>
+      if tRest.all (· == t0) && (t0.isEmpty == false || first.isMissing ||
+          (match first with | .node _ `null args => args.isEmpty | _ => false)) then
+        .ok ([], holes, countCstNodes first)
+      else
+        let atomMatch :=
+          match first with
+          | .atom _ av => rest.all fun | .atom _ v => v == av | _ => false
+          | _          => false
+        if atomMatch then
+          .ok ([], holes, 1)
+        else
+          let childRes : Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
+            match hFirst : first with
+            | .node info k0 a0 =>
+              if isAtomicAstNode k0 then .error .nonPatternHoleApp
+              else
+                let allSameNode :=
+                  rest.all fun
+                    | .node _ k a => k == k0 && a.size == a0.size
+                    | _           => false
+                if !allSameNode then .error .nonPatternHoleApp
+                else
+                  let arity := a0.size
+                  let innerBvars := localBvars ++ directBinderNames first
+                  let folded := (List.range arity).foldl
+                    (init := (Except.ok (([] : List (Nat × Nat × String)), holes, 0) :
+                      Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat))) fun acc i =>
+                      match acc with
+                      | .error e => .error e
+                      | .ok (editsAcc, hs, sharedAcc) =>
+                        match extractAstChildSliceLt i (Syntax.node info k0 a0 :: rest) (by simp) with
+                        | none => .error .nonPatternHoleApp
+                        | some ⟨colStxs, _hColLt⟩ =>
+                          match astSlotPolicy k0 i arity inExprList with
+                          | .mustMatch =>
+                            let colTexts := (srcs.zip colStxs).map fun (s, stx) => syntaxText s stx
+                            match colTexts with
+                            | [] => .error .missingBodyOrSig
+                            | ct0 :: ctRest =>
+                              let colAtoms :=
+                                match colStxs with
+                                | .atom _ av :: _ =>
+                                  colStxs.all fun | .atom _ v => v == av | _ => false
+                                | _ => false
+                              let colEmpty :=
+                                match colStxs with
+                                | .missing :: _ => colStxs.all (·.isMissing)
+                                | .node _ `null as :: _ =>
+                                  as.isEmpty && colStxs.all fun
+                                    | .node _ `null bs => bs.isEmpty
+                                    | _                => false
+                                | _ => false
+                              if colAtoms || colEmpty || (!ct0.isEmpty && ctRest.all (· == ct0)) then
+                                let colSh := match colStxs with | c0 :: _ => countCstNodes c0 | [] => 0
+                                .ok (editsAcc, hs, sharedAcc + colSh)
+                              else .error .nonPatternHoleApp
+                          | .structural =>
+                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars false false with
+                            | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
+                            | .error e          => .error e
+                          | .exprList =>
+                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars false true with
+                            | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
+                            | .error e          => .error e
+                          | .expr =>
+                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars true false with
+                            | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
+                            | .error e          => .error e
+                  match folded with
+                  | .error e           => .error e
+                  | .ok (es, hs', sh)  => .ok (es, hs', sh + 1)
+            | _ => .error .nonPatternHoleApp
+          match childRes with
+          | .ok r    => .ok r
+          | .error _ =>
+            -- Preserve explicit arity errors only if we cannot abstract as a single hole either.
+            tryAbstractAstHole src0 first texts holes localBvars canAbstractHere
+termination_by sizeOf stxs
+decreasing_by
+  all_goals
+    simpa [hFirst] using _hColLt
+
+/-- Extract a unified polymorphic AST template across BOTH member return-type syntaxes AND body
+    syntaxes simultaneously (sharing a single hole `pᵢ` whenever the same type/constructor/value
+    tuple differs in both positions, e.g. `DiagnosticText` in return type AND `DiagnosticText.mk`
+    in body). Returns explicit `PolyHoistSkipReason` on any refusal. -/
+def extractAstTemplateMulti
+    (pairs : List (SourceBytes × Lean.Syntax × Option Lean.Syntax)) :
+    Except PolyHoistSkipReason AstTemplateResult :=
+  match pairs with
+  | [] | [_] => .error .insufficientMembers
+  | (src0, body0, ret0?) :: _ =>
+    let srcs := pairs.map (·.1)
+    let bodies := pairs.map (·.2.1)
+    -- Step 1: anti-unify return types first when every member provides an explicit typeSpec.
+    let retStep : Except PolyHoistSkipReason (String × List RawAstHole × Nat) :=
+      match ret0?, pairs.mapM (·.2.2) with
+      | some r0, some rets =>
+        match r0.getPos?, r0.getTailPos? with
+        | some rp0, some rq0 =>
+          if rp0.byteIdx ≥ rq0.byteIdx || rq0.byteIdx > src0.raw.size then
+            .ok (syntaxText src0 r0, [], 0)
+          else
+            match astAntiUnifyGoMulti srcs rets [] [] true false with
+            | .ok (rEdits, rHoles, rShared) =>
+              .ok (applyAstByteEdits src0 rp0.byteIdx rq0.byteIdx rEdits, rHoles, rShared)
+            | .error e =>
+              -- Return type differed in an un-abstractable way: refuse cleanly.
+              .error e
+        | _, _ => .ok (syntaxText src0 r0, [], 0)
+      | _, _ => .error .missingBodyOrSig
+    match retStep with
+    | .error e => .error e
+    | .ok (tmplRetTy, holesAfterRet, retShared) =>
+      match body0.getPos?, body0.getTailPos? with
+      | some p0, some q0 =>
+        if p0.byteIdx ≥ q0.byteIdx || q0.byteIdx > src0.raw.size then .error .anchorBuildFailed
+        else
+          match astAntiUnifyGoMulti srcs bodies holesAfterRet [] true false with
+          | .error e => .error e
+          | .ok (bEdits, finalHoles, bodyShared) =>
+            let totalShared := retShared + bodyShared
+            if totalShared < 2 then .error .noStrictShrink
+            else
+              let tmplBody := applyAstByteEdits src0 p0.byteIdx q0.byteIdx bEdits
+              if finalHoles.any (fun h => h.paramName.raw == tmplBody.trimAscii.toString) then
+                .error .noStrictShrink
+              else if containsAdapterResidue tmplBody then
+                .error .adapterResidueDetected
+              else
+                match NonEmptyText.parse tmplBody, NonEmptyText.parse tmplRetTy with
+                | .ok bodyNe, .ok retNe =>
+                  .ok {
+                    templateBodyText  := bodyNe
+                    templateRetTyText := retNe
+                    holes             := finalHoles
+                    sharedNodes       := FiniteCount.saturate totalShared
+                  }
+                | _, _ => .error .missingBodyOrSig
+      | _, _ => .error .anchorBuildFailed
+
+/-- Extract the underlying type syntax child from a `declSig`/`optDeclSig`'s `typeSpec`. -/
+def extractTypeSpecSyntax? (sig : Lean.Syntax) : Option Lean.Syntax :=
+  match sigTypeSpec? sig with
+  | some (.node _ `Lean.Parser.Term.typeSpec args) => args[1]?
+  | _ => none
+
+/-- Pure structural AST skeleton key grouping declarations with identical outer shape (allowing
+    identifiers, constructors, and literals to differ) for discovering polymorphic multi-declaration
+    clusters beyond mono-typed `DedupeIR`. -/
+def computeAstSkeletonKey (stx : Lean.Syntax) (maxDepth : Nat := 6) : String :=
+  let rec go (s : Lean.Syntax) (d : Nat) : String :=
+    if d == 0 then "_"
+    else
+      match s with
+      | .missing => "∅"
+      | .atom _ v => v
+      | .ident .. => "I"
+      | .node _ k args =>
+        if isAtomicAstNode k then s!"A({k})"
+        else
+          let kids := args.attach.toList.map fun ⟨a, _⟩ => go a (d - 1)
+          s!"({k.toString}:{String.intercalate "," kids})"
+  go stx maxDepth
+
+/-- Compute deterministic stem name for a polymorphic cluster, delegating directly to the single
+    authoritative `Hoist.resolveHoistName` (zero `_1`/`_2` collision suffixes ever). -/
+def resolvePolyHoistName (memberNames : List String) (skeleton : LggSkeleton)
+    (existingNames : List String) : HoistNamingOutcome :=
+  resolveHoistName memberNames skeleton existingNames
+
+/-- Kernel theorem: `resolvePolyHoistName` never emits a trailing numeric suffix (`_1`, `_2`, ...)
+    and never collides with `existingNames`. -/
+theorem resolvePolyHoistName_no_numeric_suffix_and_fresh
+    (memberNames : List String) (skeleton : LggSkeleton) (existingNames : List String)
+    (ident : NonEmptyText)
+    (h : resolvePolyHoistName memberNames skeleton existingNames = .named ident) :
+    hasTrailingNumericSuffix ident.raw = false ∧
+    collidesWithExisting existingNames ident.raw = false :=
+  resolveHoistName_no_numeric_suffix_and_fresh memberNames skeleton existingNames ident h
+
+/-! ### Section 5: Pure `Expr` Lockstep Diff Collector & Token Replacement -/
+
+/-- Pure local binder captured while descending under `lam`/`forallE`/`letE` in `Expr`. -/
+structure PureLocalDecl where
+  fvarId   : FVarId
+  userName : Name
+  domExpr  : Expr
+  deriving BEq
+
+/-- One disagreeing subterm tuple discovered by pure lockstep `Expr` traversal, paired with the
+    active local binder scope in declaration (ascending de Bruijn) order. -/
+structure PureExprDiff where
+  exprs      : List Expr
+  localScope : List PureLocalDecl
+
+/-- Pure well-founded lockstep `Expr` diff collector (zero `MetaM`, zero `IO`, zero `partial`). -/
+private def collectPureExprDiffsGo (depth : Nat) (nextId : Nat) (scope : List PureLocalDecl)
+    (es : List Expr) (acc : List PureExprDiff) : List PureExprDiff :=
+  match depth with
+  | 0 => acc
+  | depth' + 1 =>
+    match es.map Expr.consumeMData with
+    | [] | [_] => acc
+    | e0 :: rest =>
+      if rest.all (fun e => e == e0) then acc
+      else
+        match e0 with
+        | .app .. =>
+          let args0 := e0.getAppArgs
+          let fn0 := e0.getAppFn
+          let sameShape := rest.all fun e => e.isApp && e.getAppArgs.size == args0.size
+          if sameShape then
+            let fns := fn0 :: rest.map (·.getAppFn)
+            let fnSame :=
+              match fns with
+              | f0 :: fr => fr.all (fun f => f == f0)
+              | []       => true
+            let acc1 := if fnSame then acc else { exprs := fns, localScope := scope } :: acc
+            (List.range args0.size).foldl (init := acc1) fun a idx =>
+              let col := (e0 :: rest).map fun e =>
+                let as := e.getAppArgs
+                if h : idx < as.size then as[idx] else e
+              collectPureExprDiffsGo depth' nextId scope col a
+          else
+            { exprs := e0 :: rest, localScope := scope } :: acc
+        | .lam nm d0 b0 _ =>
+          if rest.all (fun | .lam .. => true | _ => false) then
+            let doms := d0 :: rest.map fun | .lam _ d _ _ => d | x => x
+            let acc1 := collectPureExprDiffsGo depth' nextId scope doms acc
+            let fid : FVarId := ⟨Name.mkNum `_aspPolyFv nextId⟩
+            let fv := Expr.fvar fid
+            let decl : PureLocalDecl := { fvarId := fid, userName := nm, domExpr := d0 }
+            let bodies := b0 :: rest.map fun | .lam _ _ b _ => b | x => x
+            collectPureExprDiffsGo depth' (nextId + 1) (scope ++ [decl]) (bodies.map (·.instantiate1 fv)) acc1
+          else
+            { exprs := e0 :: rest, localScope := scope } :: acc
+        | .forallE nm d0 b0 _ =>
+          if rest.all (fun | .forallE .. => true | _ => false) then
+            let doms := d0 :: rest.map fun | .forallE _ d _ _ => d | x => x
+            let acc1 := collectPureExprDiffsGo depth' nextId scope doms acc
+            let fid : FVarId := ⟨Name.mkNum `_aspPolyFv nextId⟩
+            let fv := Expr.fvar fid
+            let decl : PureLocalDecl := { fvarId := fid, userName := nm, domExpr := d0 }
+            let bodies := b0 :: rest.map fun | .forallE _ _ b _ => b | x => x
+            collectPureExprDiffsGo depth' (nextId + 1) (scope ++ [decl]) (bodies.map (·.instantiate1 fv)) acc1
+          else
+            { exprs := e0 :: rest, localScope := scope } :: acc
+        | .letE nm t0 v0 b0 _ =>
+          if rest.all (fun | .letE .. => true | _ => false) then
+            let tys := t0 :: rest.map fun | .letE _ t _ _ _ => t | x => x
+            let vals := v0 :: rest.map fun | .letE _ _ v _ _ => v | x => x
+            let acc1 := collectPureExprDiffsGo depth' nextId scope tys acc
+            let acc2 := collectPureExprDiffsGo depth' nextId scope vals acc1
+            let fid : FVarId := ⟨Name.mkNum `_aspPolyFv nextId⟩
+            let fv := Expr.fvar fid
+            let decl : PureLocalDecl := { fvarId := fid, userName := nm, domExpr := t0 }
+            let bodies := b0 :: rest.map fun | .letE _ _ _ b _ => b | x => x
+            collectPureExprDiffsGo depth' (nextId + 1) (scope ++ [decl]) (bodies.map (·.instantiate1 fv)) acc2
+          else
+            { exprs := e0 :: rest, localScope := scope } :: acc
+        | _ =>
+          { exprs := e0 :: rest, localScope := scope } :: acc
+termination_by depth
+
+/-- Collect pure lockstep `Expr` diffs across both member declaration types and values. -/
+def collectPureExprDiffs (valList tyList : List Expr) : List PureExprDiff :=
+  let fromTypes := collectPureExprDiffsGo 14 0 [] tyList []
+  let fromVals := collectPureExprDiffsGo 18 100 [] valList fromTypes
+  fromVals.reverse
+
+/-- Whole-identifier token replacement (pure, total, well-founded; zero regex). -/
+def replaceWholeToken (hay needle repl : String) : String :=
+  let isIdentCh (c : Char) : Bool :=
+    c.isAlphanum || c == '_' || c == '.' || c == '\''
+  let nChars := needle.toList
+  let nLen := nChars.length
+  if nLen == 0 then hay
+  else
+    let chars := hay.toList.toArray
+    let total := chars.size
+    let rec scan (i : Nat) (acc : List Char) : List Char :=
+      if i ≥ total then acc.reverse
+      else
+        let prevOk :=
+          if i == 0 then true
+          else
+            match chars[i - 1]? with
+            | some pc => !isIdentCh pc
+            | none    => true
+        let nextOk :=
+          if i + nLen ≥ total then true
+          else
+            match chars[i + nLen]? with
+            | some nc => !isIdentCh nc
+            | none    => true
+        let matchesHere :=
+          prevOk && nextOk && i + nLen ≤ total &&
+          (List.range nLen).all fun k =>
+            match chars[i + k]?, nChars[k]? with
+            | some a, some b => a == b
+            | _, _           => false
+        if matchesHere then
+          if _hPos : nLen > 0 then
+            scan (i + nLen) (repl.toList.reverse ++ acc)
+          else
+            acc.reverse
+        else
+          let ch := match chars[i]? with | some c => c | none => ' '
+          scan (i + 1) (ch :: acc)
+    termination_by total - i
+    String.ofList (scan 0 [])
+
+/-- True iff `cmd.stx` is a computational `def` declaration (never a `theorem`, `axiom`,
+    `structure`, `inductive`, or `instance`). -/
+def isDefCommandSyntax (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ ``Lean.Parser.Command.declaration args =>
+    args.any fun a =>
+      match a with
+      | .node _ k _ => k == ``Lean.Parser.Command.definition
+      | _           => false
+  | _ => false
+
+/-- True iff any command in `cmds` explicitly runs `unfold <decl>` on `declName` (checking
+    full name, last-2 components `Type.method`, and leaf name) so delegating a def body never
+    breaks sibling proof scripts that unfold the body syntax directly. -/
+def isDeclUnfoldedInSource (src : SourceBytes) (cmds : List ParsedCommand) (declName : String) :
+    Bool :=
+  let parts := declName.splitOn "."
+  let leaf := leafIdentOfString declName
+  let lastTwo :=
+    match parts.reverse with
+    | a :: b :: _ => s!"{b}.{a}"
+    | _           => leaf
+  cmds.any fun c =>
+    let txt := syntaxText src c.stx
+    (txt.splitOn s!"unfold {declName}").length > 1 ||
+    (!lastTwo.isEmpty && (txt.splitOn s!"unfold {lastTwo}").length > 1) ||
+    (!leaf.isEmpty && (txt.splitOn s!"unfold {leaf}").length > 1)
+
+end AspergillusV2.Temper.PolyHoist
