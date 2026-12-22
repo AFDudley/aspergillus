@@ -29,7 +29,7 @@ private def lawfulBeqHeads (env : Environment) : Std.HashSet String :=
 /-- Structurally plan datatype-generic `SopBeq` rewrites for flat inductives with ≥ 2 constructors. -/
 def planSopBeqEdits (env : Environment) (codes : List SopInductiveCode) (cmdsWithNs : List (ParsedCommand × Name × Name))
     (protectedNames : Std.HashSet String) (fieldBeqMap : Std.HashMap String String) (isPrivateInst : Bool) : List SopCandidateEdit × List SopLibraryDecl :=
-  let (lawful, defBeq) := (lawfulBeqHeads env, "⟨(· == ·), fun _ _ h => eq_of_beq h, fun _ => beq_self_eq_true _⟩")
+  let (lawful, defBeq) := (lawfulBeqHeads env, "⟨inferInstance, fun _ _ h => eq_of_beq h, fun _ => beq_self_eq_true _⟩")
   let resF (ty : String) : Option String := (fieldBeqMap[ty]?.orElse fun _ => fieldBeqMap[sopLeafName ty]?).orElse fun _ =>
     let ts := ((ty.replace "(" " ").replace ")" " ").splitOn " " |>.filter (!·.isEmpty)
     if !ts.isEmpty && ts.all fun t => t.all Char.isDigit || lawful.contains t then some defBeq else none

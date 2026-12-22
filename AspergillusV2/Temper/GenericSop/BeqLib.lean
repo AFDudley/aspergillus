@@ -10,12 +10,12 @@ def sopBeqLibDecl (isPrivate : Bool) : SopLibraryDecl :=
     if isPrivate then NonEmptyText.ofLiteral "private structure SopBeq (T : Type) where\n"
     else NonEmptyText.ofLiteral "structure SopBeq (T : Type) where\n"
   let body :=
-    "  eqb : T → T → Bool\n  eq_of_eqb : ∀ a b, eqb a b = true → a = b\n  eqb_refl : ∀ a, eqb a a = true\n" ++
+    "  inst : BEq T\n  eq_of_eqb : ∀ a b, inst.beq a b = true → a = b\n  eqb_refl : ∀ a, inst.beq a a = true\n" ++
     s!"{p}inductive SopBeqAll : List (List Type) → Type 1 where\n" ++
     "  | nil : SopBeqAll []\n" ++
     "  | cons : {xs : List Type} → {xss : List (List Type)} → SopNP SopBeq xs → SopBeqAll xss → SopBeqAll (xs :: xss)\n" ++
     s!"{p}def sopNP_beq \{xs : List Type} : SopNP SopBeq xs → SopNP id xs → SopNP id xs → Bool\n" ++
-    "  | .nil, .nil, .nil => true\n  | .cons c cs, .cons a as, .cons b bs => c.eqb a b && sopNP_beq cs as bs\n" ++
+    "  | .nil, .nil, .nil => true\n  | .cons c cs, .cons a as, .cons b bs => c.inst.beq a b && sopNP_beq cs as bs\n" ++
     s!"{p}theorem sopNP_eq_of_beq \{xs : List Type} : (cs : SopNP SopBeq xs) → (a b : SopNP id xs) → sopNP_beq cs a b = true → a = b\n" ++
     "  | .nil, .nil, .nil, _ => rfl\n" ++
     "  | .cons c cs, .cons a as, .cons b bs, h =>\n" ++
