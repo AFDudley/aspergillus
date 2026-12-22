@@ -301,4 +301,28 @@ def parseDottedName (s : String) : Lean.Name :=
       | some n => Lean.Name.num acc n
       | none   => Lean.Name.str acc part
 
+/-- Return `true` iff any constant in `candConsts` introduces a reference to a forbidden
+    escape hatch / total-fallback constant (`TypeDoctrine.isForbiddenEscapeHatch`) not already
+    referenced in `initConsts` (prevents `grind`/`simp_all` proof terms from introducing
+    `Option.getD` or `!` helpers that violate `aspergillus check`). -/
+def candIntroducesForbiddenEscapeHatch
+    (initConsts candConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : Bool :=
+  let origEsc : Std.HashSet Lean.Name :=
+    initConsts.fold (init := {}) fun s _ ci =>
+      (AspergillusV2.KernelEnv.usedConstants ci).foldl (init := s) fun acc c =>
+        if AspergillusV2.TypeDoctrine.isForbiddenEscapeHatch c then acc.insert c else acc
+  candConsts.toList.any fun (_, ci) =>
+    (AspergillusV2.KernelEnv.usedConstants ci).any fun c =>
+      AspergillusV2.TypeDoctrine.isForbiddenEscapeHatch c && !origEsc.contains c
+
+/-- Apply per-command `(origConsts, finalConsts)` replacements from Phase B onto `baseConsts`
+    so dead-private reachability immediately sees private lemmas orphaned by proof shrinking
+    without any extra full-file elaboration. -/
+def applyCmdConstDeltas (baseConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (deltas : List (Std.HashMap Lean.Name Lean.ConstantInfo × Std.HashMap Lean.Name Lean.ConstantInfo)) :
+    Std.HashMap Lean.Name Lean.ConstantInfo :=
+  deltas.foldl (init := baseConsts) fun acc (origCs, finalCs) =>
+    let pruned := origCs.fold (init := acc) fun m nm _ => m.erase nm
+    finalCs.fold (init := pruned) fun m nm ci => m.insert nm ci
+
 end AspergillusV2.Temper.BundleShrinkSupport
