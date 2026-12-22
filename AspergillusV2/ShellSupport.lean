@@ -1502,7 +1502,7 @@ def selectTemperTargetModules (snap : BuildGraphSnapshot) (checkedModules : List
 def maxParallelTemperWorkers : Nat := 4
 
 /-- Deterministic bounded thread pool size for intra-file parallel command probing. -/
-def maxIntraFileProbeThreads : Nat := 4
+def maxIntraFileProbeThreads : Nat := 8
 
 /-- Canonical string key for a normalized import tuple. -/
 private def importTupleKey (k : List (Lean.Name × Bool)) : String :=

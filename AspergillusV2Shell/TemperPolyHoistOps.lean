@@ -401,7 +401,8 @@ private def tryBuildPolyClusterInput
     (existingDecls : List String)
     (clusterId : Nat)
     (skeleton : LggSkeleton)
-    (mRows : List (CloneMember × ParsedCommand × Lean.Syntax × Lean.Syntax × Option Lean.Syntax)) :
+    (mRows : List (CloneMember × ParsedCommand × Lean.Syntax × Lean.Syntax × Option Lean.Syntax))
+    (externallyThmUsedDefs : Std.HashSet Lean.Name := {}) :
     IO (Except PolyHoistDiagnostic HoistClusterInput) := do
   match mRows with
   | [] | [_] =>
@@ -438,6 +439,12 @@ private def tryBuildPolyClusterInput
       | none =>
         return .error (PolyHoistDiagnostic.mkText stemLabel .typeCheckFailed
           s!"could not resolve all members in postEnv: {String.intercalate ", " mNames}")
+    -- Never replace a public `def`'s body with a `private` helper when a downstream theorem
+    -- references it (downstream `unfold`/`split` proofs depend on its unfolded equation structure).
+    if !externallyThmUsedDefs.isEmpty &&
+       memberConsts.any (fun (nm, _) => externallyThmUsedDefs.contains nm) then
+      return .error (PolyHoistDiagnostic.mkText stemLabel .protectedConflict
+        "member definition is referenced by a downstream theorem")
     let sortedHoles ←
       match ← synthesizePolyHolesMeta baseElab.postEnv memberConsts tmpl.holes tmpl.templateRetTyText.raw enclosingNs baseLocalNames moduleName.raw with
       | .error (reason, detail) =>
@@ -580,7 +587,8 @@ def collectPolyHoistCandidates
     (existingDecls : List String)
     (selectedClusters : List HoistSourceCluster)
     (alreadyClaimedNames : List String)
-    (startClusterId : Nat) :
+    (startClusterId : Nat)
+    (externallyThmUsedDefs : Std.HashSet Lean.Name := {}) :
     IO (List HoistClusterInput × List NonEmptyText × Nat × List PolyHoistDiagnostic) := do
   let mut inputs : List HoistClusterInput := []
   let mut collisions : List NonEmptyText := []
@@ -608,7 +616,7 @@ def collectPolyHoistCandidates
       match mRows? with
       | some mRows =>
         match ← tryBuildPolyClusterInput baseEnv moduleName fileName src baseElab cmds
-            protectedRoots effAvailMods usedNames nextId sc.skeleton mRows with
+            protectedRoots effAvailMods usedNames nextId sc.skeleton mRows externallyThmUsedDefs with
         | .ok inp =>
           inputs := inp :: inputs
           nextId := nextId + 1
@@ -636,7 +644,7 @@ def collectPolyHoistCandidates
     let mNames := mRows.map (·.1.declName.raw)
     if !mNames.any (fun nm => claimed.contains nm) then
       match ← tryBuildPolyClusterInput baseEnv moduleName fileName src baseElab cmds
-          protectedRoots effAvailMods usedNames nextId emptySkel mRows with
+          protectedRoots effAvailMods usedNames nextId emptySkel mRows externallyThmUsedDefs with
       | .ok inp =>
         inputs := inp :: inputs
         nextId := nextId + 1

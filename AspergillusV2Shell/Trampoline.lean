@@ -295,6 +295,7 @@ private def recordPostTemperStamps
 
 private def temperSingleFilePass (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
+    (checkedModules : List NonEmptyText)
     (protectedRoots : List ProtectedRoot)
     (protectedClosureNames : List Lean.Name)
     (protectedDefNames : Std.HashSet String)
@@ -318,13 +319,20 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       | .ok e => pure e
       | .error e => return .error s!"preloadEnvWithParsers failed for '{relPath}': {e}"
   let modNe := NonEmptyText.ofOr "<mod>" modName
+  let modConsts := AspergillusV2.Temper.GenericSop.moduleConstsFromEnv preEnv modName
+  let (preBuiltElab, modProtectedRoots) :=
+    AspergillusV2.Temper.BundleShrinkSupport.mkPrebuiltBaselineElab baseEnv preEnv modConsts protectedRoots
+  let extThmUsedDefs :=
+    AspergillusV2.Temper.BundleShrinkSupport.collectExternallyTheoremUsedDefs preEnv modName checkedModules
   let needLocal :=
     AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsLocalPass preEnv modName curSrc protectedRoots
-  -- Pass 1 & 2: skip Local/Hoist completely when the module has zero Local/Hoist candidates.
+  -- Pass 1 & 2: skip Local/Hoist completely when the module has zero Local/Hoist candidates;
+  -- reuse compiled `preEnv` as baseline (zero redundant baseline full-file elaboration or replay).
   let (afterLocalHoist, localHoistRewritten) ←
     if needLocal || runHoist then
       match ← AspergillusV2Shell.TemperLocalHoistOps.applyLocalAndHoistFixpoint
-          baseEnv modNe relPath curSrc protectedRoots [modNe] runHoist with
+          baseEnv modNe relPath curSrc modProtectedRoots [modNe] runHoist
+          (some preBuiltElab) none extThmUsedDefs with
       | .ok (nextSrc, _, _, _, rwNames) => pure (nextSrc, rwNames)
       | .error e => return .error s!"Local/Hoist failed on '{relPath}': {e}"
     else
@@ -335,13 +343,19 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       runAutoBundlePass baseEnv preEnv modName relPath modNe protectedClosureNames glossaryText afterLocalHoist
     else
       pure (afterLocalHoist, [], [])
-  -- Pass 3.5: pure-Lean CstClones contraction (fixtureBuilder private def & tacticBlock private theorem).
+  -- Pass 3.5: pure-Lean CstClones fixture contraction (zero extra full-file elaboration; tactic
+  -- clones reuse Pass 4's already-collected InfoTree goal infos at Pass 4.5 below).
   let protectedNameSet : Std.HashSet String :=
     protectedClosureNames.foldl (fun s n => s.insert n.toString) {}
   let existingModDecls := AspergillusV2.Temper.Hoist.collectModuleDeclNames preEnv modName
+  let cstPreConsts? :=
+    if afterBundle.raw == curSrc.raw then some modConsts else none
   let (afterCst, cstRewritten, cstDiags) ←
     match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass
-        baseEnv relPath afterBundle protectedNameSet existingModDecls with
+        baseEnv relPath afterBundle protectedNameSet existingModDecls
+        AspergillusV2.Dedupe.CstClones.defaultMinTacticCstNodes
+        AspergillusV2.Dedupe.CstClones.defaultMinFixtureCstNodes
+        cstPreConsts? true false none with
     | .ok (nextSrc, cstRep) =>
       let rwSites := cstRep.accepted.flatMap fun p => p.sites.map (·.declName.raw)
       let rejectDiags := cstRep.skipped.filterMap fun
@@ -377,13 +391,36 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
   -- with atomic rollback) + isolated single-command targeted contraction.
   -- Protected theorem proof bodies may shrink (preserving exact types & `afterAxioms ⊆ beforeAxioms`),
   -- while non-theorem `protectedDefNames` are never altered.
-  let (afterShrink, validPostEnv?) ←
-    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPassWithEnv
+  let (afterShrink, validPostEnv?, shrinkConsts, shrinkGoalInfos) ←
+    match ← AspergillusV2Shell.TemperBundleShrinkOps.runShrinkProofPassWithGoalInfos
         baseEnv relPath afterSop 200000 true protectedNameSet rewrittenOrBloated false
-        maxIntraFileProbeThreads declCacheCtx? protectedDefNames with
-    | .ok (rep, pEnv?) => pure (rep.afterSource, pEnv?)
+        maxIntraFileProbeThreads declCacheCtx? protectedDefNames 4 true with
+    | .ok (rep, pEnv?, endConsts, gis) => pure (rep.afterSource, pEnv?, endConsts, gis)
     | .error e => return .error s!"ShrinkProof failed on '{relPath}': {e}"
-  return .ok (afterShrink.raw, baseEnv, validPostEnv?, bundleDiags ++ cstDiags ++ sopDiags)
+  -- Pass 4.5: pure-Lean CstClones tactic contraction reusing Pass 4's InfoTree goal infos (zero
+  -- duplicate full-file elaboration).
+  let (finalSrc, finalPostEnv?, tacticCstDiags) ←
+    match validPostEnv? with
+    | some pEnv =>
+      if shrinkGoalInfos.isEmpty then
+        pure (afterShrink, some pEnv, [])
+      else
+        match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass
+            baseEnv relPath afterShrink protectedNameSet existingModDecls
+            AspergillusV2.Dedupe.CstClones.defaultMinTacticCstNodes
+            AspergillusV2.Dedupe.CstClones.defaultMinFixtureCstNodes
+            (some shrinkConsts) false true (some (pEnv, shrinkConsts, shrinkGoalInfos)) with
+        | .ok (nextSrc, cstRep) =>
+          let rejectDiags := cstRep.skipped.filterMap fun
+            | .elabRejected detail =>
+              some (mkDiag "cst-contract: " s!"'{relPath}': {detail.raw}")
+            | _ => none
+          let nextEnv? := if nextSrc.raw == afterShrink.raw then some pEnv else none
+          pure (nextSrc, nextEnv?, rejectDiags)
+        | .error e =>
+          pure (afterShrink, some pEnv, [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
+    | none => pure (afterShrink, none, [])
+  return .ok (finalSrc.raw, baseEnv, finalPostEnv?, bundleDiags ++ cstDiags ++ sopDiags ++ tacticCstDiags)
 
 private def workerStageDir (buildDir : System.FilePath) : System.FilePath :=
   buildDir / "aspergillus-temper-stage"
@@ -412,6 +449,7 @@ private def runWorkerTemperBatch (repoRoot : System.FilePath) (batch : List Stri
 private def runBatchInProcess
     (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
+    (checkedModules : List NonEmptyText)
     (roots : List ProtectedRoot)
     (protectedClosureNames : List Lean.Name)
     (protectedDefNames : Std.HashSet String)
@@ -458,7 +496,7 @@ private def runBatchInProcess
         match cacheDir?, envDigestMap[modName]? with
         | some dir, some envDig => some (dir, envDig)
         | _, _ => none
-      match ← temperSingleFilePass searchPath preEnv roots protectedClosureNames protectedDefNames
+      match ← temperSingleFilePass searchPath preEnv checkedModules roots protectedClosureNames protectedDefNames
           bloatHotspotNames glossaryText modName relPath imports
           (hoistMods.contains modName) (bundleMods.contains modName)
           preloadedBaseEnv? declCacheCtx? origBytes with
@@ -795,7 +833,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   match batches with
   | [] => pure ()
   | [singleBatch] =>
-    match ← runBatchInProcess curLoaded.searchPath curLoaded.env roots protectedClosureNames
+    match ← runBatchInProcess curLoaded.searchPath curLoaded.env curLoaded.disc.checkedModules roots protectedClosureNames
         protectedDefNames curBloatHotspots glossaryText curMetaMap importKeysMap localDepsMap
         curHoistMods curBundleMods (cacheCtx?.map (·.1)) preEnvDigestMap singleBatch with
     | .error e =>
@@ -836,7 +874,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           else
             pure ()
       loop batchesArr.size
-    let numWorkers := Nat.min (Nat.max maxParallelTemperWorkers 12) batchesArr.size
+    let numWorkers := Nat.min (Nat.max maxParallelTemperWorkers 16) batchesArr.size
     let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
     for _ in List.range numWorkers do
       let task ← IO.asTask (prio := .dedicated) workerLoop

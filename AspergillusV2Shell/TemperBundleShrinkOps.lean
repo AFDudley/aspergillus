@@ -11,6 +11,7 @@ import AspergillusV2.Temper.Naming
 import AspergillusV2.Temper.Bundle
 import AspergillusV2.Temper.ShrinkProof
 import AspergillusV2.Temper.BundleShrinkSupport
+import AspergillusV2.Temper.CstContract
 import AspergillusV2.Temper.CacheKey
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.ContractionOps
@@ -197,14 +198,13 @@ private def checkCmdAxiomsAndReplay (baseEnv : Environment)
     return if introduced.isEmpty then .standardOnly else .nonStandard introduced
 
 /-- Direct `MetaM` subgoal pre-filter executed against the exact `TacticInfo` `(mctxBefore,
-    goalMVarId)` snapshot. Returns `true` iff the candidate tactic closes `goalMVarId` in `MetaM`
-    with zero remaining subgoals (zero `evalTactic`, zero `runParserCategory`, zero
-    `elabCommandTopLevel`). Returns `false` on any failure or heartbeat timeout so failing probes
-    skip full-command `Elab.IO.processCommands`. -/
+    goalMVarId)` snapshot. Returns `(closed, deltaHb)` where `closed = true` iff the candidate
+    tactic closes `goalMVarId` in `MetaM` with zero remaining subgoals, and `deltaHb` is the
+    exact deterministic raw heartbeats consumed (charged against `cmdHbBudget`). -/
 private def probeGoalInMetaM (fileName : String) (env : Environment)
-    (goalCtx : GoalProbeContext) (tac : ShrinkTactic) (origHb hbCap : Nat) : IO Bool := do
+    (goalCtx : GoalProbeContext) (tac : ShrinkTactic) (origHb hbCap : Nat) : IO (Bool × Nat) := do
   if (goalCtx.mctxBefore.findDecl? goalCtx.goalMVarId).isNone then
-    return false
+    return (false, 0)
   let g := goalCtx.goalMVarId
   let hb0 ← IO.getNumHeartbeats
   let rawHbLimit :=
@@ -298,16 +298,19 @@ private def probeGoalInMetaM (fileName : String) (env : Environment)
         return res.failure?.isNone
       catch _ =>
         return false
-  match ← (action.toIO coreCtx coreState {} metaState).toBaseIO with
-  | .ok (closed, _, _) => return closed
-  | .error _ => return false
+  let res ← (action.toIO coreCtx coreState {} metaState).toBaseIO
+  let hb1 ← IO.getNumHeartbeats
+  let deltaHb := hb1 - hb0
+  match res with
+  | .ok (closed, _, _) => return (closed, deltaHb)
+  | .error _ => return (false, deltaHb)
 
 /-- Elaborate a single command slice in-process via `Lean.Elab.IO.processCommands` (zero
     `elabCommandTopLevel`, zero `evalTactic`, zero `runParserCategory`, 100% `check`-clean)
     starting from the live scoped `baseCmdState`. -/
 private def elabSingleCommandWithState (fileName : String) (cmdSrc : SourceBytes)
     (baseCmdState : Elab.Command.State) (maxHeartbeats : Nat)
-    (rejectWarnings : Bool := false) :
+    (rejectWarnings : Bool := false) (extractTactics : Bool := true) :
     IO (Bool × FiniteCount × List TacticSnapshot ×
         Std.HashMap (Nat × Nat) GoalProbeContext × Elab.Command.State) := do
   let some srcStr := String.fromUTF8? cmdSrc.raw
@@ -336,11 +339,15 @@ private def elabSingleCommandWithState (fileName : String) (cmdSrc : SourceBytes
     let hasErr :=
       cmdStateOut.messages.hasErrors ||
       (rejectWarnings && cmdStateOut.messages.toList.any fun m => m.severity == .warning)
-    let (tacticsRaw, probes) := cmdStateOut.infoState.trees.foldl
-      (init := (([] : List TacticSnapshot), ({} : Std.HashMap (Nat × Nat) GoalProbeContext)))
-      fun acc tree =>
-        collectTreeTacticsWithProbes cmdStateOut.env scope.opts cmdSrc.size cmdSrc.valid tree acc
-    return (!hasErr, hbDelta, sortTacticSnapshots tacticsRaw, probes, cmdStateOut)
+    let (tacticsRaw, probes) :=
+      if extractTactics then
+        cmdStateOut.infoState.trees.foldl
+          (init := (([] : List TacticSnapshot), ({} : Std.HashMap (Nat × Nat) GoalProbeContext)))
+          fun acc tree =>
+            collectTreeTacticsWithProbes cmdStateOut.env scope.opts cmdSrc.size cmdSrc.valid tree acc
+      else
+        ([], {})
+    return (!hasErr, hbDelta, if extractTactics then sortTacticSnapshots tacticsRaw else [], probes, cmdStateOut)
 
 private def tryProbeCommandLattice (fileName : String)
     (preCmdState : Elab.Command.State)
@@ -380,15 +387,20 @@ private def tryProbeCommandLattice (fileName : String)
     if !(candCstNodes < curMetrics.cstNodes.val) then
       continue
     -- Direct `MetaM` subgoal pre-filter: reject failing probes in microseconds without
-    -- re-elaborating the entire theorem command via `Elab.IO.processCommands`.
+    -- re-elaborating the entire theorem command via `Elab.IO.processCommands`, charging the
+    -- exact consumed raw heartbeats against `curHbUsed`.
     match goalCtx? with
     | some goalCtx =>
-      let metaOk ← probeGoalInMetaM fileName preCmdState.env goalCtx tac origHb hbCap
+      let (metaOk, metaHb) ← probeGoalInMetaM fileName preCmdState.env goalCtx tac origHb hbCap
+      curHbUsed := curHbUsed + metaHb
       if !metaOk then
         continue
     | none => pure ()
+    -- Since `ShrinkGateHolds` unconditionally rejects candidates > `1.10 × origHb`, cap the
+    -- command re-elaboration right above `1.20 × origHb` (`maxHeartbeats` is in thousands).
+    let cmdElabHbCap := Nat.min hbCap (Nat.max 500 ((origHb * 12) / 10000 + 200))
     let (ok, hbDelta, candTactics, candProbes, candState) ←
-      elabSingleCommandWithState fileName candSrc preCmdState hbCap true
+      elabSingleCommandWithState fileName candSrc preCmdState cmdElabHbCap true
     curHbUsed := curHbUsed + hbDelta.val
     if !ok then
       continue
@@ -610,7 +622,7 @@ private def probeSingleCmdHaveLet (fileName : String)
     | return (cmdSrc, none)
   let hbCap := Nat.min maxHeartbeatsPerProbe (Nat.max 5000 ((origHb * 120) / 100 + 1000))
   let (ok, _, _, _, candState) ←
-    elabSingleCommandWithState fileName batchSrc preCmdState hbCap true
+    elabSingleCommandWithState fileName batchSrc preCmdState hbCap true false
   if !ok then
     return (cmdSrc, none)
   let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
@@ -641,8 +653,11 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
     (cmdIdx : Nat)
     (parserState : Lean.Parser.ModuleParserState) (cmdState : Elab.Command.State)
     (dirtyRev : List DirtyCmdSnapshot) (haveLetRev : List HaveLetCmdSnapshot)
+    (goalInfosRev : List AspergillusV2.Temper.CstContract.TacticGoalProofInfo)
+    (collectGoalInfos : Bool)
     (totalCst totalDag totalHb maxCmdHb : Nat) :
     IO (Elab.Command.State × List DirtyCmdSnapshot × List HaveLetCmdSnapshot ×
+        List AspergillusV2.Temper.CstContract.TacticGoalProofInfo ×
         Nat × Nat × Nat × Nat) := do
   let totalBytes := src.raw.size
   if _hlt : parserState.pos.byteIdx < totalBytes then
@@ -657,7 +672,8 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
     }
     let (cmd, parserState', _) := Lean.Parser.parseCommand inputCtx pmctx parserState {}
     if cmd.getKind == ``Lean.Parser.Command.eoi then
-      return (cmdState, dirtyRev.reverse, haveLetRev.reverse, totalCst, totalDag, totalHb, maxCmdHb)
+      return (cmdState, dirtyRev.reverse, haveLetRev.reverse, goalInfosRev.reverse,
+        totalCst, totalDag, totalHb, maxCmdHb)
     else
       let origCst := countSyntaxNodes cmd
       let isDecl := cmd.getKind == ``Lean.Parser.Command.declaration
@@ -675,13 +691,22 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
       let (ok, origHb, cmdTactics, cmdProbes, nextCmdState) ←
         match cmdBounds? with
         | some (_, _, cmdSrc) =>
-          elabSingleCommandWithState fileName cmdSrc cmdState maxHeartbeatsPerProbe
+          elabSingleCommandWithState fileName cmdSrc cmdState maxHeartbeatsPerProbe false isDecl
         | none =>
           let p0 := parserState.pos.byteIdx
           let p1 := Nat.min parserState'.pos.byteIdx src.raw.size
           match SourceBytes.parse (src.raw.extract p0 p1) with
-          | .ok cs   => elabSingleCommandWithState fileName cs cmdState maxHeartbeatsPerProbe
+          | .ok cs   => elabSingleCommandWithState fileName cs cmdState maxHeartbeatsPerProbe false false
           | .error _ => pure (false, FiniteCount.zero, [], {}, cmdState)
+      let nextGoalInfos :=
+        if collectGoalInfos && ok && isDecl then
+          match cmdBounds? with
+          | some (lineStart, _, _) =>
+            let cmdInfos := AspergillusV2.Temper.CstContract.collectShiftedTacticGoalProofInfos
+              lineStart nextCmdState.infoState.trees.toList
+            cmdInfos ++ goalInfosRev
+          | none => goalInfosRev
+        else goalInfosRev
       let (nextDirty, nextHaveLet, bDag) ←
         if !ok || !isDecl then
           pure (dirtyRev, haveLetRev, 0)
@@ -766,13 +791,14 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
       if _hprog : parserState.pos.byteIdx < parserState'.pos.byteIdx then
         collectBaselineCommands fileName inputCtx src maxHeartbeatsPerProbe minSpanLines runPostContraction
           protectedNames protectedDefNames rewrittenOrBloatedNames (cmdIdx + 1) parserState' nextCmdState
-          nextDirty nextHaveLet (totalCst + origCst) (totalDag + bDag)
+          nextDirty nextHaveLet nextGoalInfos collectGoalInfos (totalCst + origCst) (totalDag + bDag)
           (totalHb + origHb.val) (Nat.max maxCmdHb origHb.val)
       else
-        return (nextCmdState, nextDirty.reverse, nextHaveLet.reverse,
+        return (nextCmdState, nextDirty.reverse, nextHaveLet.reverse, nextGoalInfos.reverse,
           totalCst + origCst, totalDag + bDag, totalHb + origHb.val, Nat.max maxCmdHb origHb.val)
   else
-    return (cmdState, dirtyRev.reverse, haveLetRev.reverse, totalCst, totalDag, totalHb, maxCmdHb)
+    return (cmdState, dirtyRev.reverse, haveLetRev.reverse, goalInfosRev.reverse,
+      totalCst, totalDag, totalHb, maxCmdHb)
 termination_by src.raw.size - parserState.pos.byteIdx
 decreasing_by omega
 
@@ -915,7 +941,7 @@ private def mapBoundedParallel {α β : Type} (maxThreads : Nat) (items : Array 
     followed by zero-redundant-oracle dead-private batch contraction and isolated single-command
     orphaned `have`/`let` cleanup. Returns `(report, validPostEnv?)` where `validPostEnv?` is
     `some env` iff `env` is guaranteed to match `report.afterSource` byte-for-byte. -/
-def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src : SourceBytes)
+def runShrinkProofPassWithGoalInfos (baseEnv : Environment) (fileName : String) (src : SourceBytes)
     (maxHeartbeatsPerProbe : Nat := 200000)
     (runPostContraction : Bool := true)
     (protectedNames : Std.HashSet String := {})
@@ -924,8 +950,11 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
     (maxIntraFileThreads : Nat := maxIntraFileProbeThreads)
     (declCacheCtx? : Option (System.FilePath × ContentDigest) := none)
     (protectedDefNames : Std.HashSet String := {})
-    (minSpanLines : Nat := 4) :
-    IO (Except String (ShrinkPassReport × Option Environment)) := do
+    (minSpanLines : Nat := 4)
+    (collectGoalInfos : Bool := true) :
+    IO (Except String (ShrinkPassReport × Option Environment ×
+        Std.HashMap Lean.Name Lean.ConstantInfo ×
+        List AspergillusV2.Temper.CstContract.TacticGoalProofInfo)) := do
   let some srcStr := String.fromUTF8? src.raw
     | return .error s!"file '{fileName}' is not valid UTF-8"
   let inputCtx := Lean.Parser.mkInputContext srcStr fileName
@@ -936,9 +965,9 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
   if hdrMsgs.hasErrors then
     return .error s!"header parse error in '{fileName}'"
   let initCmdState := Elab.Command.mkState baseEnv {} ({} : Lean.Options)
-  let (endState, dirtyCmds, haveLetOnlyCmds, bCst, bDag, bHb, maxCmdHb) ←
+  let (endState, dirtyCmds, haveLetOnlyCmds, baselineGoalInfos, bCst, bDag, bHb, maxCmdHb) ←
     collectBaselineCommands fileName inputCtx src maxHeartbeatsPerProbe minSpanLines runPostContraction
-      protectedNames protectedDefNames rewrittenOrBloatedNames 0 initParserSt initCmdState [] [] 0 0 0 0
+      protectedNames protectedDefNames rewrittenOrBloatedNames 0 initParserSt initCmdState [] [] [] collectGoalInfos 0 0 0 0
   -- Phase B: probe dirty commands concurrently across bounded `IO.asTask` pool.
   let emptyOutcome : CmdProbeOutcome := {
     cmdIdx := 0, patch? := none, declIdent? := none, accepted := [], rejected := [],
@@ -1072,6 +1101,7 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
             | .error e =>
               return .error s!"post-shrink targeted contraction failed on '{fileName}': {e}"
   let contractionSaved := haveLetSaved + deadPrivSaved
+  let endConsts := collectMap2Delta baseEnv.constants.map₂ endState.env.constants.map₂
   -- Short-circuit when nothing changed after baseline: zero extra elaborations, exact `endState.env` valid!
   if finalSrc.raw == src.raw then
     return .ok ({
@@ -1082,7 +1112,7 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
       beforeSource     := src
       afterSource      := finalSrc
       contractionBytes := ByteOffset.ofProof (Nat.min contractionSaved maxFileBytes) (Nat.min_le_right _ _)
-    }, some endState.env)
+    }, some endState.env, endConsts, baselineGoalInfos)
   let (finalMetrics, validPostEnv?) ←
     if finalSrc.raw == curSrc.raw then
       pure (shrinkMetrics, none)
@@ -1117,7 +1147,24 @@ def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src :
     beforeSource     := src
     afterSource      := finalSrc
     contractionBytes := ByteOffset.ofProof (Nat.min contractionSaved maxFileBytes) (Nat.min_le_right _ _)
-  }, validPostEnv?)
+  }, validPostEnv?, endConsts, [])
+
+def runShrinkProofPassWithEnv (baseEnv : Environment) (fileName : String) (src : SourceBytes)
+    (maxHeartbeatsPerProbe : Nat := 200000)
+    (runPostContraction : Bool := true)
+    (protectedNames : Std.HashSet String := {})
+    (rewrittenOrBloatedNames : Std.HashSet String := {})
+    (verifyDeadPrivatesWithElab : Bool := true)
+    (maxIntraFileThreads : Nat := maxIntraFileProbeThreads)
+    (declCacheCtx? : Option (System.FilePath × ContentDigest) := none)
+    (protectedDefNames : Std.HashSet String := {})
+    (minSpanLines : Nat := 4) :
+    IO (Except String (ShrinkPassReport × Option Environment)) := do
+  match ← runShrinkProofPassWithGoalInfos baseEnv fileName src maxHeartbeatsPerProbe
+      runPostContraction protectedNames rewrittenOrBloatedNames verifyDeadPrivatesWithElab
+      maxIntraFileThreads declCacheCtx? protectedDefNames minSpanLines false with
+  | .ok (rep, env?, _, _) => return .ok (rep, env?)
+  | .error e              => return .error e
 
 /-- Run the deterministic two-phase `GoalProofClass`-driven proof shrinking pass
     followed by targeted dead-private batch deletion and single-command orphaned `have`/`let`

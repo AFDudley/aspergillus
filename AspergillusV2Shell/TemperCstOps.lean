@@ -201,7 +201,11 @@ private def validateCandidateSource (baseEnv : Environment) (fileName : String)
 def applyCstCloneContractionPass (baseEnv : Lean.Environment) (fileName : String)
     (src : SourceBytes) (protectedNames : Std.HashSet String) (existingNames : List String)
     (minTacticNodes : Nat := defaultMinTacticCstNodes)
-    (minFixtureNodes : Nat := defaultMinFixtureCstNodes) :
+    (minFixtureNodes : Nat := defaultMinFixtureCstNodes)
+    (preConsts? : Option (Std.HashMap Name ConstantInfo) := none)
+    (runFixtureClones : Bool := true)
+    (runTacticClones : Bool := true)
+    (preGoalInfos? : Option (Environment × Std.HashMap Name ConstantInfo × List TacticGoalProofInfo) := none) :
     IO (Except String (SourceBytes × CstContractReport)) := do
   let targetFile := NonEmptyText.ofOr "<file>" fileName
   let fp := System.FilePath.mk fileName
@@ -210,8 +214,12 @@ def applyCstCloneContractionPass (baseEnv : Lean.Environment) (fileName : String
     | .ok es => pure es
     | .error e => return .error e
   let cloneRep := analyzeCstClones 1 entries
-  let allGroups := cloneRep.fixtureClones ++ cloneRep.tacticClones
-  if allGroups.isEmpty then
+  let activeFixtures := if runFixtureClones then cloneRep.fixtureClones else []
+  let eligibleTactics :=
+    if runTacticClones then
+      cloneRep.tacticClones.filter (isEligibleTacticCloneGroup targetFile protectedNames)
+    else []
+  if activeFixtures.isEmpty && eligibleTactics.isEmpty then
     return .ok (src, mkCstContractReport [] [] 0 0 src.size src.size)
   let cmds ←
     match ← parseCommandsWithSpans baseEnv fileName src with
@@ -219,23 +227,37 @@ def applyCstCloneContractionPass (baseEnv : Lean.Environment) (fileName : String
     | .error e => return .error e
   let cmdsWithNs := collectCommandsWithNamespace cmds
   let totalBeforeCst := cmds.foldl (fun acc c => acc + countCstNodes c.stx) 0
-  let (baseElab, goalInfos) ←
-    match ← elaborateBaselineWithGoalInfos baseEnv fileName src 200000 with
-    | .ok r => pure r
-    | .error e => return .error e
-  if !baseElab.isAccepted then
-    let errs := String.intercalate "; " (baseElab.errors.map (·.raw))
-    return .error s!"baseline elaboration failed on '{fileName}': {errs}"
+  let eligibleTactics :=
+    match preConsts? with
+    | some cs => eligibleTactics.filter (tacticGroupGoalsMayMatchInConsts cmdsWithNs cs)
+    | none    => eligibleTactics
   let mut candidates : List CstContractCandidate := []
   let mut skipped : List CstContractSkippedReason := []
-  for g in cloneRep.fixtureClones do
+  for g in activeFixtures do
     match buildFixtureCandidate src cmdsWithNs g with
     | .ok cand => candidates := cand :: candidates
     | .error reason => skipped := reason :: skipped
-  for g in cloneRep.tacticClones do
-    match ← buildTacticCandidateFromInfos baseElab.postEnv src cmdsWithNs goalInfos g with
-    | .ok cand => candidates := cand :: candidates
-    | .error reason => skipped := reason :: skipped
+  -- Reuse already-elaborated InfoTree goal infos from `ShrinkProof` when supplied (zero duplicate
+  -- full-file elaboration); otherwise elaborate baseline ONLY if eligible tactic clones exist.
+  let mut baseConsts? : Option (Std.HashMap Name ConstantInfo) := preConsts?
+  if !eligibleTactics.isEmpty then
+    let (goalEnv, goalConsts, goalInfos) ←
+      match preGoalInfos? with
+      | some triple => pure triple
+      | none =>
+        let (baseElab, gis) ←
+          match ← elaborateBaselineWithGoalInfos baseEnv fileName src 200000 with
+          | .ok r => pure r
+          | .error e => return .error e
+        if !baseElab.isAccepted then
+          let errs := String.intercalate "; " (baseElab.errors.map (·.raw))
+          return .error s!"baseline elaboration failed on '{fileName}': {errs}"
+        pure (baseElab.postEnv, baseElab.newConstants, gis)
+    baseConsts? := some goalConsts
+    for g in eligibleTactics do
+      match ← buildTacticCandidateFromInfos goalEnv src cmdsWithNs goalInfos g with
+      | .ok cand => candidates := cand :: candidates
+      | .error reason => skipped := reason :: skipped
   let fileDeclNames := cmdsWithNs.map (fun (_, _, fullNm) => fullNm.toString)
   let allExisting := existingNames ++ fileDeclNames
   let protList := protectedNames.toList
@@ -244,6 +266,15 @@ def applyCstCloneContractionPass (baseEnv : Lean.Environment) (fileName : String
   skipped := skipped.reverse ++ selSkips
   if selected.isEmpty then
     return .ok (src, mkCstContractReport [] skipped totalBeforeCst totalBeforeCst src.size src.size)
+  let baseConsts ←
+    match baseConsts? with
+    | some cs => pure cs
+    | none =>
+      let elabRes ← elaborateCandidate baseEnv fileName src {} 200000 false
+      if !elabRes.isAccepted then
+        let errs := String.intercalate "; " (elabRes.errors.map (·.raw))
+        return .error s!"baseline elaboration failed on '{fileName}': {errs}"
+      pure elabRes.newConstants
   -- Constructive single-shot batch validation first (1 full-file elaboration instead of 2N+1).
   let tryCstBatch (plans : List CstClonePlan) : IO (Except NonEmptyText SourceBytes) := do
     match buildPatchesForPlans plans with
@@ -252,7 +283,7 @@ def applyCstCloneContractionPass (baseEnv : Lean.Environment) (fileName : String
       match applyDisjointPatchesSourceChecked src dp with
       | .error err => return .error (NonEmptyText.ofOr "splice error" err)
       | .ok batchSrc =>
-        match ← validateCandidateSource baseEnv fileName batchSrc baseElab.newConstants protectedNames with
+        match ← validateCandidateSource baseEnv fileName batchSrc baseConsts protectedNames with
         | .ok _ => return .ok batchSrc
         | .error e => return .error e
   let (finalSrc, finalSkipped, finalAccepted) ←

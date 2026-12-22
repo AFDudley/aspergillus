@@ -737,6 +737,18 @@ def collectTacticGoalProofInfos (trees : List Lean.Elab.InfoTree) :
     List TacticGoalProofInfo :=
   trees.foldl (init := []) fun acc t => collectTacticGoalTree t acc
 
+/-- Extract `TacticGoalProofInfo` records from a command-local `InfoTree` list and shift each
+    byte span by `delta` (`lineStart`) into full-file byte coordinates. -/
+def collectShiftedTacticGoalProofInfos (delta : Nat) (trees : List Lean.Elab.InfoTree) :
+    List TacticGoalProofInfo :=
+  (collectTacticGoalProofInfos trees).filterMap fun i =>
+    let s := i.span.startByte.val + delta
+    let e := i.span.endByte.val + delta
+    if h : s ≤ e ∧ e ≤ maxFileBytes then
+      have hs : s ≤ maxFileBytes := Nat.le_trans h.1 h.2
+      some { i with span := ByteSpan.ofProof (ByteOffset.ofProof s hs) (ByteOffset.ofProof e h.2) h.1 }
+    else none
+
 /-- Find the outermost closed single-goal `TacticGoalProofInfo` matching `[startByte, endByte)`. -/
 def findTacticGoalInfo? (infos : List TacticGoalProofInfo) (startByte endByte : Nat) :
     Option TacticGoalProofInfo :=
@@ -818,6 +830,86 @@ def verifyProtectedAndPublicTypesPreserved
       | some afterCi =>
         if beforeCi.type.eqv afterCi.type then none
         else some s!"type changed for preserved declaration '{uStr}'"
+
+/-- Zero-elaboration necessary condition for an intra-module `tacticBlock` `CstCloneGroup` to
+    possibly produce a strictly byte-shrinking `sharedTacticLemma` (`private theorem <name> :
+    <goal> := by ...` adds > 30 bytes of header + call-site overhead). -/
+def isEligibleTacticCloneGroup (targetFile : NonEmptyText)
+    (protectedNames : Std.HashSet String) (g : CstCloneGroup) : Bool :=
+  isSingleModuleGroup targetFile g &&
+  2 ≤ g.sites.length &&
+  !(g.sites.any fun s =>
+    let leaf := leafIdentOfString s.declName.raw
+    protectedNames.contains s.declName.raw || protectedNames.contains leaf) &&
+  (let minLen := g.sites.foldl (init := 1000000) fun acc s =>
+    Nat.min acc (s.endByte.val - s.startByte.val)
+   (g.sites.length - 1) * minLen > 30)
+
+/-- Strip leading `forallE` binders to inspect a declaration's goal conclusion. -/
+private def stripLeadingForalls : Expr → Expr
+  | .forallE _ _ body _ => stripLeadingForalls body
+  | .mdata _ e          => stripLeadingForalls e
+  | e                   => e
+
+/-- Normalize bound-variable indices to `0` and strip `mdata` so two alpha-equivalent closed
+    forall types necessarily have identical conclusion skeletons (`Expr.eqv`). -/
+private def goalConclusionSkeleton : Expr → Expr
+  | .bvar _            => .bvar 0
+  | .fvar _            => .bvar 0
+  | .mvar _            => .bvar 0
+  | .sort u            => .sort u
+  | .const nm _        => .const nm []
+  | .lit l             => .lit l
+  | .mdata _ e         => goalConclusionSkeleton e
+  | .proj nm idx e     => .proj nm idx (goalConclusionSkeleton e)
+  | .app fn arg        => .app (goalConclusionSkeleton fn) (goalConclusionSkeleton arg)
+  | .lam n d b bi      => .lam n (goalConclusionSkeleton d) (goalConclusionSkeleton b) bi
+  | .forallE n d b bi  => .forallE n (goalConclusionSkeleton d) (goalConclusionSkeleton b) bi
+  | .letE _ _ _ b _    => goalConclusionSkeleton b
+
+/-- Zero-elaboration necessary condition on `tacticBlock` clone sites against `cmdsWithNs` and
+    compiled module constants `preConsts`:
+    1. All sites must belong to commands in the same enclosing namespace (required by
+       `buildTacticCandidate`).
+    2. Whenever every site spans the entire `by ...` RHS of a compiled declaration in `preConsts`,
+       their `stripLeadingForalls` goal conclusions MUST have matching `goalConclusionSkeleton`s
+       (otherwise `closed.eqv closed0` in `buildTacticCandidateFromInfos` is mathematically
+       impossible). Nested sub-proof tactic blocks always pass conservatively. -/
+def tacticGroupGoalsMayMatchInConsts
+    (cmdsWithNs : List (ParsedCommand × Name × Name))
+    (preConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (g : CstCloneGroup) : Bool :=
+  match g.sites.mapM (findOwningCommand? cmdsWithNs) with
+  | none => false
+  | some owners =>
+    if !allSameNamespace (owners.map (·.2.1)) then false
+    else
+      -- Index `preConsts` by both raw kernel name and `userName` so `private theorem`s
+      -- (`_private.<mod>.0.<fullNm>`) resolve in O(1) without falling back to full-file elab.
+      let byUser : Std.HashMap Lean.Name Lean.ConstantInfo :=
+        preConsts.fold (init := preConsts) fun acc nm ci =>
+          let u := AspergillusV2.KernelEnv.userName nm
+          if acc.contains u then acc else acc.insert u ci
+      let fullRhsSkels? : Option (List Expr) :=
+        (g.sites.zip owners).mapM fun (site, (cmd, _, fullNm)) =>
+          match commandSigAndVal? cmd.stx with
+          | none => none
+          | some (_, val) =>
+            match declValSimpleRhs? val with
+            | none => none
+            | some rhs =>
+              match rhs.getPos?, rhs.getTailPos? with
+              | some p, some q =>
+                if p.byteIdx == site.startByte.val && q.byteIdx == site.endByte.val then
+                  match byUser[fullNm]? with
+                  | some ci => some (goalConclusionSkeleton (stripLeadingForalls ci.type))
+                  | none    => none
+                else none
+              | _, _ => none
+      match fullRhsSkels? with
+      | none => true
+      | some [] | some [_] => true
+      | some (s0 :: rest) => rest.all (·.eqv s0)
 
 /-! ### Section 7: Kernel Theorems (Non-Trivial, Standard Axioms Only) -/
 

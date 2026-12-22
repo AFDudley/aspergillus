@@ -310,7 +310,15 @@ private def tryBuildHoistClusterInput
     (beforeDag beforeCst : Nat) :
     IO (Except String HoistClusterInput) := do
   let mNames := members.map (·.declName.raw)
-  let cands := renderHoistedHelperCandidates true previewName paramBinders paramNames retTyNe bodyNe
+  let allCands := renderHoistedHelperCandidates true previewName paramBinders paramNames retTyNe bodyNe
+  -- Try at most the preferred `@[simp]` form and the `.omitted` fallback (never 4× full-file elabs).
+  let cands :=
+    match allCands with
+    | first :: rest =>
+      match rest.reverse.head? with
+      | some last => [first, last]
+      | none      => [first]
+    | [] => []
   let trialHbCap := Nat.min 200000 (Nat.max 5000 ((baseElab.heartbeats.val * 150) / 100 + 5000))
   let mut lastErr := s!"no hoist candidates produced for '{previewName.raw}'"
   for (defTxt, simpOpt) in cands do
@@ -379,7 +387,8 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
     (src : SourceBytes) (protectedRoots : List ProtectedRoot)
     (availableMods : List NonEmptyText := []) (extraExistingNames : List String := [])
     (preElab? : Option ElabCandidateResult := none)
-    (preCmds? : Option (List ParsedCommand) := none) :
+    (preCmds? : Option (List ParsedCommand) := none)
+    (externallyThmUsedDefs : Std.HashSet Lean.Name := {}) :
     IO (Except String (SourceBytes × HoistSelectionReport × ElabCandidateResult)) := do
   let baseElab ←
     match preElab? with
@@ -415,7 +424,7 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
   -- over BOTH Channel A `HoistSourceCluster`s AND polymorphic multi-declaration clusters.
   let (polyInputs, polyCollisions, polyNoStem, polyDiags) ←
     collectPolyHoistCandidates baseEnv moduleName fileName src baseElab cmds
-      protectedRoots effAvailMods existingDecls selectedClusters [] 0
+      protectedRoots effAvailMods existingDecls selectedClusters [] 0 externallyThmUsedDefs
   let mut clusterInputs : List HoistClusterInput := polyInputs.reverse
   let mut earlyCollisions : List NonEmptyText := polyCollisions.reverse
   let mut earlyNoStem : Nat := polyNoStem
@@ -627,7 +636,8 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
     (availableMods : List NonEmptyText := [])
     (runHoist : Bool := true)
     (preElab? : Option ElabCandidateResult := none)
-    (preCmds? : Option (List ParsedCommand) := none) :
+    (preCmds? : Option (List ParsedCommand) := none)
+    (externallyThmUsedDefs : Std.HashSet Lean.Name := {}) :
     IO (Except String (SourceBytes × FiniteCount × ElabCandidateResult × List ParsedCommand × Std.HashSet String)) := do
   let mut cur := src
   let mut curElab ←
@@ -678,7 +688,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
           rewrittenNames := rewrittenNames.insert c.declName.toString
     | .error e => return .error s!"scalar if-chain lowering failed on '{fileName}': {e}"
     if runHoist then
-      match ← applyHoistPass baseEnv moduleName fileName cur protectedRoots availableMods [] (some curElab) (some curCmds) with
+      match ← applyHoistPass baseEnv moduleName fileName cur protectedRoots availableMods [] (some curElab) (some curCmds) externallyThmUsedDefs with
       | .ok (next, rep, elabRes) =>
         if next != cur then
           cur := next; curElab := elabRes; curCmds ← reparse cur curCmds

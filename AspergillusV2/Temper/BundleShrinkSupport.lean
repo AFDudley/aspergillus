@@ -306,9 +306,9 @@ def filterMultiLineGoalSpans (src : SourceBytes) (minSpanLines : Nat)
       countNewlinesInSpan src s.span.startByte.val s.span.endByte.val ≥ minNewlines
 
 /-- Deterministic cumulative raw-heartbeat budget (`IO.getNumHeartbeats` units) for
-    single-command proof shrinking. -/
+    single-command proof shrinking (covers BOTH `MetaM` pre-filter and full-command probes). -/
 def computeCmdHbBudget (origHb : Nat) : Nat :=
-  Nat.max 400000 (origHb * 4)
+  Nat.max 4000000 (origHb * 8)
 
 def spansOverlap (a b : AspergillusV2.Contraction.SpanEdit) : Bool :=
   !(a.anchor.span.endByte.val ≤ b.anchor.span.startByte.val ||
@@ -386,5 +386,46 @@ def planLptSharedBaseBatches
     let sb := b.foldl (fun acc m => acc + modSize m) 0
     sb ≤ sa
   (largeMods.map fun m => [m]) ++ sortedSmall
+
+/-- Construct a zero-elaboration baseline `ElabCandidateResult` directly from an already-compiled
+    repository `preEnv` and the target module's constants, along with the subset of
+    `protectedRoots` visible in `baseEnv ∪ modConsts` (so `Certificate.verifyProtectedClosure`
+    matches single-module elaboration identically without re-elaborating or replaying `src`). -/
+def mkPrebuiltBaselineElab (baseEnv preEnv : Environment)
+    (modConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (protectedRoots : List ProtectedRoot) : ElabCandidateResult × List ProtectedRoot :=
+  let preElab : ElabCandidateResult := {
+    status            := .accepted
+    errors            := []
+    warnings          := []
+    heartbeats        := FiniteCount.saturate 200000
+    tactics           := []
+    newConstants      := modConsts
+    nonStandardAxioms := []
+    replay            := .clean
+    postEnv           := preEnv
+  }
+  let modProtRoots := protectedRoots.filter fun r =>
+    (baseEnv.find? r.name).isSome || modConsts.contains r.name
+  (preElab, modProtRoots)
+
+/-- Collect every constant referenced by any theorem (`.thmInfo`) in any checked module OTHER than
+    `modName`. Downstream theorems may `unfold`/`split` a public `def`'s equation-compiler body,
+    so `PolyHoist` refuses to delegate those public `def`s to a `private` helper by construction. -/
+def collectExternallyTheoremUsedDefs (env : Environment) (modName : String)
+    (checkedModules : List NonEmptyText) : Std.HashSet Lean.Name :=
+  let otherMods : Std.HashSet String :=
+    checkedModules.foldl (init := {}) fun s m =>
+      if m.raw == modName then s else s.insert m.raw
+  env.header.moduleNames.zipIdx.foldl (init := {}) fun acc (mn, idx) =>
+    if !otherMods.contains mn.toString then acc
+    else if h : idx < env.header.moduleData.size then
+      let md := env.header.moduleData[idx]
+      md.constants.foldl (init := acc) fun acc' ci =>
+        match ci with
+        | .thmInfo _ =>
+          (AspergillusV2.KernelEnv.usedConstants ci).foldl (init := acc') fun s c => s.insert c
+        | _ => acc'
+    else acc
 
 end AspergillusV2.Temper.BundleShrinkSupport
