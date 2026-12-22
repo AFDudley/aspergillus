@@ -516,7 +516,7 @@ def renderPolyHelperAndLemmaWithProof
     (baseNames : List NonEmptyText)
     (retTy : NonEmptyText)
     (bodyText : NonEmptyText)
-    (proofText : String) :
+    (proofText : String) (isEqns : Bool := false) :
     NonEmptyText × NonEmptyText :=
   let visPrefix := if isPrivate then "private " else ""
   let lvlSuffix := renderLevelSuffix sortedHoles
@@ -534,7 +534,7 @@ def renderPolyHelperAndLemmaWithProof
   let defSig :=
     if bindersStr.isEmpty then s!"{visPrefix}def {hoistedName.raw}{lvlSuffix} : {retTy.raw}"
     else s!"{visPrefix}def {hoistedName.raw}{lvlSuffix} {bindersStr} : {retTy.raw}"
-  let defSrc := s!"{defSig} :=\n  {bodyText.raw}\n"
+  let defSrc := if isEqns then s!"{defSig}\n  {bodyText.raw}\n" else s!"{defSig} :=\n  {bodyText.raw}\n"
   let lhsApp :=
     if namesStr.isEmpty then hoistedName.raw
     else s!"{hoistedName.raw} {namesStr}"
@@ -696,6 +696,7 @@ private def isAtomicAstNode (k : Lean.SyntaxNodeKind) : Bool :=
     tactic proofs). -/
 private def isNeverAbstractAstNode (k : Lean.SyntaxNodeKind) : Bool :=
   k == ``Lean.Parser.Term.dotIdent || k == `null ||
+  k == ``Lean.Parser.Command.declValEqns || k == ``Lean.Parser.Term.matchAltsWhereDecls ||
   k == ``Lean.Parser.Term.matchAlts || k == ``Lean.Parser.Term.matchAlt ||
   k == ``Lean.Parser.Term.matchDiscr || k == ``Lean.Parser.Term.letConfig ||
   k == ``Lean.Parser.Term.letDecl || k == ``Lean.Parser.Term.letIdDecl ||
@@ -722,7 +723,7 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
     if i == 1 || i == 2 then .mustMatch
     else if i == 3 || i == 5 then .structural
     else .expr
-  else if k == ``Lean.Parser.Term.matchAlts then .structural
+  else if k == ``Lean.Parser.Term.matchAlts || k == ``Lean.Parser.Command.declValEqns || k == ``Lean.Parser.Term.matchAltsWhereDecls then .structural
   else if k == ``Lean.Parser.Term.matchAlt then
     if i == 1 then .mustMatch
     else if i == 3 then .expr
@@ -1063,6 +1064,31 @@ def extractTypeSpecSyntax? (sig : Lean.Syntax) : Option Lean.Syntax :=
   match sigTypeSpec? sig with
   | some (.node _ `Lean.Parser.Term.typeSpec args) => args[1]?
   | _ => none
+
+/-- Extract RHS from `declValSimple` (`false`) or `declValEqns` (`true`, ≥ 2 arms, non-empty span). -/
+def declValBodyOrEqns? (val : Lean.Syntax) : Option (Lean.Syntax × Bool) :=
+  match declValSimpleRhs? val with
+  | some rhs => some (rhs, false)
+  | none => match val with
+    | .node _ ``Lean.Parser.Command.declValEqns #[.node _ _ mArgs] =>
+      match (mArgs[0]? : Option Lean.Syntax), val.getPos?, val.getTailPos? with
+      | some (.node _ ``Lean.Parser.Term.matchAlts #[.node _ `null arms]), some p, some q =>
+        if arms.size ≥ 2 && p.byteIdx < q.byteIdx then some (val, true) else none
+      | _, _, _ => none
+    | _ => none
+
+/-- True iff `stx` is a function arrow (`A → B` or `(x : A) → B`). -/
+def isArrowTypeSyntax (stx : Lean.Syntax) : Bool :=
+  stx.getKind == ``Lean.Parser.Term.arrow || stx.getKind == ``Lean.Parser.Term.depArrow
+
+/-- Sum CST nodes of `declValSimple` RHSs or `declValEqns` bodies for `names` in `cmds`. -/
+def sumNamespacedCstNodesWithEqns (cmds : List ParsedCommand) (names : List String) (nsPrefix : Name) : Nat :=
+  (collectCommandsWithNamespace cmds).foldl (init := 0) fun acc (tc, _, fullNm) =>
+    if names.any fun wn => fullNm.toString == wn || (!nsPrefix.isAnonymous && fullNm == nsPrefix ++ wn.toName) then
+      match (commandSigAndVal? tc.stx).bind (fun (_, val) => declValBodyOrEqns? val) with
+      | some (r, _) => acc + countCstNodes r
+      | none => acc
+    else acc
 
 /-- Pure structural AST skeleton key grouping declarations with identical outer shape (allowing
     identifiers, constructors, and literals to differ) for discovering polymorphic multi-declaration

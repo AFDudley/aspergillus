@@ -338,15 +338,15 @@ private def discoverPolymorphicAstClusters
        !claimedNames.contains (lastNameComponent fullNm) then
       match commandSigAndVal? cmd.stx with
       | some (sig, val) =>
-        match declValSimpleRhs? val with
-        | some rhs =>
+        match declValBodyOrEqns? val with
+        | some (rhs, isEqns) =>
           let retOpt := extractTypeSpecSyntax? sig
           -- Require explicit type annotation + non-trivial body CST size to focus on high-ROI clusters.
           let rhsNodes := countCstNodes rhs
-          if retOpt.isSome && rhsNodes ≥ 8 then
+          if retOpt.isSome && rhsNodes ≥ 8 && (!isEqns || retOpt.any isArrowTypeSyntax) then
             let (baseBinders, _) := extractBinderParams src sig
             let binderArity := baseBinders.length
-            let key := s!"{binderArity}|{computeAstSkeletonKey rhs 7}"
+            let key := s!"{binderArity}|{computeAstSkeletonKey rhs (if isEqns then 11 else 7)}"
             let prev := match buckets[key]? with | some xs => xs | none => []
             if prev.isEmpty then
               bucketOrder := key :: bucketOrder
@@ -411,6 +411,11 @@ private def tryBuildPolyClusterInput
     let members := mRows.map fun (m, _, _, _, _) => { m with moduleName := moduleName }
     let mNames := members.map (·.declName.raw)
     let stemLabel := match longestSharedStem mNames with | some s => s | none => firstMem.declName.raw
+    let isEqns := mRows.all (·.2.2.2.1.getKind == ``Lean.Parser.Command.declValEqns)
+    if mRows.any (·.2.2.2.1.getKind == ``Lean.Parser.Command.declValEqns) &&
+       (!isEqns || !mRows.all (fun (_, _, _, _, r?) => r?.any isArrowTypeSyntax)) then
+      return .error (PolyHoistDiagnostic.mkText stemLabel .missingBodyOrSig
+        "declValEqns requires arrow return type on all members")
     -- Fail closed if any member is a protected root with a conflicting type/API contract.
     if members.any (fun m => isMemberProtected protectedRoots [] m) then
       pure () -- Pure body delegation preserves protected root type α-identically (checked by verifyProtectedClosure).
@@ -472,7 +477,8 @@ private def tryBuildPolyClusterInput
         | none => none
         | some rhsAnc =>
           let callTxt := renderPolyDelegationCall previewName sortedHoles idx (extractBinderParams src sig).2 baseNames
-          match SourceBytes.parse callTxt.raw.toUTF8 with
+          let replTxt := if isEqns then s!":= {callTxt.raw}" else callTxt.raw
+          match SourceBytes.parse replTxt.toUTF8 with
           | .error _ => none
           | .ok callBuf =>
             some {
@@ -493,11 +499,11 @@ private def tryBuildPolyClusterInput
       (bodyRaw.splitOn "if ").length > 1 ||
       (bodyRaw.splitOn "let ").length > 1 ||
       (bodyRaw.splitOn "have ").length > 1
-    let emitSimp := !(bodyRaw.any (· == '\n')) && bodyRaw.length ≤ 140
+    let emitSimp := !isEqns && !(bodyRaw.any (· == '\n')) && bodyRaw.length ≤ 140
     let simpProof := if usesControl then s!"by unfold {previewName.raw}; rfl" else "rfl"
     let (defTxt, simpTxt) :=
       renderPolyHelperAndLemmaWithProof true previewName sortedHoles baseBinders baseNames
-        tmpl.templateRetTyText tmpl.templateBodyText simpProof
+        tmpl.templateRetTyText tmpl.templateBodyText simpProof isEqns
     if containsAdapterResidue defTxt.raw || (emitSimp && containsAdapterResidue simpTxt.raw) then
       return .error (PolyHoistDiagnostic.mkText previewName.raw .adapterResidueDetected
         "emitted helper or lemma contains forbidden adapter residue")
@@ -554,7 +560,7 @@ private def tryBuildPolyClusterInput
       | .error e =>
         return .error (PolyHoistDiagnostic.mkText previewName.raw .anchorBuildFailed s!"re-parse failed: {e}")
       | .ok (_, tCmds) =>
-        pure (sumNamespacedCstNodes tCmds (previewName.raw :: mNames) enclosingNs)
+        pure (sumNamespacedCstNodesWithEqns tCmds (previewName.raw :: mNames) enclosingNs)
     let trialLocalNames := trialElab.newConstants.toList.map (·.1)
     let (afterDag, _) :=
       sumResolvedDefDagNodes trialElab.postEnv (previewName.raw :: mNames) enclosingNs trialLocalNames moduleName.raw
@@ -617,9 +623,9 @@ def collectPolyHoistCandidates
             match commandSigAndVal? cmd.stx with
             | none => none
             | some (sig, val) =>
-              match declValSimpleRhs? val with
+              match declValBodyOrEqns? val with
               | none => none
-              | some rhs => some (m, cmd, sig, rhs, extractTypeSpecSyntax? sig)
+              | some (rhs, _) => some (m, cmd, sig, rhs, extractTypeSpecSyntax? sig)
       match mRows? with
       | some mRows =>
         match ← tryBuildPolyClusterInput baseEnv moduleName fileName src baseElab cmds
