@@ -26,6 +26,7 @@ open AspergillusV2.TypeDoctrine
 /-- Closed filesystem edit operation emitted inside a `CounterexamplePlan`. -/
 inductive CounterexampleEditKind where
   | appendFile
+  | prependFile
   | writeFile
   | deleteFile
   deriving Repr, BEq, DecidableEq
@@ -172,8 +173,11 @@ private def renderOptionalModEntry (key : String) : OptionalModuleName → List 
   | .none      => []
   | .some modN => [s!"{key} = \"{modN.raw}\""]
 
-private def renderLakefileFromSnapshot (snap : BuildGraphSnapshot)
-    (testDriverOverride : String) (warningAsErrorValue : String) : String :=
+private def renderLakefileWithExtras (snap : BuildGraphSnapshot)
+    (testDriverOverride : String) (warningAsErrorValue : String)
+    (extraExoLines : List String := [])
+    (extraLibs : List (String × List String) := [])
+    (extraBoundaryEnums : List String := []) : String :=
   let pkgName :=
     match snap.packageName with
     | .named nm => nm.raw
@@ -191,6 +195,12 @@ private def renderLakefileFromSnapshot (snap : BuildGraphSnapshot)
     "relaxedAutoImplicit = false\n" ++
     s!"warningAsError = {warningAsErrorValue}"
   let ex := snap.exophial
+  let parseOpt (s : String) : Option NonEmptyText :=
+    match NonEmptyText.parse s with
+    | .ok ne   => some ne
+    | .error _ => none
+  let mergedBoundaryEnums :=
+    ex.boundaryEnums ++ extraBoundaryEnums.filterMap parseOpt
   let exoLines :=
     renderOptionalTomlEntry "inspectionLib" ex.inspectionLib ++
     renderOptionalTomlEntry "shellLib" ex.shellLib ++
@@ -201,16 +211,28 @@ private def renderLakefileFromSnapshot (snap : BuildGraphSnapshot)
     renderOptionalModEntry "testHarnessModule" ex.testHarnessModule ++
     renderOptionalModEntry "canonicalCounterexampleDecl" ex.canonicalCounterexampleDecl ++
     (if ex.emitterLibs.isEmpty then [] else [s!"emitterLibs = {renderTomlStringList ex.emitterLibs}"]) ++
-    (if ex.boundaryEnums.isEmpty then [] else [s!"boundaryEnums = {renderTomlStringList ex.boundaryEnums}"])
+    (if mergedBoundaryEnums.isEmpty then [] else [s!"boundaryEnums = {renderTomlStringList mergedBoundaryEnums}"]) ++
+    extraExoLines
   let exoBlocks := if exoLines.isEmpty then [] else ["[exophial]\n" ++ "\n".intercalate exoLines]
-  let libBlocks := snap.libs.map fun l =>
-    let rootsLine :=
-      if l.roots.isEmpty then ""
-      else s!"\nroots = {renderTomlStringList l.roots}"
-    s!"[[lean_lib]]\nname = \"{l.name.raw}\"{rootsLine}"
+  let libBlocks :=
+    (snap.libs.map fun l =>
+      let rootsLine :=
+        if l.roots.isEmpty then ""
+        else s!"\nroots = {renderTomlStringList l.roots}"
+      s!"[[lean_lib]]\nname = \"{l.name.raw}\"{rootsLine}") ++
+    (extraLibs.map fun (libName, roots) =>
+      let rootItems := roots.filterMap parseOpt
+      let rootsLine :=
+        if rootItems.isEmpty then ""
+        else s!"\nroots = {renderTomlStringList rootItems}"
+      s!"[[lean_lib]]\nname = \"{libName}\"{rootsLine}")
   let exeBlocks := snap.exes.map fun e =>
     s!"[[lean_exe]]\nname = \"{e.name.raw}\"\nroot = \"{e.root.raw}\""
   "\n\n".intercalate (["\n".intercalate headerLines, leanOptBlock] ++ exoBlocks ++ libBlocks ++ exeBlocks) ++ "\n"
+
+private def renderLakefileFromSnapshot (snap : BuildGraphSnapshot)
+    (testDriverOverride : String) (warningAsErrorValue : String) : String :=
+  renderLakefileWithExtras snap testDriverOverride warningAsErrorValue
 
 private def testDriverRaw (snap : BuildGraphSnapshot) : String :=
   match snap.testDriver with
@@ -247,10 +269,12 @@ private def counterexamplePlanSpec (snap : BuildGraphSnapshot) :
       "raw Nat structure field in pure core root module"
       [mkEdit (pureFile snap) .appendFile "\nstructure AspCeRawNat where\n  n : Nat\n"]
   | .unvalidatedValueWrapper =>
+    let valuesMod := NonEmptyText.prepend (pureModName snap) ".Types.Values"
     mkBinarySpec
       "public bare wrapper in Types.Values module"
       [mkEdit (valuesFile snap) .writeFile
-        "structure AspCeBareWrapper where\n  raw : Nat\n"]
+        "structure AspCeBareWrapper where\n  raw : Nat\n",
+       mkEdit (pureFile snap) .prependFile s!"import {valuesMod.raw}\n"]
   | .pureImportsShell =>
     mkBinarySpec
       "inspection pure module imports shell module"
@@ -258,18 +282,39 @@ private def counterexamplePlanSpec (snap : BuildGraphSnapshot) :
         s!"import {(shellModName snap).raw}\n\nnamespace AspCePureImportsShell\ndef marker : Nat := 1\nend AspCePureImportsShell\n"]
   | .pureImportsLeanCompiler =>
     mkBinarySpec
-      "inspection pure module imports Lean.Data.Json"
-      [mkEdit (inspectFile snap) .writeFile
-        "import Lean.Data.Json\n\nnamespace AspCePureImportsLean\ndef marker : Nat := 1\nend AspCePureImportsLean\n"]
+      "pure core module imports Lean.Data.Json"
+      [mkEdit (pureFile snap) .prependFile "import Lean.Data.Json\n"]
   | .unauthorizedSubprocess =>
     mkBinarySpec
       "IO.Process.output in production exe root module"
       [mkEdit (exeFile snap) .appendFile
         "\ndef aspCeRogueSubproc : IO UInt32 := do\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n"]
   | .shellBypassesRegion =>
+    let chartMod := NonEmptyText.prepend (pureModName snap) ".Chart"
+    let trampMod := NonEmptyText.prepend (shellModName snap) ".Trampoline"
     mkBinarySpec
       "public IO UInt32 runner in shell module outside trampoline"
-      [mkEdit (shellFile snap) .appendFile
+      [mkEdit lakefileRel .writeFile
+        (renderLakefileWithExtras snap (testDriverRaw snap) "true"
+          [s!"chartModule = \"{chartMod.raw}\"", s!"trampolineModule = \"{trampMod.raw}\""]),
+       mkEdit (moduleToRelPath chartMod) .writeFile
+        (s!"namespace {chartMod.raw}\n\n" ++
+         "inductive Phase where\n  | ready\n  | done\n\n" ++
+         "structure Region where\n  phase : Phase\n\n" ++
+         "def step : Region → Region\n  | ⟨.ready⟩ => ⟨.done⟩\n  | ⟨.done⟩ => ⟨.done⟩\n\n" ++
+         s!"end {chartMod.raw}\n"),
+       mkEdit (pureFile snap) .prependFile s!"import {chartMod.raw}\n",
+       mkEdit (moduleToRelPath trampMod) .writeFile
+        (s!"import {chartMod.raw}\n\nnamespace {trampMod.raw}\n\n" ++
+         "private def driveRegion : IO Bool := do\n" ++
+         s!"  let r := {chartMod.raw}.step ⟨.ready⟩\n" ++
+         "  match r.phase with\n" ++
+         "  | .ready => pure false\n" ++
+         "  | .done => pure true\n\n" ++
+         "def run : IO UInt32 := do\n  let ok ← driveRegion\n  pure (if ok then 0 else 1)\n\n" ++
+         s!"end {trampMod.raw}\n"),
+       mkEdit (shellFile snap) .prependFile s!"import {trampMod.raw}\n",
+       mkEdit (shellFile snap) .appendFile
         "\ndef aspCeShellBypassRunner : IO UInt32 := pure 0\n"]
   | .forbiddenEscapeHatch =>
     mkBinarySpec
@@ -373,7 +418,10 @@ private def counterexamplePlanSpec (snap : BuildGraphSnapshot) :
       "unproved recursive AST emitter in pure core root module"
       [mkEdit (pureFile snap) .appendFile
         ("\ninductive AspCeExpr where\n  | leaf\n  | node (a b : AspCeExpr)\n\n" ++
-         "def AspCeExpr.emit : AspCeExpr → String\n  | .leaf => \"x\"\n  | .node a b => \"(\" ++ a.emit ++ \",\" ++ b.emit ++ \")\"\n")]
+         "def AspCeExpr.emit : AspCeExpr → String\n  | .leaf => \"x\"\n  | .node a b => \"(\" ++ a.emit ++ \",\" ++ b.emit ++ \")\"\n"),
+       mkEdit (exeFile snap) .writeFile
+        (s!"import {(pureModName snap).raw}\nimport {(shellModName snap).raw}\n\n" ++
+         "def main : IO UInt32 := do\n  let _ := AspCeExpr.emit .leaf\n  pure 0\n")]
   | .deadParallelSurface =>
     mkBinarySpec
       "uncalled surface table over multi-constructor inductive in pure core"
@@ -391,27 +439,47 @@ private def counterexamplePlanSpec (snap : BuildGraphSnapshot) :
   | .pureLogicInRuntimeTest =>
     mkBinarySpec
       "IO test running pure domain computation without runtime boundary"
-      [mkEdit (testFile snap) .writeFile
+      [mkEdit (pureFile snap) .appendFile
+        "\ndef aspCePureStep (n : Nat) : Nat := n + 1\n",
+       mkEdit (testFile snap) .writeFile
         (s!"import {(pureModName snap).raw}\n\n" ++
-         "def aspCePureInIO : IO Bool := pure ((1 : Nat) + 1 == 2)\n\n" ++
+         "def aspCePureInIO : IO Bool := pure (aspCePureStep 1 == 2)\n\n" ++
          "def main : IO UInt32 := do\n  let _ ← aspCePureInIO\n  pure 0\n")]
   | .duplicateViolationWitness =>
     mkBinarySpec
       "two test functions witnessing the same ViolationTag code"
-      [mkEdit (testFile snap) .writeFile
-        ("def aspCeDupWitnessA : IO UInt32 := do\n  let _ := \"sorryInDeclaration\"\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n\n" ++
-         "def aspCeDupWitnessB : IO UInt32 := do\n  let _ := \"sorryInDeclaration\"\n  let out ← IO.Process.output { cmd := \"true\" }\n  pure out.exitCode\n\n" ++
+      [mkEdit lakefileRel .writeFile
+        (renderLakefileWithExtras snap (testDriverRaw snap) "true"
+          ["testLib = \"Tests\"", "testHarnessModule = \"Tests.Harness\""]
+          [("Tests", ["Tests.Harness"])]),
+       mkEdit (NonEmptyText.ofLiteral "Tests/Harness.lean") .writeFile
+        ("namespace Tests.Harness\n\n" ++
+         "def runTrue : IO UInt32 := do\n" ++
+         "  let out ← IO.Process.output { cmd := \"true\" }\n" ++
+         "  pure out.exitCode\n\n" ++
+         "end Tests.Harness\n"),
+       mkEdit (testFile snap) .writeFile
+        ("import Tests.Harness\n\n" ++
+         "def aspCeDupWitnessA : IO UInt32 := do\n  let _ := \"sorryInDeclaration\"\n  Tests.Harness.runTrue\n\n" ++
+         "def aspCeDupWitnessB : IO UInt32 := do\n  let _ := \"sorryInDeclaration\"\n  Tests.Harness.runTrue\n\n" ++
          "def main : IO UInt32 := do\n  let _ ← aspCeDupWitnessA\n  aspCeDupWitnessB\n")]
   | .subsumedByKernelProof =>
     mkBinarySpec
       "ground example test in test driver root module"
-      [mkEdit (testFile snap) .writeFile
-        ("theorem aspCeGroundExample : 1 + 1 = 2 := rfl\n\n" ++
+      [mkEdit (pureFile snap) .appendFile
+        ("\ninductive AspCeBit where\n  | zero\n  | one\n  deriving BEq, DecidableEq\n\n" ++
+         "def AspCeBit.flip : AspCeBit → AspCeBit\n  | .zero => .one\n  | .one => .zero\n\n" ++
+         "@[simp]\ntheorem AspCeBit.flip_flip (b : AspCeBit) : b.flip.flip = b := by\n  cases b <;> simp [AspCeBit.flip]\n"),
+       mkEdit (testFile snap) .writeFile
+        (s!"import {(pureModName snap).raw}\n\n" ++
+         "theorem aspCeGroundExample : AspCeBit.flip .zero = .one := rfl\n\n" ++
          "def main : IO UInt32 := pure 0\n")]
   | .untestedBoundaryConstructor =>
     mkBinarySpec
       "boundary enum tested with only one constructor in test driver"
-      [mkEdit (pureFile snap) .appendFile
+      [mkEdit lakefileRel .writeFile
+        (renderLakefileWithExtras snap (testDriverRaw snap) "true" [] [] ["AspCeBoundaryCmd"]),
+       mkEdit (pureFile snap) .appendFile
         "\ninductive AspCeBoundaryCmd where\n  | first\n  | second\n  deriving BEq, DecidableEq\n",
        mkEdit (testFile snap) .writeFile
         (s!"import {(pureModName snap).raw}\n\n" ++
