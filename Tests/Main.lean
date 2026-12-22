@@ -5724,107 +5724,99 @@ private def runTemperPolyHoistE2E (ops : HarnessOps) (bin template scratch : Sys
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
-private def runTemperGenericSopE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
-    (scratch : System.FilePath) : IO (Except String Unit) := do
-  let dir := scratch / "temper-generic-sop-e2e"
-  let ladderProof (name : String) : String :=
-    s!"private theorem {name} (p : TagQuad) (v : List Nat) (h : encQuad p = .ok v) :\n" ++
-    "    decQuad v = .ok p := by\n" ++
-    "  cases p with\n" ++
-    "  | quad a b c d =>\n" ++
-    "    unfold encQuad at h\n" ++
-    "    cases ha : encNat a with\n" ++
-    "    | error _ => simp [ha, bind, Except.bind] at h\n" ++
-    "    | ok va =>\n" ++
-    "      cases hb : encNat b with\n" ++
-    "      | error _ => simp [ha, hb, bind, Except.bind] at h\n" ++
-    "      | ok vb =>\n" ++
-    "        cases hc : encNat c with\n" ++
-    "        | error _ => simp [ha, hb, hc, bind, Except.bind] at h\n" ++
-    "        | ok vc =>\n" ++
-    "          cases hd : encNat d with\n" ++
-    "          | error _ => simp [ha, hb, hc, hd, bind, Except.bind] at h\n" ++
-    "          | ok vd =>\n" ++
-    "            simp [ha, hb, hc, hd, bind, Except.bind] at h\n" ++
-    "            subst h\n" ++
-    "            simp [decQuad, dec_enc a va ha, dec_enc b vb hb, dec_enc c vc hc, dec_enc d vd hd, bind, Except.bind]\n\n"
-  let srcStr :=
-    "namespace SopFixture\n\n" ++
-    "inductive TagQuad where\n  | quad (a b c d : Nat)\n\n" ++
-    "inductive IndexedVec : Nat → Type where\n  | vnil : IndexedVec 0\n\n" ++
-    "private def encNat (n : Nat) : Except String Nat := .ok n\n" ++
-    "private def decNat (n : Nat) : Except String Nat := .ok n\n" ++
-    "private theorem dec_enc (n v : Nat) (h : encNat n = .ok v) : decNat v = .ok n := by\n" ++
-    "  cases h; rfl\n\n" ++
-    "private def encQuad (p : TagQuad) : Except String (List Nat) :=\n" ++
-    "  match p with\n  | .quad a b c d => do\n    let va ← encNat a\n    let vb ← encNat b\n    let vc ← encNat c\n    let vd ← encNat d\n    .ok [va, vb, vc, vd]\n\n" ++
-    "private def decQuad : List Nat → Except String TagQuad\n" ++
-    "  | [va, vb, vc, vd] => do\n    let a ← decNat va\n    let b ← decNat vb\n    let c ← decNat vc\n    let d ← decNat vd\n    .ok (.quad a b c d)\n" ++
-    "  | _ => .error \"bad\"\n\n" ++
-    ladderProof "decQuad_encQuad1" ++
-    ladderProof "decQuad_encQuad2" ++
-    ladderProof "decQuad_encQuad3" ++
-    ladderProof "decQuad_encQuad4" ++
-    "end SopFixture\n"
+private def runTemperGenericSopE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / s!"temper-generic-sop-{← IO.monoNanosNow}"
+  let mkWrap (nm : String) : String :=
+    s!"structure {nm} where\n  private mk ::\n  raw : ByteArray\n  valid : isLen4 raw = true\n\n" ++
+    s!"instance : DecidableEq {nm} := fun lhs rhs =>\n  match decEq lhs.raw.data rhs.raw.data with\n  | isTrue hData =>\n" ++
+    s!"    isTrue (by\n      have hBytes : lhs.raw = rhs.raw := ByteArray.ext hData\n      cases lhs\n      cases rhs\n      cases hBytes\n      rfl)\n" ++
+    s!"  | isFalse hNeq =>\n    isFalse (fun hEq => by\n      have hRaw : lhs.raw = rhs.raw := congrArg {nm}.raw hEq\n" ++
+    s!"      have hData : lhs.raw.data = rhs.raw.data := congrArg ByteArray.data hRaw\n      exact hNeq hData)\n\n" ++
+    s!"instance : Hashable {nm} where\n  hash := fun value => hash value.raw\n\n" ++
+    s!"instance : Ord {nm} where\n  compare := fun lhs rhs => compare lhs.raw rhs.raw\n\n"
+  let mkFlat (ty pfx : String) (flds : List String) : String :=
+    let cs := flds.zipIdx.map fun (f, i) => (s!"{pfx}{i}", f)
+    let decl := s!"inductive {ty} where\n" ++ String.join (cs.map fun (c, f) => s!"  | {c} (v : {f})\n")
+    let beqArms := String.join (cs.flatMap fun (c1, _) => cs.map fun (c2, _) =>
+      if c1 == c2 then s!"  | .{c1} x, .{c2} y => x == y\n" else s!"  | .{c1} _, .{c2} _ => false\n")
+    let eqArms := String.join (cs.flatMap fun (c1, _) => cs.map fun (c2, _) =>
+      if c1 == c2 then s!"  | .{c1} _, .{c2} _, h => congrArg {ty}.{c1} (LawfulBEq.eq_of_beq h)\n"
+      else s!"  | .{c1} _, .{c2} _, h => Bool.noConfusion h\n")
+    s!"{decl}\ndef {ty}.beq : {ty} → {ty} → Bool\n{beqArms}\n" ++
+    s!"theorem {ty}.eq_of_beq (a b : {ty}) (h : {ty}.beq a b = true) : a = b :=\n  match a, b, h with\n{eqArms}\n"
   try
-    IO.FS.createDirAll dir
-    let sysroot ←
-      match ← compileLeanFiles ops dir [("SopFixture", srcStr)] with
-      | .ok sr => pure sr
-      | .error e => return .error s!"compiling SopFixture failed: {e}"
-    let spBefore : Lean.SearchPath := [dir, sysroot / "lib" / "lean"]
-    let loadedPair : Except String (Lean.Environment × Lean.Environment) ←
-      searchPathMutex.atomically do
-        let prevSp ← Lean.searchPathRef.get
-        let ea ←
-          try
-            Lean.searchPathRef.set spBefore
-            let e ← Lean.importModules #[{ module := `SopFixture }] {} (loadExts := false)
-            pure (Except.ok e)
-          catch err =>
-            pure (Except.error s!"import SopFixture failed: {err}")
-          finally
-            Lean.searchPathRef.set prevSp
-        let eb ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers [sysroot / "lib" / "lean"]
-          #[{ module := `Init }]
-        match ea, eb with
-        | .ok a, .ok b => return Except.ok (a, b)
-        | .error e, _ => return Except.error e
-        | _, .error e => return Except.error s!"preload Init failed: {e}"
-    let (preEnv, baseEnv) ←
-      match loadedPair with
-      | .ok pair => pure pair
-      | .error e => return .error e
-    let srcBytes ←
-      match AspergillusV2.Types.Values.SourceBytes.parse srcStr.toUTF8 with
-      | .ok sb => pure sb
-      | .error e => return .error e
-    let (afterSrc, rep) ←
-      match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
-          baseEnv preEnv "SopFixture" "SopFixture.lean" srcBytes {} {} with
-      | .ok r => pure r
-      | .error e => return .error s!"GenericSop pass failed: {e}"
-    if rep.accepted.isEmpty then
-      return .error s!"expected GenericSop to contract bind-ladder roundtrip, skipped={repr rep.skipped}"
-    if !(afterSrc.size < srcBytes.size) then
-      return .error s!"expected strict byte shrink from GenericSop ({srcBytes.size} -> {afterSrc.size})"
-    let hasIndexedSkip := rep.skipped.any fun
-      | .indexedInductive .. => true
-      | _ => false
-    if !hasIndexedSkip then
-      return .error s!"expected GenericSop to refuse indexed family IndexedVec, skipped={repr rep.skipped}"
-    let postElab ← AspergillusV2Shell.TemperOps.elaborateCandidate
-      (baseEnv.setMainModule `SopFixture) "SopFixture.lean" afterSrc
-    if !postElab.isAccepted || !postElab.warnings.isEmpty then
-      return .error s!"GenericSop output failed elab/warnings: errs={repr postElab.errors} warns={repr postElab.warnings}"
-    let (after2, rep2) ←
-      match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
-          baseEnv preEnv "SopFixture" "SopFixture.lean" afterSrc {} {} with
-      | .ok r => pure r
-      | .error e => return .error s!"GenericSop idempotence pass failed: {e}"
-    if !rep2.accepted.isEmpty || after2.raw != afterSrc.raw then
-      return .error "GenericSop was not idempotent on second run"
+    freshCopy template dir
+    let (valF, baseF, modAF, modBF) :=
+      ("FixtureDomain/Types/Values.lean", "FixtureDomain/SopBase.lean", "FixtureDomain/ModA.lean", "FixtureDomain/ModB.lean")
+    applyEdit dir (.write valF (
+      "namespace FixtureDomain.Types.Values\n\ndef isLen4 (bs : ByteArray) : Bool := bs.size == 4\n\n" ++
+      "instance : Ord ByteArray where\n  compare a b := compare a.data b.data\n\n" ++
+      mkWrap "TokA" ++ mkWrap "TokB" ++ mkWrap "TokC" ++ mkWrap "TokD" ++ mkWrap "TokE" ++
+      "end FixtureDomain.Types.Values\n"))
+    applyEdit dir (.write baseF (
+      "import FixtureDomain.Types.Values\n\nnamespace FixtureDomain.SopBase\n" ++
+      "def baseMarker (a : FixtureDomain.Types.Values.TokA) : Bool := a == a\nend FixtureDomain.SopBase\n"))
+    applyEdit dir (.write modAF (
+      "import FixtureDomain.Types.Values\nimport FixtureDomain.SopBase\n\nnamespace FixtureDomain.ModA\nopen FixtureDomain.Types.Values\n\n" ++
+      mkFlat "MsgA1" "a1c" ["TokA", "TokB", "TokC", "TokD", "TokE", "TokA", "TokB", "TokC", "TokD", "TokE"] ++
+      mkFlat "MsgA2" "a2c" ["TokB", "TokC", "TokD", "TokE", "TokA", "TokC", "TokD", "TokE", "TokA", "TokB"] ++
+      "inductive TagIx where\n  | z\n  | s : TagIx → TagIx\n\ninductive IndexedVec : TagIx → Type where\n  | vnil : IndexedVec .z\n\n" ++
+      "def useIndexed : IndexedVec .z := .vnil\n\nend FixtureDomain.ModA\n"))
+    applyEdit dir (.write modBF (
+      "import FixtureDomain.Types.Values\nimport FixtureDomain.SopBase\n\nnamespace FixtureDomain.ModB\nopen FixtureDomain.Types.Values\n\n" ++
+      mkFlat "MsgB1" "b1c" ["TokC", "TokD", "TokE", "TokA", "TokB", "TokD", "TokE", "TokA", "TokB", "TokC"] ++
+      mkFlat "MsgB2" "b2c" ["TokD", "TokE", "TokA", "TokB", "TokC", "TokE", "TokA", "TokB", "TokC", "TokD"] ++
+      "end FixtureDomain.ModB\n"))
+    applyEdit dir (.prepend domainFile
+      "import FixtureDomain.Types.Values\nimport FixtureDomain.SopBase\nimport FixtureDomain.ModA\nimport FixtureDomain.ModB\n")
+    let built0 ← runIn ops dir "lake" #["build"] lakeEnv
+    if built0.exitCode != 0 then return .error (failureText "generic-sop initial build failed" built0)
+    let szOf (p : String) : IO Nat := return (← IO.FS.readBinFile (dir / p)).size
+    let beforeVal ← szOf valF
+    let beforeTotal := beforeVal + (← szOf baseF) + (← szOf modAF) + (← szOf modBF)
+    let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run1.exitCode != 0 then return .error (failureText "generic-sop temper run1 failed" run1)
+    match Json.parse run1.stdout.trimAscii.toString with
+    | .ok j => match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok "unchangedExact" => pure ()
+      | _, _ => return .error s!"unexpected generic-sop run1 JSON: {run1.stdout}"
+    | .error e => return .error s!"invalid JSON from generic-sop run1 ({e})\n{run1.stdout}"
+    let (valA, baseA, modAA, modBA) :=
+      (← IO.FS.readFile (dir / valF), ← IO.FS.readFile (dir / baseF), ← IO.FS.readFile (dir / modAF), ← IO.FS.readFile (dir / modBF))
+    let afterVal ← szOf valF
+    let afterTotal := afterVal + (← szOf baseF) + (← szOf modAF) + (← szOf modBF)
+    if !(afterVal < beforeVal) then return .error s!"expected Values.lean strict shrink ({beforeVal} -> {afterVal})"
+    if !(afterTotal < beforeTotal) then return .error s!"expected repo-wide strict shrink ({beforeTotal} -> {afterTotal})"
+    for (src, needle) in [(valA, "SopRefinedEquiv"), (valA, "rIso_"), (baseA, "inductive SopNP"), (baseA, "inductive SopNS"),
+        (baseA, "structure SopEquiv"), (baseA, "structure SopBeq"), (modAA, "sopEquiv_"), (modAA, "sopEquiv_beq"),
+        (modAA, "sopEquiv_eq_of_beq"), (modAA, "inductive IndexedVec : TagIx → Type"), (modBA, "sopEquiv_"),
+        (modBA, "sopEquiv_beq"), (modBA, "sopEquiv_eq_of_beq")] do
+      if !hasSub src needle then return .error s!"missing '{needle}' in tempered output:\n{src}"
+    if (baseA.splitOn "inductive SopNP").length != 2 then return .error s!"expected SopNP emitted once in SopBase:\n{baseA}"
+    for (src, bad) in [(valA, "inductive SopNP"), (modAA, "inductive SopNP"), (modAA, "structure SopEquiv"),
+        (modAA, "structure SopBeq"), (modBA, "inductive SopNP"), (modBA, "structure SopEquiv"), (modBA, "structure SopBeq")] ++
+        [valA, baseA, modAA, modBA].flatMap (fun s => [(s, "| _, _"), (s, "have sopBindOk")]) do
+      if hasSub src bad then return .error s!"unexpected '{bad}' in tempered output:\n{src}"
+    let built1 ← runIn ops dir "lake" #["build"] lakeEnv
+    if built1.exitCode != 0 then return .error (failureText "generic-sop post-temper build failed" built1)
+    match ← runCheck ops bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v => if !(v.exitCode == 0 && v.ok && v.tags.isEmpty) then return .error s!"post-temper check failed:\n{v.raw}"
+    let run2 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run2.exitCode != 0 then return .error (failureText "generic-sop temper run2 failed" run2)
+    match Json.parse run2.stdout.trimAscii.toString with
+    | .ok j => match j.getObjValAs? Bool "ok" with | .ok true => pure () | _ => return .error s!"generic-sop run2 ok!=true: {run2.stdout}"
+    | .error e => return .error s!"invalid JSON from generic-sop run2 ({e})\n{run2.stdout}"
+    if (← IO.FS.readFile (dir / valF)) != valA || (← IO.FS.readFile (dir / baseF)) != baseA ||
+       (← IO.FS.readFile (dir / modAF)) != modAA || (← IO.FS.readFile (dir / modBF)) != modBA then
+      return .error "generic-sop temper was NOT byte-identical on Run 2"
+    let _ ← (IO.FS.removeDirAll (dir / ".lake" / "build" / AspergillusV2.Temper.CacheKey.temperCacheSubdirName)).toBaseIO
+    let idxRun ← ops.runCmd bin #["--json", "temper", "--module", "FixtureDomain.ModA", dir.toString] "." lakeEnv
+    if idxRun.exitCode != 0 || !hasSub idxRun.stdout "generic-sop-indexed" || !hasSub idxRun.stdout "IndexedVec" then
+      return .error s!"expected .indexedInductive refusal for IndexedVec:\n{idxRun.stdout}\n{idxRun.stderr}"
     return .ok ()
+  catch e => return .error s!"IO error: {e}"
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
@@ -6017,8 +6009,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runPathDepSmugglingE2E ops bin template scratch lakeEnv "evil_bat" "evilbat" "EvilBat" "Batteries.Evil" "Batteries/Evil.lean"),
     ("temper-poly-hoist / Pass A 2-module CLI E2E (A1-A4: wrappers, same-file unfold, FVar proj, declValEqns, guarded unfold; split, check & idempotence)",
       runTemperPolyHoistE2E ops bin template scratch lakeEnv),
-    ("temper-generic-sop / Pass B flat SOP bind-ladder factoring, indexed family refusal, zero warnings & idempotence",
-      runTemperGenericSopE2E ops searchPathMutex scratch),
+    ("temper-generic-sop / Pass B multi-module LCA CLI E2E (SopRefinedEquiv, single-home SopNP/SopBeq, zero wildcards, indexed refusal, check & idempotence)",
+      runTemperGenericSopE2E ops bin template scratch lakeEnv),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
       runCounterexampleGenContracts scratch)]
   let maxWorkers ← resolveMaxWorkers
