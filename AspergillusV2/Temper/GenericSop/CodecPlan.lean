@@ -13,11 +13,8 @@ structure SopCodecTriple where
   enclosingNs : NonEmptyText
   deriving Repr, BEq, DecidableEq
 
-private def renderTy? : Expr → Option String
-  | .const nm _ => some nm.toString | .mdata _ e => renderTy? e
-  | .app f a => do let fs ← renderTy? f; let as ← renderTy? a; some (if as.contains ' ' then s!"{fs} ({as})" else s!"{fs} {as}") | _ => none
 private def exceptArgs? (e : Expr) : Option (String × String) :=
-  let b := peelMData e; if b.getAppFn.constName? == some ``Except then match b.getAppArgs.toList with | [a, c] => do some (← renderTy? a, ← renderTy? c) | _ => none else none
+  let b := peelMData e; if b.getAppFn.constName? == some ``Except then match b.getAppArgs.toList with | [a, c] => do some (← renderTypeExpr? a, ← renderTypeExpr? c) | _ => none else none
 private def eqAppOk (fn : Name) (ai oi : Nat) (e : Expr) : Bool :=
   let e := peelMData e; if e.getAppFn.constName? != some ``Eq then false else match e.getAppArgs.toList with
   | [_, lhs, rhs] => let (l, r) := (peelMData lhs, peelMData rhs); l.getAppFn.constName? == some fn && r.getAppFn.constName? == some ``Except.ok && (match l.getAppArgs.toList with | [a] => peelMData a == .bvar ai | _ => false) && (match r.getAppArgs.toList with | [_, _, v] => peelMData v == .bvar oi | _ => false)
@@ -38,15 +35,15 @@ def planSopCodecEdits (env : Environment) (codes : List SopInductiveCode) (cmdsW
     let (t, encFn, decFn, rtFn, nsNm, biX, biW) ← active.findSome? fun (ec, eNs, eFn) => do
       guard (!AspergillusV2.Temper.Local.containsSubstring (spanText src ec.anchor.span) "sopEquiv_enc")
       let .forallE _ dom body _ := peelMData (← env.find? eFn).type | none
-      guard (!body.hasLooseBVars && (← renderTy? dom) == code.typeName.raw); let (errE, wire) ← exceptArgs? body
+      guard (!body.hasLooseBVars && (← renderTypeExpr? dom) == code.typeName.raw); let (errE, wire) ← exceptArgs? body
       active.findSome? fun (dc, dNs, dFn) => do
         guard (dNs == eNs && dFn != eFn)
         let .forallE _ wDom dBody _ := peelMData (← env.find? dFn).type | none
-        guard (!dBody.hasLooseBVars && (← renderTy? wDom) == wire); let (errD, retT) ← exceptArgs? dBody; guard (retT == code.typeName.raw)
+        guard (!dBody.hasLooseBVars && (← renderTypeExpr? wDom) == wire); let (errD, retT) ← exceptArgs? dBody; guard (retT == code.typeName.raw)
         active.findSome? fun (rc, rNs, rFn) => do
           guard (rNs == eNs && rFn != eFn && rFn != dFn)
           let .forallE _ tTy (.forallE _ wTy (.forallE _ hypTy conclTy _) biW) biX := peelMData (← env.find? rFn).type | none
-          guard ((← renderTy? tTy) == code.typeName.raw && (← renderTy? wTy) == wire && eqAppOk eFn 1 0 hypTy && eqAppOk dFn 1 2 conclTy)
+          guard ((← renderTypeExpr? tTy) == code.typeName.raw && (← renderTypeExpr? wTy) == wire && eqAppOk eFn 1 0 hypTy && eqAppOk dFn 1 2 conclTy)
           some (SopCodecTriple.mk code (NonEmptyText.ofOr "<enc>" eFn.toString) (NonEmptyText.ofOr "<dec>" dFn.toString) (NonEmptyText.ofOr "<rt>" rFn.toString) (NonEmptyText.ofOr "<E>" errE) (NonEmptyText.ofOr "<D>" errD) (NonEmptyText.ofOr "<W>" wire) ec.anchor.span dc.anchor.span rc.anchor.span (NonEmptyText.ofOr "<root>" eNs.toString), eFn, dFn, rFn, eNs, biX, biW)
     let (leaf, eTy, dTy, wTy) := (sopLeafName code.typeName.raw, relNm nsNm t.errEncTy.raw, relNm nsNm t.errDecTy.raw, relNm nsNm t.wireTy.raw)
     let codeStr := "[" ++ String.intercalate ", " (code.ctors.map fun c => "[" ++ String.intercalate ", " (c.fields.map (·.fieldTypeName.raw)) ++ "]") ++ "]"

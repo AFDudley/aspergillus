@@ -2,26 +2,25 @@ import Lean
 import AspergillusV2.Temper.GenericSop
 import AspergillusV2.Temper.GenericSop.CoreLib
 import AspergillusV2.Temper.GenericSop.BeqLib
+import AspergillusV2.Temper.CstContract
 /-! Structural planner for datatype-generic `SopBeq` factoring (`AspergillusV2.Temper.GenericSop.BeqPlan`). -/
 namespace AspergillusV2.Temper.GenericSop
-open Lean AspergillusV2.Types.Values AspergillusV2.ShellSupport
+open Lean AspergillusV2.Types.Values AspergillusV2.ShellSupport AspergillusV2.KernelEnv AspergillusV2.Temper.CstContract
 
-private def stripMData : Expr → Expr | .mdata _ e => stripMData e | e => e
-private def isConstNamed (e : Expr) (t : String) : Bool := match stripMData e with | .const nm _ => nm.toString == t | _ => false
-private def codomainExpr : Expr → Expr | .forallE _ _ b _ => codomainExpr b | .mdata _ e => codomainExpr e | e => e
+private def isConstNamed (e : Expr) (t : String) : Bool := match peelMData e with | .const nm _ => nm.toString == t | _ => false
 private def localDeclName (ns full : Name) : Name := if ns.isAnonymous then full else full.replacePrefix ns .anonymous
 private def fmtBinder (bi : BinderInfo) (v ty : String) : String :=
   match bi with | .implicit => s!"\{{v} : {ty}}" | .strictImplicit => s!"⦃{v} : {ty}⦄" | .instImplicit => s!"[{v} : {ty}]" | .default => s!"({v} : {ty})"
 private def matchEqOfBeq? (ty : Expr) (tStr : String) (beqNm : Name) : Option (BinderInfo × BinderInfo) := match ty with
   | .forallE _ a (.forallE _ b (.forallE _ h c _) biB) biA =>
-    let hypOk := match stripMData h with | .app (.app (.app ef et) l) r => isConstNamed ef "Eq" && isConstNamed et "Bool" && isConstNamed r "Bool.true" && (match stripMData l with | .app (.app fn a1) a0 => (match stripMData fn with | .const nm _ => nm == beqNm | _ => false) && stripMData a1 == .bvar 1 && stripMData a0 == .bvar 0 | _ => false) | _ => false
-    let conOk := match stripMData c with | .app (.app (.app ef et) a2) a1 => isConstNamed ef "Eq" && isConstNamed et tStr && stripMData a2 == .bvar 2 && stripMData a1 == .bvar 1 | _ => false
+    let hypOk := match peelMData h with | .app (.app (.app ef et) l) r => isConstNamed ef "Eq" && isConstNamed et "Bool" && isConstNamed r "Bool.true" && (match peelMData l with | .app (.app fn a1) a0 => (match peelMData fn with | .const nm _ => nm == beqNm | _ => false) && peelMData a1 == .bvar 1 && peelMData a0 == .bvar 0 | _ => false) | _ => false
+    let conOk := match peelMData c with | .app (.app (.app ef et) a2) a1 => isConstNamed ef "Eq" && isConstNamed et tStr && peelMData a2 == .bvar 2 && peelMData a1 == .bvar 1 | _ => false
     if isConstNamed a tStr && isConstNamed b tStr && hypOk && conOk then some (biA, biB) else none
   | _ => none
 private def lawfulBeqHeads (env : Environment) : Std.HashSet String :=
   let add (acc : Std.HashSet String × Std.HashSet String × Std.HashSet String) (nm : Name) := match env.find? nm with
-    | none => acc | some ci => let c := codomainExpr ci.type; let fn := c.getAppFn; match c.getAppArgs[0]? with
-      | none => acc | some arg => match (stripMData arg).getAppFn with | .const tn _ => let s := tn.toString; if fn.isConstOf ``LawfulBEq then (acc.1.insert s, acc.2.1, acc.2.2) else if fn.isConstOf ``DecidableEq then (acc.1, acc.2.1.insert s, acc.2.2) else if fn.isConstOf ``BEq then (acc.1, acc.2.1, acc.2.2.insert s) else acc | _ => acc
+    | none => acc | some ci => let c := stripLeadingForalls ci.type; let fn := c.getAppFn; match c.getAppArgs[0]? with
+      | none => acc | some arg => match (peelMData arg).getAppFn with | .const tn _ => let s := tn.toString; if fn.isConstOf ``LawfulBEq then (acc.1.insert s, acc.2.1, acc.2.2) else if fn.isConstOf ``DecidableEq then (acc.1, acc.2.1.insert s, acc.2.2) else if fn.isConstOf ``BEq then (acc.1, acc.2.1, acc.2.2.insert s) else acc | _ => acc
   let insts := Lean.Meta.instanceExtension.getState env
   let (l, d, b) := if !insts.instanceNames.isEmpty then insts.instanceNames.foldl (init := ({}, {}, {})) fun a nm _ => add a nm
     else (List.range env.header.moduleNames.size).foldl (init := ({}, {}, {})) fun a idx => (Lean.Meta.instanceExtension.ext.getModuleEntries env idx).foldl (init := a) fun a2 se => match (match se with | .global e => e | .scoped _ e => e).globalName? with | some nm => add a2 nm | none => a2

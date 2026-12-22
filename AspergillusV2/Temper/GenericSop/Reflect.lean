@@ -31,7 +31,7 @@ def moduleInductiveVals (env : Environment) (modName : String) : List InductiveV
   | none => []
 private def peelFields : Nat → Expr → Option (List (Name × Expr × Bool))
   | 0, _ => some [] | n + 1, .forallE nm ty b _ => (peelFields n b).map ((nm, ty, b.hasLooseBVar 0 || ty.hasLooseBVars) :: ·) | _ + 1, _ => none
-private def renderTypeExpr? : Expr → Option String
+def renderTypeExpr? : Expr → Option String
   | .const nm _ => some nm.toString | .mdata _ e => renderTypeExpr? e
   | .app f a => do let fs ← renderTypeExpr? f; let as ← renderTypeExpr? a; some (if as.contains ' ' then s!"{fs} ({as})" else s!"{fs} {as}")
   | _ => none

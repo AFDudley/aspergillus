@@ -846,7 +846,7 @@ def isEligibleTacticCloneGroup (targetFile : NonEmptyText)
    (g.sites.length - 1) * minLen > 30)
 
 /-- Strip leading `forallE` binders to inspect a declaration's goal conclusion. -/
-private def stripLeadingForalls : Expr → Expr
+def stripLeadingForalls : Expr → Expr
   | .forallE _ _ body _ => stripLeadingForalls body
   | .mdata _ e          => stripLeadingForalls e
   | e                   => e
