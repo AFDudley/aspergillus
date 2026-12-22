@@ -368,15 +368,10 @@ private def sliceUtf8 (raw : ByteArray) (startOff endOff : Nat) : String :=
     | none   => ""
   else ""
 
-private def leafNameOf (s : String) : String :=
-  match s.splitOn "." |>.reverse with
-  | last :: _ => last
-  | [] => s
-
 private def isProtectedDeclName (protectedNames : Std.HashSet String) (fullNm : Name) : Bool :=
   protectedNames.contains fullNm.toString ||
   protectedNames.contains (AspergillusV2.KernelEnv.userName fullNm).toString ||
-  protectedNames.contains (leafNameOf fullNm.toString)
+  protectedNames.contains (sopLeafName fullNm.toString)
 
 private def isIdentChar (c : Char) : Bool :=
   ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') ||
@@ -420,12 +415,12 @@ def refinedHelperLibSrc (needs : List RefinedHelperNeed) : SopLibraryDecl :=
 
 /-- Build the 1-line `SopRefinedEquiv` witness definition for a refined wrapper. -/
 private def refinedIsoDefName (w : RefinedWrapperInfo) : String :=
-  "rIso_" ++ leafNameOf w.wrapperName.raw
+  "rIso_" ++ sopLeafName w.wrapperName.raw
 
 /-- Extract the exact predicate body string `P` from a wrapper's `structure` declaration text. -/
 private def extractWrapperPredExpr? (cmdText : String) (w : RefinedWrapperInfo) : Option String :=
-  let rawNm := leafNameOf w.rawFieldName.raw
-  let predNm := leafNameOf w.predFieldName.raw
+  let rawNm := sopLeafName w.rawFieldName.raw
+  let predNm := sopLeafName w.predFieldName.raw
   let lines := cmdText.splitOn "\n"
   lines.findSome? fun line =>
     let t := line.trimAscii.toString
@@ -439,7 +434,7 @@ private def extractWrapperPredExpr? (cmdText : String) (w : RefinedWrapperInfo) 
     else none
 
 private def mkRefinedIsoDefSrc (w : RefinedWrapperInfo) (predExpr? : Option String) : String :=
-  let (wLeaf, rawLeaf, predLeaf, isoNm) := (leafNameOf w.wrapperName.raw, leafNameOf w.rawFieldName.raw, leafNameOf w.predFieldName.raw, refinedIsoDefName w)
+  let (wLeaf, rawLeaf, predLeaf, isoNm) := (sopLeafName w.wrapperName.raw, sopLeafName w.rawFieldName.raw, sopLeafName w.predFieldName.raw, refinedIsoDefName w)
   match predExpr? with
   | some p => s!"private def {isoNm} : SopRefinedEquiv {wLeaf} {w.baseTypeName.raw} ({p}) := ⟨(·.{rawLeaf}), (·.{predLeaf}), {wLeaf}.mk, by rintro ⟨_,_⟩ ⟨_,_⟩ rfl; rfl, by rintro ⟨_,_⟩; rfl, fun _ _ => rfl⟩"
   | none => s!"private def {isoNm} : SopRefinedEquiv {wLeaf} {w.baseTypeName.raw} := ⟨(·.{rawLeaf}), by rintro ⟨_,_⟩ ⟨_,_⟩ rfl; rfl⟩"
@@ -447,7 +442,7 @@ private def mkRefinedIsoDefSrc (w : RefinedWrapperInfo) (predExpr? : Option Stri
 /-! ### Section 6: Family 1 — Nominal Refined Wrapper Detection & Planning -/
 
 private def wrapperMatchesInstTarget (cmdText : String) (cls : String) (w : RefinedWrapperInfo) : Bool :=
-  let wLeaf := leafNameOf w.wrapperName.raw
+  let wLeaf := sopLeafName w.wrapperName.raw
   let firstLine :=
     match cmdText.splitOn "\n" with
     | l :: _ => l.trimAscii.toString
@@ -456,7 +451,7 @@ private def wrapperMatchesInstTarget (cmdText : String) (cls : String) (w : Refi
   !containsSub cmdText "rHash" && !containsSub cmdText "rOrd" && !containsSub cmdText "rBaDecEq" && !containsSub cmdText "rLHash"
 
 private def isHashableFieldProjection (cmdText : String) (w : RefinedWrapperInfo) : Bool :=
-  let rawLeaf := leafNameOf w.rawFieldName.raw
+  let rawLeaf := sopLeafName w.rawFieldName.raw
   wrapperMatchesInstTarget cmdText "Hashable" w &&
   containsSub cmdText s!"hash " &&
   containsSub cmdText s!".{rawLeaf}" &&
@@ -469,14 +464,14 @@ private def isLawfulHashableFieldProjection (cmdText : String) (w : RefinedWrapp
   containsSub cmdText "rfl"
 
 private def isOrdFieldProjection (cmdText : String) (w : RefinedWrapperInfo) : Bool :=
-  let rawLeaf := leafNameOf w.rawFieldName.raw
+  let rawLeaf := sopLeafName w.rawFieldName.raw
   wrapperMatchesInstTarget cmdText "Ord" w &&
   containsSub cmdText "compare " &&
   containsSub cmdText s!".{rawLeaf}" &&
   (cmdText.splitOn "\n").length ≤ 4
 
 private def isByteArrayDecEqBoilerplate (cmdText : String) (w : RefinedWrapperInfo) : Bool :=
-  let rawLeaf := leafNameOf w.rawFieldName.raw
+  let rawLeaf := sopLeafName w.rawFieldName.raw
   w.baseTypeName.raw == "ByteArray" &&
   wrapperMatchesInstTarget cmdText "DecidableEq" w &&
   containsSub cmdText "ByteArray.ext" &&
@@ -491,7 +486,7 @@ private def parseSingleIfRefinedDef? (cmdText : String) (w : RefinedWrapperInfo)
   if containsSub cmdText "rParse" || lines.length < 3 || lines.length > 6 then none
   else match cmdText.splitOn ":=" with
   | [sigRaw, bodyRaw] =>
-    let (wLeaf, sig) := (leafNameOf w.wrapperName.raw, sigRaw.trimAscii.toString)
+    let (wLeaf, sig) := (sopLeafName w.wrapperName.raw, sigRaw.trimAscii.toString)
     let body := String.intercalate " " ((bodyRaw.splitOn "\n").map (·.trimAscii.toString) |>.filter (!·.isEmpty))
     let fnName := ((sig.drop 4).takeWhile isIdentChar).toString
     let paramName := match sig.splitOn "(" with | _ :: r :: _ => ((r.trimAsciiStart.toString).takeWhile (fun c => isIdentChar c && c != '.')).toString | _ => ""
@@ -548,7 +543,7 @@ def planRefinedWrapperEdits
       -- Record the predicate expression when encountering a wrapper `structure`.
       let nextIsoDefs :=
         wrappers.foldl (init := isoDefs) fun acc w =>
-          let wLeaf := leafNameOf w.wrapperName.raw
+          let wLeaf := sopLeafName w.wrapperName.raw
           if acc.any (fun p => p.1 == wLeaf) then acc
           else if containsSub txt s!"structure {wLeaf} " || containsSub txt s!"structure {wLeaf}\n" then
             match extractWrapperPredExpr? txt w with
@@ -561,9 +556,9 @@ def planRefinedWrapperEdits
       -- Check instance / parse / parse_self / parse_ok_val rewrites on non-protected commands.
       let matched? : Option (SopCandidateEdit × String × Option (String × String × String)) :=
         wrappers.findSome? fun w =>
-          let wLeaf := leafNameOf w.wrapperName.raw
+          let wLeaf := sopLeafName w.wrapperName.raw
           let isoNm := refinedIsoDefName w
-          let rawLeaf := leafNameOf w.rawFieldName.raw
+          let rawLeaf := sopLeafName w.rawFieldName.raw
           if isProtectedDeclName protectedNames fullNm then none
           else if isHashableFieldProjection txt w then
             let baseRep := s!"instance : Hashable {wLeaf} := rHash {isoNm}"
@@ -641,7 +636,7 @@ def planRefinedWrapperEdits
                   !containsSub firstLine "parse_ok_valid"
                 if isSelfThm then
                   let simpPfx := if firstLine.startsWith "@[simp]" then "@[simp] " else ""
-                  let baseRep := s!"{simpPfx}theorem {leafNameOf fullNm.toString |> fun lf => wLeaf ++ "." ++ lf} (x : {wLeaf}) : {fnName} x.{rawLeaf} = .ok x := rParse_self {isoNm} .{errCtor} x"
+                  let baseRep := s!"{simpPfx}theorem {sopLeafName fullNm.toString |> fun lf => wLeaf ++ "." ++ lf} (x : {wLeaf}) : {fnName} x.{rawLeaf} = .ok x := rParse_self {isoNm} .{errCtor} x"
                   match SourceBytes.parse baseRep.toUTF8 with
                   | .ok sb =>
                     some ({ edit := { declName := declNe, span := cmd.anchor.span, replacement := sb, family := .refinedWrapper }
@@ -685,7 +680,7 @@ def planRefinedWrapperEdits
       let c1 := prune (prune (if useParse then rawEdits else rawEdits.filter (!·.needs.contains .parseCombinator)))
       let kept := wrappers.flatMap fun w =>
         let ws := c1.filter (·.wrapperName == w.wrapperName)
-        let isoSrc? := if useParse then (predMap.find? (·.1 == leafNameOf w.wrapperName.raw)).map (fun p => mkRefinedIsoDefSrc w (some p.2)) else some (mkRefinedIsoDefSrc w none)
+        let isoSrc? := if useParse then (predMap.find? (·.1 == sopLeafName w.wrapperName.raw)).map (fun p => mkRefinedIsoDefSrc w (some p.2)) else some (mkRefinedIsoDefSrc w none)
         match ws, isoSrc? with
         | first :: rest, some isoSrc => if !(ws.length ≥ 2 || ws.any (·.needs.contains .byteArrayDecEq)) then [] else
           match SourceBytes.parse (isoSrc ++ "\n\n" ++ (match String.fromUTF8? first.edit.replacement.raw with | some s => s | none => "")).toUTF8 with

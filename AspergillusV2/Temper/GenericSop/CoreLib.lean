@@ -5,8 +5,6 @@ import AspergillusV2.Temper.GenericSop.Types
 namespace AspergillusV2.Temper.GenericSop
 open AspergillusV2.Types.Values
 
-private def leafName (s : String) : String :=
-  match (s.splitOn ".").reverse with | last :: _ => last | [] => s
 private def wrapThere : Nat → String → String
   | 0, b => b | n + 1, b => s!"SopNS.there ({wrapThere n b})"
 private def renderProd : Nat → Nat → String
@@ -34,12 +32,12 @@ def sopCoreLibDecl (isPrivate : Bool) : SopLibraryDecl :=
 
 /-- Emit an exhaustive `SopEquiv <LeafType> [[f1, ...], ...]` instance with closed round-trip proofs. -/
 def renderSopEquivInstance (isPrivate : Bool) (code : SopInductiveCode) : SopLibraryDecl :=
-  let leaf := leafName code.typeName.raw
+  let leaf := sopLeafName code.typeName.raw
   let codeStr := "[" ++ String.intercalate ", " (code.ctors.map fun c => "[" ++ String.intercalate ", " (c.fields.map (·.fieldTypeName.raw)) ++ "]") ++ "]"
   let pairs := code.ctors.zipIdx.map fun (c, idx) =>
     let n := c.fields.length
     let vars := (List.range n).foldl (fun s i => s!"{s} x{i}") ""
-    (s!"{leaf}.{leafName c.ctorName.raw}{vars}", wrapThere idx (if n == 0 then "SopNS.here SopNP.nil" else s!"SopNS.here ({renderProd 0 n})"))
+    (s!"{leaf}.{sopLeafName c.ctorName.raw}{vars}", wrapThere idx (if n == 0 then "SopNS.here SopNP.nil" else s!"SopNS.here ({renderProd 0 n})"))
   let toBlock := if pairs.isEmpty then "  toRep := fun x => nomatch x" else "  toRep\n" ++ String.intercalate "\n" (pairs.map fun (l, r) => s!"    | {l} => {r}")
   let ofBlock := if pairs.isEmpty then "  ofRep := fun r => nomatch r" else "  ofRep\n" ++ String.intercalate "\n" (pairs.map fun (l, r) => s!"    | {r} => {l}")
   let body := s!"{leaf} : SopEquiv {leaf} {codeStr} where\n{toBlock}\n{ofBlock}\n  left_inv := fun x => by cases x <;> rfl\n  right_inv := fun r => by {renderRightInv code.ctors}\n"

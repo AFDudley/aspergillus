@@ -46,4 +46,8 @@ structure SopLibraryDecl where
   source     : NonEmptyText
   deriving Repr, BEq, DecidableEq
 
+/-- Extract the trailing dotted component of a qualified Lean name string. -/
+def sopLeafName (s : String) : String :=
+  match (s.splitOn ".").reverse with | last :: _ => last | [] => s
+
 end AspergillusV2.Temper.GenericSop
