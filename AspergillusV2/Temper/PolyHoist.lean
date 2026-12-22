@@ -47,7 +47,7 @@ open AspergillusV2.Temper.Hoist
 
 /-- Maximum permitted total hole arity (including type/instance/predicate/constructor/value holes)
     for a synthesized polymorphic hoisted helper. -/
-def maxPolyHoleArity : Nat := 6
+def maxPolyHoleArity : Nat := 10
 
 /-- Closed identifier for a higher-order / dependent pattern hole in a `PolyHoist` telescope. -/
 structure PolyHoleId where
@@ -768,7 +768,7 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
   else .expr
 
 /-- Reuse an existing `RawAstHole` when the concrete argument tuple matches verbatim, or allocate
-    a fresh `p{holes.length}` respecting `maxPolyHoleArity` (`6`). -/
+    a fresh `p{holes.length}` respecting `maxPolyHoleArity` (`10`). -/
 private def internAstHole (texts : List String) (holes : List RawAstHole)
     (bvars : List NonEmptyText) :
     Except PolyHoistSkipReason (NonEmptyText × List RawAstHole) :=
@@ -1205,21 +1205,33 @@ def isDefCommandSyntax (stx : Lean.Syntax) : Bool :=
       | _           => false
   | _ => false
 
-/-- True iff any command in `cmds` explicitly runs `unfold <decl>` on `declName` (checking
-    full name, last-2 components `Type.method`, and leaf name) so delegating a def body never
-    breaks sibling proof scripts that unfold the body syntax directly. -/
-def isDeclUnfoldedInSource (src : SourceBytes) (cmds : List ParsedCommand) (declName : String) :
-    Bool :=
-  let parts := declName.splitOn "."
-  let leaf := leafIdentOfString declName
-  let lastTwo :=
-    match parts.reverse with
-    | a :: b :: _ => s!"{b}.{a}"
-    | _           => leaf
-  cmds.any fun c =>
-    let txt := syntaxText src c.stx
-    (txt.splitOn s!"unfold {declName}").length > 1 ||
-    (!lastTwo.isEmpty && (txt.splitOn s!"unfold {lastTwo}").length > 1) ||
-    (!leaf.isEmpty && (txt.splitOn s!"unfold {leaf}").length > 1)
+/-- Collect same-file tactic patches extending `unfold <member>` / `simp [<member>]` with
+    `helperName` outside the hoisted declarations themselves so sibling proofs stay valid. -/
+def collectSameFileUnfoldPatches (src : SourceBytes) (cmds : List ParsedCommand)
+    (memberNames : List String) (helperName : NonEmptyText) : List RawSpanPatch :=
+  let memberStarts := (collectCommandsWithNamespace cmds).filterMap fun (c, _, fullNm) =>
+    if memberNames.any fun mn => mn == fullNm.toString || fullNm.toString.endsWith ("." ++ mn) then
+      some c.anchor.span.startByte.val else none
+  let patchTok (stx : Lean.Syntax) (sep : String) : Option RawSpanPatch :=
+    let tok := syntaxText src stx
+    if !tok.isEmpty && memberNames.any fun mn => mn == tok || mn.endsWith ("." ++ tok) then
+      (mkExactAnchor? src stx).bind fun anc => mkTextPatch? anc s!"{tok}{sep}{helperName.raw}"
+    else none
+  let rec walk : Lean.Syntax → List RawSpanPatch
+    | stx@(.node _ kind args) =>
+      if kind == ``Lean.Parser.Tactic.unfold then
+        match (args[1]? : Option Lean.Syntax) with
+        | some (.node _ _ idents) =>
+          if idents.any (fun s => syntaxText src s == helperName.raw) then []
+          else idents.toList.filterMap (patchTok · " ")
+        | _ => []
+      else if kind == `Lean.Parser.Tactic.simpLemma then
+        (patchTok stx ", ").toList
+      else (args.attach.toList.map fun ⟨a, _⟩ => walk a).flatten
+    | _ => []
+  termination_by s => sizeOf s
+  decreasing_by have := Array.sizeOf_lt_of_mem ‹_›; simp_wf; omega
+  cmds.flatMap fun cmd =>
+    if memberStarts.contains cmd.anchor.span.startByte.val then [] else walk cmd.stx
 
 end AspergillusV2.Temper.PolyHoist
