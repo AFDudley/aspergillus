@@ -367,9 +367,17 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       pure (afterBundle, [], [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
   -- Pass 3.75: datatype-generic flat n-ary SOP (`SopNP`/`SopNS`/`SopEquiv`) +
   -- `SopRefinedEquiv` factoring directly over `InductiveVal`/`ConstructorVal` (`numIndices = 0`).
+  let sharedLibImport? : Option NonEmptyText :=
+    match baseEnv.getModuleIdxFor? `SopNP with
+    | some idx =>
+      match baseEnv.header.moduleNames[idx.toNat]? with
+      | some mn => some (NonEmptyText.ofOr "SopNP" mn.toString)
+      | none    => some (NonEmptyText.ofLiteral "SopNP")
+    | none =>
+      if (baseEnv.find? `SopNP).isSome then some (NonEmptyText.ofLiteral "SopNP") else none
   let (afterSop, sopRewritten, sopDiags) ←
     match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
-        baseEnv preEnv modName relPath afterCst protectedNameSet protectedDefNames with
+        baseEnv preEnv modName relPath afterCst protectedNameSet protectedDefNames sharedLibImport? with
     | .ok (nextSrc, sopRep) =>
       let rwDecls := sopRep.accepted.flatMap fun p => p.edits.map (·.declName.raw)
       let rejectDiags := sopRep.skipped.filterMap fun
@@ -509,6 +517,68 @@ private def runBatchInProcess
         if newBytes != origBytes then
           modifiedRev := (modName, fp, newBytes) :: modifiedRev
   return .ok (modifiedRev.reverse, diags.reverse)
+
+private def planSopLcaAppend (preLoaded : LoadedRepoEnv) (orderedNames : List String)
+    (selectedMods : List NonEmptyText)
+    (metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray))
+    (localDepsMap : Std.HashMap String (List String)) (protectedDefNames : Std.HashSet String) :
+    IO (Option (System.FilePath × ByteArray × ByteArray) × List NonEmptyText) := do
+  if (preLoaded.env.find? `SopNP).isSome then return (none, [])
+  let candMods := orderedNames.filterMap fun modName =>
+    let (cs, _) := AspergillusV2.Temper.GenericSop.reflectFlatInductivesInModule preLoaded.env modName
+    if cs.any (·.ctors.length ≥ 2) then some (modName, cs) else none
+  if candMods.length < 2 then return (none, [])
+  let mut diags : List NonEmptyText := []
+  let parseEnv ←
+    match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers preLoaded.searchPath #[{ module := `Init }] with
+    | .ok e => pure e
+    | .error e => diags := mkDiag "sop-lca-init-parser: " e :: diags; pure preLoaded.env
+  let wireOps? := AspergillusV2.Temper.GenericSop.discoverWireOpsExpr? preLoaded.env
+  let fieldCodecs := if wireOps?.isSome then AspergillusV2.Temper.GenericSop.discoverFieldCodecs preLoaded.env else {}
+  let fieldBeqs := AspergillusV2.Temper.GenericSop.discoverFieldBeqs preLoaded.env
+  let dummyLib := some (NonEmptyText.ofLiteral "SopNP")
+  let mut codecMods : List String := []
+  let mut beqMods : List String := []
+  for (modName, flatCodes) in candMods do
+    if let some (relPath, _, imports, origBytes) := metaMap[modName]? then
+      match SourceBytes.parse origBytes with
+      | .error e => diags := mkDiag "sop-lca-source: " s!"'{relPath}': {e}" :: diags
+      | .ok sb =>
+        let cmds? ←
+          match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans parseEnv relPath sb with
+          | .ok (_, cs) => pure (some cs)
+          | .error e1 =>
+            match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers preLoaded.searchPath imports with
+            | .ok mEnv =>
+              match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans mEnv relPath sb with
+              | .ok (_, cs) => pure (some cs)
+              | .error e2 => diags := mkDiag "sop-lca-parse: " s!"'{relPath}': {e2}" :: diags; pure none
+            | .error e2 => diags := mkDiag "sop-lca-parse: " s!"'{relPath}': {e1}; {e2}" :: diags; pure none
+        if let some cmds := cmds? then
+          let cmdsWithNs := AspergillusV2.Temper.Hoist.collectCommandsWithNamespace cmds
+          let modEnv := preLoaded.env.setMainModule (AspergillusV2.Temper.BundleShrinkSupport.parseDottedName modName)
+          let baseCst := cmds.length + 1
+          if let some wireOps := wireOps? then
+            let (c2, d2) := AspergillusV2.Temper.GenericSop.planSopCodecEdits modEnv flatCodes cmdsWithNs sb protectedDefNames wireOps fieldCodecs true
+            if !(AspergillusV2.Temper.GenericSop.buildSopPlans sb baseCst dummyLib c2 d2 [] []).1.isEmpty then
+              codecMods := modName :: codecMods
+          let (c3, d3) := AspergillusV2.Temper.GenericSop.planSopBeqEdits modEnv flatCodes cmdsWithNs protectedDefNames fieldBeqs true
+          if !(AspergillusV2.Temper.GenericSop.buildSopPlans sb baseCst dummyLib [] [] c3 d3).1.isEmpty then
+            beqMods := modName :: beqMods
+  let realSopMods := (codecMods ++ beqMods).eraseDups
+  if realSopMods.length < 2 then return (none, diags.reverse)
+  let pureMods : Std.HashSet String := selectedMods.foldl (fun s m => s.insert m.raw) {}
+  match AspergillusV2.Temper.BundleShrinkSupport.findSopLibraryHomeModule orderedNames realSopMods localDepsMap pureMods with
+  | none => return (none, diags.reverse)
+  | some lcaMod =>
+    match metaMap[lcaMod]? with
+    | none => return (none, diags.reverse)
+    | some (_, lcaFp, _, lcaBytes) =>
+      let parts :=
+        [(AspergillusV2.Temper.GenericSop.sopCoreLibDecl false).source.raw] ++
+        (if !codecMods.isEmpty then [(AspergillusV2.Temper.GenericSop.sopCodecLibDecl false).source.raw] else []) ++
+        (if !beqMods.isEmpty then [(AspergillusV2.Temper.GenericSop.sopBeqLibDecl false).source.raw] else [])
+      return (some (lcaFp, lcaBytes, ("\n\n" ++ String.intercalate "\n" parts ++ "\n").toUTF8), diags.reverse)
 
 private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv)
     (modSel : ModuleSelection) (rebuild : RebuildPolicy) : IO Event := do
@@ -659,19 +729,36 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     | .single _ | .batch _ =>
       pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
     | .allModules =>
-      let hasCrossWork :=
-        !allPreCached && (
-          !dedupeRep.exactTheoremClones.isEmpty ||
-          !dedupeRep.exactDefClones.isEmpty)
+      let (sopLcaAppend?, sopLcaDiags) ←
+        if !allPreCached then
+          planSopLcaAppend preLoaded orderedNames selectedMods metaMap localDepsMap protectedDefNames
+        else
+          pure (none, [])
+      diags := diags ++ sopLcaDiags
+      let hasDedupeCross :=
+        !dedupeRep.exactTheoremClones.isEmpty ||
+        !dedupeRep.exactDefClones.isEmpty
+      let hasCrossWork := !allPreCached && (hasDedupeCross || sopLcaAppend?.isSome)
       if !hasCrossWork then
         pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
       else
         let importDag : Std.HashMap String (List String) :=
           rawEntries.foldl (init := {}) fun m (k, ds) => m.insert k ds
-        let crossWrites ←
-          AspergillusV2Shell.TemperLocalHoistOps.applyCrossModuleDedupeAndHoistPass
-            preLoaded.searchPath preLoaded.env preLoaded.disc.checkedModules
-            importDag metaMap roots protectedClosureNames dedupeRep
+        let crossWrites0 ←
+          if hasDedupeCross then
+            AspergillusV2Shell.TemperLocalHoistOps.applyCrossModuleDedupeAndHoistPass
+              preLoaded.searchPath preLoaded.env preLoaded.disc.checkedModules
+              importDag metaMap roots protectedClosureNames dedupeRep
+          else
+            pure []
+        let crossWrites :=
+          match sopLcaAppend? with
+          | none => crossWrites0
+          | some (lcaFp, lcaBytes, suffixBytes) =>
+            if crossWrites0.any (fun (fp, _) => fp == lcaFp) then
+              crossWrites0.map fun (fp, bs) => if fp == lcaFp then (fp, bs ++ suffixBytes) else (fp, bs)
+            else
+              crossWrites0 ++ [(lcaFp, lcaBytes ++ suffixBytes)]
         if crossWrites.isEmpty then
           pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
         else
