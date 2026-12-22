@@ -5658,70 +5658,71 @@ private def runTemperCacheCliE2E (ops : HarnessOps) (bin template scratch : Syst
 
 /-- Verify `CounterexampleGen` structural invariants and fail-closed `runCounterexamplePlan`
     behavior on missing targets (all 36 `.binary` + 2 `.environmentOnly` plans execute in `tagJobs`). -/
-private def runTemperPolyHoistE2E (searchPathMutex : Std.Mutex Unit)
-    (_scratch : System.FilePath) : IO (Except String Unit) := do
-  let envRes ← searchPathMutex.atomically do
-    let sp ← Lean.searchPathRef.get
-    AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `Init }]
-  let env ←
-    match envRes with
-    | .ok e => pure e
-    | .error e => return .error s!"preloadEnvWithParsers failed: {e}"
-  let srcStr :=
-    "namespace PolyHoistFixture\n\n" ++
-    "def isNonEmpty (s : String) : Bool := !s.isEmpty && s.length ≤ 64\n\n" ++
-    "structure AlphaTok where\n  raw : String\n  valid : isNonEmpty raw = true\n\n" ++
-    "structure BetaTok where\n  raw : String\n  valid : isNonEmpty raw = true\n\n" ++
-    "structure GammaTok where\n  raw : String\n  valid : isNonEmpty raw = true\n\n" ++
-    "def AlphaTok.parse (s : String) : Except String AlphaTok :=\n" ++
-    "  match s.toList with\n" ++
-    "  | [] => .error \"empty\"\n" ++
-    "  | _ :: _ =>\n" ++
-    "    if h : isNonEmpty s = true then\n" ++
-    "      .ok (AlphaTok.mk s h)\n" ++
-    "    else\n" ++
-    "      .error \"too long\"\n\n" ++
-    "def BetaTok.parse (s : String) : Except String BetaTok :=\n" ++
-    "  match s.toList with\n" ++
-    "  | [] => .error \"empty\"\n" ++
-    "  | _ :: _ =>\n" ++
-    "    if h : isNonEmpty s = true then\n" ++
-    "      .ok (BetaTok.mk s h)\n" ++
-    "    else\n" ++
-    "      .error \"too long\"\n\n" ++
-    "def GammaTok.parse (s : String) : Except String GammaTok :=\n" ++
-    "  match s.toList with\n" ++
-    "  | [] => .error \"empty\"\n" ++
-    "  | _ :: _ =>\n" ++
-    "    if h : isNonEmpty s = true then\n" ++
-    "      .ok (GammaTok.mk s h)\n" ++
-    "    else\n" ++
-    "      .error \"too long\"\n\n" ++
-    "end PolyHoistFixture\n"
-  let srcBytes ←
-    match AspergillusV2.Types.Values.SourceBytes.parse srcStr.toUTF8 with
-    | .ok sb => pure sb
+private def runTemperPolyHoistE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / s!"temper-poly-hoist-{← IO.monoNanosNow}"
+  try
+    freshCopy template dir
+    let mkTok (nm : String) : String :=
+      s!"structure {nm} where\n  private mk ::\n  raw : String\n  valid : isNonEmpty raw = true\n\n" ++
+      s!"def {nm}.parse (s : String) : Except String {nm} :=\n  match s.toList with\n  | [] => .error \"empty\"\n" ++
+      s!"  | _ :: _ =>\n    if h : isNonEmpty s = true then .ok ({nm}.mk s h) else .error \"too long\"\n\n"
+    let mod1 := "FixtureDomain/Types/Values.lean"
+    applyEdit dir (.write mod1 (
+      "namespace FixtureDomain.Types.Values\n\ndef isNonEmpty (s : String) : Bool := !s.isEmpty && s.length ≤ 64\n\n" ++
+      mkTok "AlphaTok" ++ mkTok "BetaTok" ++ mkTok "GammaTok" ++ mkTok "DeltaTok" ++
+      "theorem alphaTok_parse_nil (s : String) (h : s.toList = []) : AlphaTok.parse s = .error \"empty\" := by\n  unfold AlphaTok.parse\n  rw [h]\n\n" ++
+      "end FixtureDomain.Types.Values\n"))
+    applyEdit dir (.prepend domainFile "import FixtureDomain.Types.Values\n")
+    applyEdit dir (.append domainFile (
+      "\nnamespace FixtureDomain\nopen FixtureDomain.Types.Values\n\n" ++
+      "structure RecA where\n  head : AlphaTok\n\nstructure RecB where\n  item : BetaTok\n\n" ++
+      "def RecA.score (a : RecA) : Nat :=\n  let n := a.head.raw.length + 1\n  let m := (n + 2) * 3 + 7\n  if m > 16 then m * 5 + n + 11 else m * 2 + n + 13\n\n" ++
+      "def RecB.score (b : RecB) : Nat :=\n  let n := b.item.raw.length + 1\n  let m := (n + 2) * 3 + 7\n  if m > 16 then m * 5 + n + 11 else m * 2 + n + 13\n\n" ++
+      "inductive WireVal where\n  | tagA (v : AlphaTok)\n  | tagB (v : BetaTok)\n\n" ++
+      "def decodeWireA : WireVal → Nat\n  | .tagA v => (v.raw.length + 1) * 3 + 11\n  | .tagB v => (v.raw.length + 2) * 5 + 17\n\n" ++
+      "def decodeWireB : WireVal → Nat\n  | .tagA v => (v.raw.length + 1) * 3 + 23\n  | .tagB v => (v.raw.length + 2) * 5 + 29\n\n" ++
+      "def guardedParseA (s : String) : Except String Nat :=\n  if s.isEmpty then .error \"emptyA\" else .ok ((s.length + 1) * 3 + 7)\n\n" ++
+      "def guardedParseB (s : String) : Except String Nat :=\n  if s.isEmpty then .error \"emptyB\" else .ok ((s.length + 1) * 3 + 11)\n\nend FixtureDomain\n"))
+    applyEdit dir (.append inspectFile (
+      "\nopen FixtureDomain.Types.Values in\ntheorem alphaTok_parse_empty : AlphaTok.parse \"\" = .error \"empty\" := rfl\n\n" ++
+      "open FixtureDomain in\ntheorem guardedParseA_ne_ok_zero (s : String) : guardedParseA s ≠ .ok 0 := by\n" ++
+      "  unfold guardedParseA\n  split\n  · intro h; cases h\n  · intro h; injection h with h; omega\n"))
+    if (← runIn ops dir "lake" #["build"] lakeEnv).exitCode != 0 then return .error "poly-hoist initial build failed"
+    let beforeBytes := (← IO.FS.readBinFile (dir / mod1)).size + (← IO.FS.readBinFile (dir / domainFile)).size
+    let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run1.exitCode != 0 then return .error (failureText "poly-hoist temper run1 failed" run1)
+    match Json.parse run1.stdout.trimAscii.toString with
+    | .ok j => match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok "unchangedExact" => pure ()
+      | _, _ => return .error s!"unexpected poly-hoist run1 JSON: {run1.stdout}"
+    | .error e => return .error s!"invalid JSON from poly-hoist run1 ({e})\n{run1.stdout}"
+    let mod1After ← IO.FS.readFile (dir / mod1)
+    let domAfter ← IO.FS.readFile (dir / domainFile)
+    let mod2After ← IO.FS.readFile (dir / inspectFile)
+    let afterBytes := (← IO.FS.readBinFile (dir / mod1)).size + (← IO.FS.readBinFile (dir / domainFile)).size
+    if !(afterBytes < beforeBytes) then return .error s!"expected strict shrink ({beforeBytes} -> {afterBytes})"
+    for (src, needle) in [(mod1After, "private def parseShared "), (mod1After, "parseShared AlphaTok.mk"),
+        (mod1After, "unfold AlphaTok.parse parseShared"), (domAfter, "private def scoreShared "),
+        (domAfter, "scoreShared (fun a => a.head.raw.length)"), (domAfter, "private def decodeWire "),
+        (domAfter, "decodeWire 11 17"), (domAfter, "if s.isEmpty then .error \"emptyA\"")] do
+      if !hasSub src needle then return .error s!"missing '{needle}' in tempered output:\n{src}"
+    if (← runIn ops dir "lake" #["build"] lakeEnv).exitCode != 0 then return .error "poly-hoist post-temper build failed"
+    match ← runCheck ops bin dir lakeEnv with
     | .error e => return .error e
-  let modNe := AspergillusV2.Types.Values.NonEmptyText.ofLiteral "PolyHoistFixture"
-  let (afterSrc, rep, elab1) ←
-    match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass
-        env modNe "PolyHoistFixture.lean" srcBytes [] [modNe] with
-    | .ok r => pure r
-    | .error e => return .error s!"PolyHoist applyHoistPass failed: {e}"
-  if rep.accepted.isEmpty then
-    return .error s!"expected PolyHoist to hoist polymorphic parse cluster, errs={repr rep.skippedErrors}"
-  if !elab1.isAccepted || !elab1.warnings.isEmpty then
-    return .error s!"PolyHoist output failed elab/warnings: errs={repr elab1.errors} warns={repr elab1.warnings}"
-  if !(afterSrc.size < srcBytes.size) then
-    return .error s!"expected strict byte shrink from PolyHoist ({srcBytes.size} -> {afterSrc.size})"
-  let (after2, rep2, _) ←
-    match ← AspergillusV2Shell.TemperLocalHoistOps.applyHoistPass
-        env modNe "PolyHoistFixture.lean" afterSrc [] [modNe] with
-    | .ok r => pure r
-    | .error e => return .error s!"PolyHoist idempotence pass failed: {e}"
-  if !rep2.accepted.isEmpty || after2.raw != afterSrc.raw then
-    return .error "PolyHoist was not idempotent on second run"
-  return .ok ()
+    | .ok v => if !(v.exitCode == 0 && v.ok && v.tags.isEmpty) then return .error s!"post-temper check failed:\n{v.raw}"
+    let run2 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if run2.exitCode != 0 then return .error (failureText "poly-hoist temper run2 failed" run2)
+    match Json.parse run2.stdout.trimAscii.toString with
+    | .ok j => match j.getObjValAs? Bool "ok" with | .ok true => pure () | _ => return .error s!"poly-hoist run2 ok!=true: {run2.stdout}"
+    | .error e => return .error s!"invalid JSON from poly-hoist run2 ({e})\n{run2.stdout}"
+    if (← IO.FS.readFile (dir / mod1)) != mod1After || (← IO.FS.readFile (dir / domainFile)) != domAfter ||
+       (← IO.FS.readFile (dir / inspectFile)) != mod2After then
+      return .error "poly-hoist temper was NOT byte-identical on Run 2"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
 private def runTemperGenericSopE2E (ops : HarnessOps) (searchPathMutex : Std.Mutex Unit)
     (scratch : System.FilePath) : IO (Except String Unit) := do
@@ -6014,8 +6015,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runPathDepSmugglingE2E ops bin template scratch lakeEnv "evil_std" "evilstd" "EvilStd" "Std.Data.Evil" "Std/Data/Evil.lean"),
     ("provenance / Batteries.Evil path-dep smuggling refused (provenance defeats prefix heuristic)",
       runPathDepSmugglingE2E ops bin template scratch lakeEnv "evil_bat" "evilbat" "EvilBat" "Batteries.Evil" "Batteries/Evil.lean"),
-    ("temper-poly-hoist / Pass A dependent MetaM polymorphic hoisting, strict shrink, zero warnings & idempotence",
-      runTemperPolyHoistE2E searchPathMutex scratch),
+    ("temper-poly-hoist / Pass A 2-module CLI E2E (A1-A4: wrappers, same-file unfold, FVar proj, declValEqns, guarded unfold; split, check & idempotence)",
+      runTemperPolyHoistE2E ops bin template scratch lakeEnv),
     ("temper-generic-sop / Pass B flat SOP bind-ladder factoring, indexed family refusal, zero warnings & idempotence",
       runTemperGenericSopE2E ops searchPathMutex scratch),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
