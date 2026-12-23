@@ -296,7 +296,7 @@ private def recordPostTemperStamps
 
 private def temperSingleFilePass (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
-    (allModSources : Std.HashMap String String)
+    (modUnfoldTargets : Std.HashMap String (Std.HashSet Lean.Name))
     (protectedRoots : List ProtectedRoot)
     (protectedClosureNames : List Lean.Name)
     (protectedDefNames : Std.HashSet String)
@@ -324,7 +324,7 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
   let (preBuiltElab, modProtectedRoots) :=
     AspergillusV2.Temper.BundleShrinkSupport.mkPrebuiltBaselineElab baseEnv preEnv modConsts protectedRoots
   let extUnfoldedDefs :=
-    AspergillusV2.Temper.BundleShrinkSupport.collectExternallyUnfoldedDecls preEnv modName allModSources
+    AspergillusV2.Temper.BundleShrinkSupport.collectExternallyUnfoldedDecls preEnv modName modUnfoldTargets
   let protectedNameSet : Std.HashSet String :=
     protectedClosureNames.foldl (fun s n => s.insert n.toString) {}
   -- Pass 0.5: `SopRefinedEquiv` factoring directly over `InductiveVal`/`ConstructorVal` (`numIndices = 0`).
@@ -445,6 +445,58 @@ private def runWorkerTemperBatch (repoRoot : System.FilePath) (batch : List Stri
     let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
     return .error s!"isolated temper worker for '{batchArg}' exited {code}: {detail}"
 
+/-- Parse one module's commands, trying the cheapest parser environment first: the already-loaded
+    repository env, then one shared `Init` parser env (`initEnvRef`), then the module's own imports.
+    Each step runs only when the previous one reports a parse error. -/
+private def parseModuleCommandsWithFallback (loaded : LoadedRepoEnv)
+    (initEnvRef : IO.Ref (Option Lean.Environment)) (relPath : String) (sb : SourceBytes) :
+    ExceptT String IO (List ParsedCommand) := do
+  let preload (imports : Array Lean.Import) : ExceptT String IO Lean.Environment :=
+    ExceptT.mk <| AspergillusV2Shell.TemperOps.preloadEnvWithParsers loaded.searchPath imports
+  let parseWith (env : Lean.Environment) : ExceptT String IO (List ParsedCommand) := do
+    let (_, cmds) ← ExceptT.mk <|
+      AspergillusV2Shell.TemperOps.parseCommandsWithSpans env relPath sb
+    return cmds
+  try parseWith loaded.env
+  catch _ : String =>
+    let initEnv ←
+      match ← initEnvRef.get with
+      | some e => pure e
+      | none =>
+        let e ← preload #[{ module := `Init }]
+        initEnvRef.set (some e)
+        pure e
+    try parseWith initEnv
+    catch _ : String =>
+      let imports ← ExceptT.mk <| AspergillusV2Shell.TemperOps.parseModuleImports relPath sb
+      parseWith (← preload imports)
+
+/-- `unfold`/`delta`/`simp`/`rw` targets of every checked module, each module parsed once.
+    In-memory sources from `metaMap` take priority over the files on disk. -/
+private def collectModUnfoldTargets (repoRoot : System.FilePath) (loaded : LoadedRepoEnv)
+    (metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray)) :
+    IO (Std.HashMap String (Std.HashSet Lean.Name) × List NonEmptyText) := do
+  let initEnvRef ← IO.mkRef (none : Option Lean.Environment)
+  let mut targets : Std.HashMap String (Std.HashSet Lean.Name) := {}
+  let mut diags : List NonEmptyText := []
+  for (modName, relPath) in loaded.disc.modToRelPath.toList do
+    let parsed ← ExceptT.run do
+      let bytes ←
+        match metaMap[modName]? with
+        | some (_, _, _, bs) => pure bs
+        | none =>
+          match ← (IO.FS.readBinFile (repoRoot / System.FilePath.mk relPath)).toBaseIO with
+          | .ok bs => pure bs
+          | .error e => throw s!"{e}"
+      let sb ← ExceptT.mk <| pure (SourceBytes.parse bytes)
+      parseModuleCommandsWithFallback loaded initEnvRef relPath sb
+    match parsed with
+    | .ok cmds =>
+      targets := targets.insert modName
+        (AspergillusV2.Temper.BundleShrinkSupport.collectTacticUnfoldTargets cmds)
+    | .error e => diags := mkDiag "unfold-targets: " s!"'{relPath}': {e}" :: diags
+  return (targets, diags.reverse)
+
 /-- Execute one shared-`.olean`-base batch in-process:
     - Sibling modules sharing the exact same normalized import tuple reuse ONE immutable `baseEnv`.
     - Linearly chained modules (`imports(B) == imports(A) ∪ {A}`) reuse `postEnv_A.setMainModule B`
@@ -453,7 +505,7 @@ private def runWorkerTemperBatch (repoRoot : System.FilePath) (batch : List Stri
 private def runBatchInProcess
     (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
-    (allModSources : Std.HashMap String String)
+    (modUnfoldTargets : Std.HashMap String (Std.HashSet Lean.Name))
     (roots : List ProtectedRoot)
     (protectedClosureNames : List Lean.Name)
     (protectedDefNames : Std.HashSet String)
@@ -500,7 +552,7 @@ private def runBatchInProcess
         match cacheDir?, envDigestMap[modName]? with
         | some dir, some envDig => some (dir, envDig)
         | _, _ => none
-      match ← temperSingleFilePass searchPath preEnv allModSources roots protectedClosureNames protectedDefNames
+      match ← temperSingleFilePass searchPath preEnv modUnfoldTargets roots protectedClosureNames protectedDefNames
           bloatHotspotNames glossaryText modName relPath imports
           (hoistMods.contains modName) (bundleMods.contains modName)
           preloadedBaseEnv? declCacheCtx? origBytes with
@@ -794,17 +846,13 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   match batches with
   | [] => pure ()
   | [singleBatch] =>
-    let mut allModSources : Std.HashMap String String := {}
-    if singleBatch.any curHoistMods.contains then
-      for (mn, relPath) in curLoaded.disc.modToRelPath.toList do
-        match curMetaMap[mn]? with
-        | some (_, _, _, bs) =>
-          if let some txt := String.fromUTF8? bs then
-            allModSources := allModSources.insert mn txt
-        | none =>
-          if let .ok txt ← (IO.FS.readFile (repoRoot / System.FilePath.mk relPath)).toBaseIO then
-            allModSources := allModSources.insert mn txt
-    match ← runBatchInProcess curLoaded.searchPath curLoaded.env allModSources roots protectedClosureNames
+    let (modUnfoldTargets, unfoldDiags) ←
+      if singleBatch.any curHoistMods.contains then
+        collectModUnfoldTargets repoRoot curLoaded curMetaMap
+      else
+        pure ({}, [])
+    diags := diags ++ unfoldDiags
+    match ← runBatchInProcess curLoaded.searchPath curLoaded.env modUnfoldTargets roots protectedClosureNames
         protectedDefNames curBloatHotspots glossaryText curMetaMap importKeysMap localDepsMap
         curHoistMods curBundleMods (cacheCtx?.map (·.1)) preEnvDigestMap singleBatch with
     | .error e =>
