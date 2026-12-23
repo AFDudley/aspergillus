@@ -5573,12 +5573,12 @@ private def runTemperParSharedE2E (ops : HarnessOps) (bin template scratch : Sys
 
   -- 2. CLI `--module` batch parsing assertions:
   match AspergillusV2.Cli.parseArgs ["temper", "--module", "ModA,ModB", "."] with
-  | .ok ⟨_, .temper .apply (.batch ms) .rebuildAndVerify _⟩ =>
+  | .ok ⟨_, .temper .apply (.batch ms) .rebuildAndVerify _ _⟩ =>
     if ms.toList.map (·.raw) != ["ModA", "ModB"] then
       return .error s!"unexpected --module batch list: {repr ms}"
   | other => return .error s!"expected --module ModA,ModB batch parse, got {repr other}"
   match AspergillusV2.Cli.parseArgs ["temper", "--module", "ModA", "."] with
-  | .ok ⟨_, .temper .apply (.single m) .rebuildAndVerify _⟩ =>
+  | .ok ⟨_, .temper .apply (.single m) .rebuildAndVerify _ _⟩ =>
     if m.raw != "ModA" then
       return .error s!"unexpected --module single name: {m.raw}"
   | other => return .error s!"expected --module ModA single parse, got {repr other}"

@@ -1,4 +1,5 @@
 import AspergillusV2.Types.Values
+import AspergillusV2.WorkspaceLayout
 
 /-!
   Core closed domain types (`AspergillusV2.Types.Domain`).
@@ -8,6 +9,7 @@ import AspergillusV2.Types.Values
 namespace AspergillusV2.Types.Domain
 
 open AspergillusV2.Types.Values
+open AspergillusV2.WorkspaceLayout
 
 /-- Closed enumeration of external host tools invoked by `AspergillusV2Shell.ExternalTool`. -/
 inductive ExternalTool where
@@ -17,9 +19,11 @@ inductive ExternalTool where
   | aspergillusSelf
   deriving Repr, BEq, DecidableEq
 
-/-- Validated repository root path. -/
+/-- Validated repository root path and workspace scope policy. -/
 structure TargetRepo where
-  path : NonEmptyText
+  path           : NonEmptyText
+  pkgScope       : PackageScope := .repoRoot
+  replayExternal : ExternalReplayPolicy := .localOnly
   deriving Repr, BEq, DecidableEq
 
 /-- Closed refusal payload for shell-boundary and CLI failures. -/

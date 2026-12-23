@@ -49,10 +49,12 @@ open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
 open AspergillusV2.TypeDoctrine
+open AspergillusV2.WorkspaceLayout
 open AspergillusV2Shell.Store
 open AspergillusV2Shell.Doctrine
 
-private def resolveRepoPath (selection : RepoSelection) : IO Event := do
+private def resolveRepoPath (selection : RepoSelection) (pkgScope : PackageScope)
+    (replayExternal : ExternalReplayPolicy) : IO Event := do
   let remedy := NonEmptyText.ofLiteral "pass an existing readable repository directory"
   match ← (IO.FS.realPath (System.FilePath.mk selection.rawPath)).toBaseIO with
   | .error e =>
@@ -60,7 +62,7 @@ private def resolveRepoPath (selection : RepoSelection) : IO Event := do
   | .ok abs =>
     match NonEmptyText.parse abs.toString with
     | .error e => pure (.repoPathRefused (mkRefusal "repo path: " e remedy))
-    | .ok path => pure (.repoPathResolved ⟨path⟩)
+    | .ok path => pure (.repoPathResolved { path, pkgScope, replayExternal })
 
 private def runDoctrine (repo : TargetRepo) : IO Event := do
   let remedy := NonEmptyText.ofLiteral "inspect the repository build graph and rerun"
@@ -1143,9 +1145,9 @@ private def runTemperAudit (tMode : TemperMode) (modSel : ModuleSelection)
         buildTemperAuditEvent repoRoot loaded targetMods roots.length certVerdict enforcesDiags
 
 private def executeEffect : Effect → IO Event
-  | .resolveRepoPath selection            => resolveRepoPath selection
-  | .runDoctrineCheck repo                => runDoctrine repo
-  | .runTemperCheck tMode modSel rb repo  => runTemperAudit tMode modSel rb repo
+  | .resolveRepoPath selection pkgScope replayExternal => resolveRepoPath selection pkgScope replayExternal
+  | .runDoctrineCheck repo                             => runDoctrine repo
+  | .runTemperCheck tMode modSel rb repo               => runTemperAudit tMode modSel rb repo
 
 /-- Drive the machine to a terminal outcome; terminates by `State.rank`. The executor is a
     parameter so the recursion's equation lemmas never reach the Lake-backed effect handlers. -/
