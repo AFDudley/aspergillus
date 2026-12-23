@@ -1553,12 +1553,6 @@ theorem hoistCandidatePlan_strict_shrink (plan : HoistCandidatePlan)
   rcases plan.strictShrink with ⟨hDag, hCst⟩
   exact ⟨hDag, hCst, Or.inl ⟨hCst, Nat.le_of_lt hDag⟩⟩
 
-/-- Every accepted `HoistCandidatePlan` rewrites at least two clone members.
-    Enforces: INV-TEMP-06 -/
-theorem hoistCandidatePlan_members_ge_two (plan : HoistCandidatePlan) :
-    2 ≤ plan.memberEdits.length :=
-  plan.memberCountGeTwo
-
 /-- Every pair of distinct clusters returned by `selectNonOverlappingClusters` has strictly
     disjoint declaration member names.
     Enforces: INV-TEMP-06 -/

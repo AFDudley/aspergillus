@@ -1550,22 +1550,6 @@ def forbiddenRecursorNote (baseElab candRes : ElabCandidateResult) : String :=
 
 /-! ### Section 6: Kernel Theorems (`INV-TEMP-06`) -/
 
-/-- No protected root from `Certificate` is ever included in `ReexportPlan.deleted`.
-    Enforces: INV-TEMP-06 -/
-theorem reexportPlan_preserves_protected (plan : ReexportPlan)
-    (r : ProtectedRoot) (hr : r ∈ plan.protectedRoots)
-    (c : ReexportCandidate) (hc : c ∈ plan.deleted) :
-    c.wrapperName ≠ r.name :=
-  plan.protectedPreserved r hr c hc
-
-/-- No protected root from `Certificate` is ever included in `DupTheoremPlan.deletions`.
-    Enforces: INV-TEMP-06 -/
-theorem dupTheoremPlan_preserves_protected (plan : DupTheoremPlan)
-    (r : ProtectedRoot) (hr : r ∈ plan.protectedRoots)
-    (d : DupTheoremDeletion) (hd : d ∈ plan.deletions) :
-    d.dupKernel ≠ r.name :=
-  plan.protectedPreserved r hr d hd
-
 /-- Every `ReexportPlan` carries pairwise non-overlapping sorted patches.
     Enforces: INV-TEMP-06 -/
 theorem reexportPlan_patches_disjoint (plan : ReexportPlan) :
@@ -1619,12 +1603,6 @@ theorem isOuterParenthesized_whole : isOuterParenthesized "(a + b)" = true := by
 theorem aliasPlanResult_patches_disjoint (res : AliasPlanResult) :
     DisjointRawSpans res.patches.patches :=
   res.patches.disjoint
-
-/-- Every lowered `ScalarIfChainCandidate` has at least two arms by construction.
-    Enforces: INV-TEMP-06 -/
-theorem scalarIfChain_arms_ge_two (cand : ScalarIfChainCandidate) :
-    2 ≤ cand.arms.length :=
-  cand.armCountGeTwo
 
 /-- Fixed fallback tactic order is exact (`rfl`, `simp`, `omega`, `grind`, `aesop`). -/
 @[simp] theorem tacticFallback_exact_order :
