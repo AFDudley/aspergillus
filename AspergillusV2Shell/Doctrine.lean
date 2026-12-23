@@ -42,7 +42,7 @@ private def listRepoLeanFilesAt (repoRoot : System.FilePath) : IO (Except String
   match NonEmptyText.parse repoRoot.toString with
   | .error e => return .error e
   | .ok pathNE =>
-    match ← (listRepoLeanFiles.run ⟨pathNE⟩).run with
+    match ← (listRepoLeanFiles.run { path := pathNE }).run with
     | .ok files => return .ok files
     | .error r  => return .error r.reason.raw
 

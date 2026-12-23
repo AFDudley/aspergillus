@@ -27,6 +27,7 @@ open AspergillusV2.TypeDoctrine
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
+open AspergillusV2.WorkspaceLayout
 
 /-- Closed process exit classification. -/
 inductive ExitCode where
@@ -69,7 +70,7 @@ end EffectTag
 
 /-- Closed shell effect requested by the machine. -/
 inductive Effect where
-  | resolveRepoPath  (selection : RepoSelection)
+  | resolveRepoPath  (selection : RepoSelection) (pkgScope : PackageScope) (replayExternal : ExternalReplayPolicy)
   | runDoctrineCheck (repo : TargetRepo)
   | runTemperCheck   (temperMode : TemperMode) (modSel : ModuleSelection) (rebuild : RebuildPolicy) (repo : TargetRepo)
   deriving Repr, BEq, DecidableEq
@@ -77,7 +78,7 @@ inductive Effect where
 namespace Effect
 
 def tag : Effect → EffectTag
-  | .resolveRepoPath _      => .resolveRepoPath
+  | .resolveRepoPath _ _ _  => .resolveRepoPath
   | .runDoctrineCheck _     => .runDoctrineCheck
   | .runTemperCheck _ _ _ _ => .runTemperCheck
 
@@ -477,10 +478,12 @@ def protocolFault : Refusal where
 
 /-- Route the parse result: refuse, show help, or request repository resolution. -/
 def startFrom : Except CliParseError CliInvocation → StepResult
-  | .error e                        => .halt .text (.parseError e)
-  | .ok ⟨mode, .help⟩               => .halt mode .help
-  | .ok ⟨mode, .check sel⟩          => .emit (.awaitingRepoPath mode .check) (.resolveRepoPath sel)
-  | .ok ⟨mode, .temper tm ms rb sel⟩ => .emit (.awaitingRepoPath mode (.temper tm ms rb)) (.resolveRepoPath sel)
+  | .error e                                  => .halt .text (.parseError e)
+  | .ok ⟨mode, .help⟩                         => .halt mode .help
+  | .ok ⟨mode, .check pkgScope replay sel⟩    =>
+    .emit (.awaitingRepoPath mode .check) (.resolveRepoPath sel pkgScope replay)
+  | .ok ⟨mode, .temper tm ms rb pkgScope sel⟩ =>
+    .emit (.awaitingRepoPath mode (.temper tm ms rb)) (.resolveRepoPath sel pkgScope .localOnly)
 
 /-- Total transition function (zero catch-all arms).
     Enforces: INV-CORE-01 -/
@@ -559,10 +562,10 @@ def runEvents (s : State) : List Event → State
 theorem startFrom_rank_lt (r : Except CliParseError CliInvocation) :
     (startFrom r).nextState.rank < State.awaitingArgs.rank := by
   match r with
-  | .error _                => simp [startFrom, StepResult.nextState, State.rank]
-  | .ok ⟨_, .help⟩          => simp [startFrom, StepResult.nextState, State.rank]
-  | .ok ⟨_, .check _⟩       => simp [startFrom, StepResult.nextState, State.rank]
-  | .ok ⟨_, .temper _ _ _ _⟩ => simp [startFrom, StepResult.nextState, State.rank]
+  | .error _                   => simp [startFrom, StepResult.nextState, State.rank]
+  | .ok ⟨_, .help⟩             => simp [startFrom, StepResult.nextState, State.rank]
+  | .ok ⟨_, .check _ _ _⟩      => simp [startFrom, StepResult.nextState, State.rank]
+  | .ok ⟨_, .temper _ _ _ _ _⟩ => simp [startFrom, StepResult.nextState, State.rank]
 
 /-- Strict termination (`INV-TEMP-02`): every transition out of a
     non-terminal state strictly decreases `rank`.
@@ -649,7 +652,7 @@ theorem step_temper_findings_never_clean (mode : OutputMode) (repo : TargetRepo)
       step_done_absorbing mode (.temperFindings summary items) evs
   exact ⟨h, fun s2 => by simp [h]⟩
 
-private def sampleRepo : TargetRepo := ⟨NonEmptyText.ofLiteral "/repo"⟩
+private def sampleRepo : TargetRepo := { path := NonEmptyText.ofLiteral "/repo" }
 
 private def sampleRefusal : Refusal :=
   ⟨NonEmptyText.ofLiteral "sample reason", NonEmptyText.ofLiteral "sample remedy"⟩
