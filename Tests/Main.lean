@@ -5371,15 +5371,18 @@ private def runTemperCacheKeyE2E (scratch : System.FilePath) : IO (Except String
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- Load `Init` with `loadExts := true`. -/
+private def loadInitEnv (searchPathMutex : Std.Mutex Unit) : IO Lean.Environment :=
+  searchPathMutex.atomically fun _ => do
+    let sp ← Lean.searchPathRef.get
+    match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `Init }] with
+    | .ok e => pure e
+    | .error e => throw (IO.userError s!"preloadEnvWithParsers failed: {e}")
+
 /-- Load the `Init` parser environment once and return a parser from fixture text to commands. -/
 private def initFixtureParser (searchPathMutex : Std.Mutex Unit) :
     IO (String → IO (Except String (List AspergillusV2.ShellSupport.ParsedCommand))) := do
-  let env ←
-    searchPathMutex.atomically fun _ => do
-      let sp ← Lean.searchPathRef.get
-      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `Init }] with
-      | .ok e => pure e
-      | .error e => throw (IO.userError s!"preloadEnvWithParsers failed: {e}")
+  let env ← loadInitEnv searchPathMutex
   return fun src => do
     match SourceBytes.parse src.toUTF8 with
     | .error e => return .error e
@@ -5441,6 +5444,30 @@ private def runUnfoldTargetExtraction (searchPathMutex : Std.Mutex Unit) :
   let hasSuffix := AspergillusV2.Temper.BundleShrinkSupport.nameHasSuffix
   if hasSuffix `Foo.reparse `parse || hasSuffix `parse `Foo.parse || hasSuffix `Foo.parse .anonymous then
     return .error "nameHasSuffix accepted a non-component suffix"
+  return .ok ()
+
+/-- `isUnusedLinterMessage` reads linter tags, not prose: a deprecation warning whose text mentions
+    unused variables and simp arguments is refused; each real unused-code warning is accepted. -/
+private def runTemperLinterTags (searchPathMutex : Std.Mutex Unit) : IO (Except String Unit) := do
+  let env ← loadInitEnv searchPathMutex
+  let src :=
+    "set_option linter.unusedSimpArgs true\n" ++
+    "set_option linter.unusedVariables true\n" ++
+    "@[deprecated \"unused variable and unused simp argument\" (since := \"2026-01-01\")] def oldFn : Nat := 1\n" ++
+    "theorem t (x : Nat) : oldFn = 1 := by simp [oldFn, Nat.add_zero]\n"
+  let st ← Lean.Elab.IO.processCommands (Lean.Parser.mkInputContext src "LinterTags.lean") {}
+    (Lean.Elab.Command.mkState env {} {})
+  let msgs := st.commandState.messages
+  let verdicts (kind : Lean.Name) : List Bool :=
+    msgs.toList.filter (fun m => m.severity == .warning && m.kind == kind)
+      |>.map AspergillusV2.Temper.BundleShrinkSupport.isUnusedLinterMessage
+  let deprecated := verdicts `Lean.Linter.deprecatedAttr
+  let unusedVars := verdicts `linter.unusedVariables
+  let unusedSimp := verdicts `linter.unusedSimpArgs
+  if msgs.hasErrors || !deprecated.contains false || deprecated.contains true ||
+      unusedVars != [true] || unusedSimp != [true] then
+    let rendered ← msgs.toList.mapM fun m => do return s!"[{m.kind}] {← m.toString}"
+    return .error s!"deprecated={deprecated}, unusedVariables={unusedVars}, unusedSimpArgs={unusedSimp}\n{String.intercalate "\n" rendered}"
   return .ok ()
 
 /-- `syntaxHasMultiStepProof` and `syntaxHasElseIfChain` over the real Lean parser: comments, string
@@ -6218,6 +6245,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runUnfoldTargetExtraction searchPathMutex),
     ("temper-candidate-syntax / CST multi-step `by` and `else if` chain predicates ignore comments & strings, cover every spelling",
       runTemperCandidateSyntax searchPathMutex),
+    ("temper-linter-tags / unusedSimpArgs & unusedVariables warnings matched by linter tag, deprecation text naming them refused",
+      runTemperLinterTags searchPathMutex),
     ("temper-par-shared / planSharedBaseBatches, --module A,B shared-base batch worker, intra-file parallel probe determinism & idempotence",
       runTemperParSharedE2E ops bin template scratch searchPathMutex lakeEnv),
     ("temper-cache-cli / module + decl content-addressed cache stamps, cold/cached speedup, byte-identity & 1-byte invalidation",

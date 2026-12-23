@@ -336,12 +336,13 @@ def selectDisjointEdits (edits : List AspergillusV2.Contraction.SpanEdit) :
 def isHaveOrLetEdit (e : AspergillusV2.Contraction.SpanEdit) : Bool :=
   isRemovableHaveOrLetKind (parseDottedName e.anchor.nodeKind.raw)
 
-def isUnusedDiagnosticText (txt : String) : Bool :=
-  (txt.splitOn "unused simp argument").length > 1 ||
-  (txt.splitOn "This simp argument is unused").length > 1 ||
-  (txt.splitOn "unused variable").length > 1 ||
-  (txt.splitOn "unusedSimpArgs").length > 1 ||
-  (txt.splitOn "unusedVariables").length > 1
+def isUnusedLinterTag (nm : Lean.Name) : Bool :=
+  nm == `linter.unusedSimpArgs || nm == `linter.unusedVariables
+
+/-- True iff `msg` is a warning tagged by `linter.unusedSimpArgs` or `linter.unusedVariables`. -/
+def isUnusedLinterMessage (msg : Lean.Message) : Bool :=
+  msg.severity == .warning &&
+  (isUnusedLinterTag msg.kind || msg.data.hasTag isUnusedLinterTag)
 
 /-- O(N) pure derivation of intra-module hoist candidate modules directly from an already-computed
     `DedupeReport` plus sibling shared-leaf method stems (zero duplicate `AntiUnify`/`Stitch`). -/
