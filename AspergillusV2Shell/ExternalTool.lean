@@ -88,6 +88,11 @@ instance : FromJson HostConfig where
         | "lake"       => do pure { cfg with lake       := some (← parseToolOverrideValue key val) }
         | "curl"       => do pure { cfg with curl       := some (← parseToolOverrideValue key val) }
         | "podman"     => do pure { cfg with podman     := some (← parseToolOverrideValue key val) }
+        -- Valid `exophial5` shared `~/.exophial/host.json` keys (closed schema, non-tool keys ignored by standalone aspergillus).
+        | "agy" | "claude" | "workerEnv" | "leanCache" | "lakePackages"
+        | "oracleEndpoint" | "redTeamEndpoints" | "maxWorkerSlots" | "replayMemoryLimit"
+        | "redTeamParallelism" | "containerLeanThreads" | "proposerBudgetMs"
+        | "proposerBudgetTokens" | "repos" => pure cfg
         | _            => throw s!"unknown key '{key}' in host.json"
     | _ => throw "host.json must contain a JSON object at top level"
 

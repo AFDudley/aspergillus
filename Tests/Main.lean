@@ -6158,31 +6158,40 @@ private def runNestedMonorepoAndPinnedExtE2E (ops : HarnessOps) (bin template sc
     (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
   let nonce ← IO.monoNanosNow
   let (mono, stateHome) := (scratch / s!"nested-mono-{nonce}", scratch / s!"nested-state-{nonce}")
-  let (subDir, extDir) := (mono / "subpkg", mono / "subpkg" / ".lake" / "packages" / "ext_dep")
-  let env := lakeEnv ++ #[("XDG_STATE_HOME", some stateHome.toString)]
+  let fakeHome := stateHome / "home"
+  let (subDir, extDir) := (mono / "subpkg", mono / "subpkg" / ".lake" / "packages" / "ext-dep")
+  let origElanHome ← do
+    match ← IO.getEnv "ELAN_HOME" with
+    | some e => pure e
+    | none => pure ((match ← IO.getEnv "HOME" with | some h => h | none => "") ++ "/.elan")
+  let env := lakeEnv ++ #[("XDG_STATE_HOME", some stateHome.toString), ("HOME", some fakeHome.toString)]
   let checkSub (extra : Array String := #[]) := runCheck ops bin mono env (#["--package", "subpkg"] ++ extra)
   let expectCleanSub (label : String) (v : Verdict) : Except String Unit :=
     if let .error m := expectClean v then .error s!"{label}: {m}"
     else if !hasSub v.raw "\"violations\":[]" then .error s!"{label}: missing violations:[]\n{v.raw}"
     else .ok ()
   try
-    IO.FS.createDirAll extDir; IO.FS.createDirAll stateHome
+    IO.FS.createDirAll extDir; IO.FS.createDirAll stateHome; IO.FS.createDirAll (fakeHome / ".exophial")
+    if (← (System.FilePath.mk origElanHome).pathExists) then
+      mustSucceed "symlink .elan" (← ops.runCmd "ln" #["-s", origElanHome, (fakeHome / ".elan").toString] "." #[])
+    IO.FS.writeFile (fakeHome / ".exophial" / "host.json")
+      "{\"lakePackages\":\"/var/tmp\",\"leanCache\":\"/var/tmp\",\"maxWorkerSlots\":4,\"repos\":[]}\n"
     for (p, c) in [(".gitignore", ".lake/\n"),
-        ("lakefile.lean", "import Lake\nopen Lake DSL\npackage ext_dep where\n  leanOptions := #[⟨`autoImplicit, true⟩, ⟨`warningAsError, false⟩]\n@[default_target]\nlean_lib ExtDep where\n"),
+        ("lakefile.lean", "import Lake\nopen Lake DSL\npackage «ext-dep» where\n  leanOptions := #[⟨`autoImplicit, true⟩, ⟨`warningAsError, false⟩]\n@[default_target]\nlean_lib ExtDep where\n"),
         ("ExtDep.lean", "namespace ExtDep\ndef extId (x : α) : α := x\ndef extBanner (unused : Nat) : String := \"ext-banner-v1\"\nend ExtDep\n")] do
       applyEdit extDir (.write p c)
-    initGitRepo ops extDir "ext_dep" "ext_dep"
+    initGitRepo ops extDir "ext-dep" "ext-dep"
     let revOut ← runIn ops extDir "git" #["rev-parse", "HEAD"]
-    mustSucceed "ext_dep rev-parse" revOut
+    mustSucceed "ext-dep rev-parse" revOut
     let extRev := revOut.stdout.trimAscii.toString
     let subLake := mkStrictLakefile "subpkg" ["SubDomain", "SubInspect", "SubShell", "sub_app", "sub_tests"] "sub_tests"
       [("inspectionLib", "\"SubInspect\""), ("shellLib", "\"SubShell\"")] ["SubDomain", "SubInspect", "SubShell"]
       [("sub_app", "SubMain"), ("sub_tests", "Tests.Main")] ++
-      s!"\n[[require]]\nname = \"ext_dep\"\ngit = \"https://example.invalid/ext_dep.git\"\nrev = \"{extRev}\"\n"
+      s!"\n[[require]]\nname = \"ext-dep\"\ngit = \"https://example.invalid/ext-dep.git\"\nrev = \"{extRev}\"\n"
     let manifest := (Json.mkObj [("version", "1.3.0"), ("packagesDir", ".lake/packages"), ("name", "subpkg"),
       ("lakeDir", ".lake"), ("fixedToolchain", false), ("packages", Json.arr #[Json.mkObj [
-        ("url", "https://example.invalid/ext_dep.git"), ("type", "git"), ("subDir", .null), ("scope", ""),
-        ("rev", extRev), ("name", "ext_dep"), ("manifestFile", "lake-manifest.json"),
+        ("url", "https://example.invalid/ext-dep.git"), ("type", "git"), ("subDir", .null), ("scope", ""),
+        ("rev", extRev), ("name", "«ext-dep»"), ("manifestFile", "lake-manifest.json"),
         ("inputRev", extRev), ("inherited", false), ("configFile", "lakefile.lean")]])]).compress ++ "\n"
     for (p, c) in [(".gitignore", ".lake/\n"),
         ("subtrees.tsv", "# vendored subtrees\nguarded_sub\tupstream\tmain\nsubpkg/guarded_sub\tupstream\tmain\n"),

@@ -509,7 +509,7 @@ private def collectTomlRequireEntries (tbl : Lake.Toml.Table) (remedy : NonEmpty
       | some (.string _ s) => return trimNonEmpty? s
       | some _ =>
         throw (mkRefusal "build-graph: " s!"[[require]].{fieldLabel} in lakefile.toml must be a string" remedy)
-    let name ← optStr `name "name"
+    let name := (← optStr `name "name").map normalizePackageName
     let path ← match ← optStr `path "path" with
       | some p => pure (some p)
       | none => optStr `dir "dir"
@@ -552,7 +552,7 @@ private def collectManifestDepEntries (baseDir manifestPath : System.FilePath) (
         for entry in ps do
           let .obj pobj := entry
             | throw (mkRefusal "build-graph: " s!"non-object entry in 'packages' array of {manifestPath}" remedy)
-          let pkgName := match jsonStr? pobj "name" with | some s => s | none => "<unnamed>"
+          let pkgName := match jsonStr? pobj "name" with | some s => normalizePackageName s | none => "<unnamed>"
           entries := {
             name       := pkgName
             pkgType    := match jsonStr? pobj "type" with | some s => s | none => ""

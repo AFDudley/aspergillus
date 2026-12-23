@@ -105,6 +105,18 @@ inductive ModuleProvenance where
 def isHexSha40 (s : String) : Bool :=
   s.length == 40 && s.toList.all fun c => ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
 
+/-- Strip Lean `«...»` escape delimiters from a single package-name segment. -/
+def unescapePackageSegment (seg : String) : String :=
+  if seg.startsWith "«" && seg.endsWith "»" && seg.toList.length ≥ 2 then
+    String.ofList ((seg.toList.drop 1).dropLast)
+  else seg
+
+/-- Strip Lean `«...»` escape delimiters from each `.`-separated package-name segment, matching
+    Lake's unescaped directory naming (`Name.toString (escape := false)`). -/
+def normalizePackageName (raw : String) : String :=
+  let t := raw.trimAscii.toString
+  String.intercalate "." ((t.splitOn ".").map unescapePackageSegment)
+
 def classifyManifestDep (pkgType : String) (isLocalGitUrl : Bool) (rev? : Option String)
     (overrideInNixStore : Bool) : DepTrustClass :=
   if overrideInNixStore then .pinnedExternalReadOnly
