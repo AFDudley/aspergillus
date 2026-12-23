@@ -5371,6 +5371,73 @@ private def runTemperCacheKeyE2E (scratch : System.FilePath) : IO (Except String
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- `unfold`/`delta`/`simp`/`rw` target extraction over the real Lean parser: comments and string
+    literals yield nothing; every tactic and `conv` spelling yields its target. -/
+private def runUnfoldTargetExtraction (searchPathMutex : Std.Mutex Unit) :
+    IO (Except String Unit) := do
+  let env ←
+    searchPathMutex.atomically fun _ => do
+      let sp ← Lean.searchPathRef.get
+      match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `Init }] with
+      | .ok e => pure e
+      | .error e => throw (IO.userError s!"preloadEnvWithParsers failed: {e}")
+  let targetsOf (src : String) : IO (Except String (Std.HashSet Lean.Name)) := do
+    match SourceBytes.parse src.toUTF8 with
+    | .error e => return .error e
+    | .ok sb =>
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans env "Unfold.lean" sb with
+      | .error e => return .error s!"{e}\n{src}"
+      | .ok (_, cmds) =>
+        return .ok (AspergillusV2.Temper.BundleShrinkSupport.collectTacticUnfoldTargets cmds)
+  let thm (tac : String) : String := s!"theorem t (h : a = b) : a = b := by\n  {tac}\n"
+  let cases : List (String × List Lean.Name) := [
+    -- Text that only looks like a tactic.
+    ("/- unfold Foo.parse -/\ndef x := 1\n", []),
+    ("-- simp [Foo.parse]\ndef x := 1\n", []),
+    ("def doc : String := \"rw [Foo.parse]\"\n", []),
+    (thm "simp [-Foo.parse]", []),
+    (thm "exact Foo.parse", []),
+    -- Locations and rule arguments are not targets.
+    (thm "unfold Foo.parse at h", [`Foo.parse]),
+    (thm "rw [Foo.parse x (y z)]", [`Foo.parse]),
+    -- `unfold` / `delta`.
+    (thm "unfold\n    Foo.parse", [`Foo.parse]),
+    (thm "unfold Foo.parse Foo.render", [`Foo.parse, `Foo.render]),
+    (thm "delta Foo.parse", [`Foo.parse]),
+    (thm "conv => lhs; unfold Foo.parse", [`Foo.parse]),
+    (thm "conv => lhs; delta Foo.parse", [`Foo.parse]),
+    -- `simp` family.
+    (thm "simp (config := { decide := true, maxSteps := 10000 }) only [Foo.parse]", [`Foo.parse]),
+    (thm "simp [↓ ← Foo.parse, (Foo.render), @Foo.size, *]", [`Foo.parse, `Foo.render, `Foo.size]),
+    (thm "simpa [Foo.parse]", [`Foo.parse]),
+    (thm "simpa only [Foo.parse] using h", [`Foo.parse]),
+    (thm "simp_all [Foo.parse]", [`Foo.parse]),
+    (thm "dsimp only [Foo.parse]", [`Foo.parse]),
+    (thm "conv => lhs; simp [Foo.parse]", [`Foo.parse]),
+    (thm "conv => lhs; dsimp [Foo.parse]", [`Foo.parse]),
+    -- `rw` family.
+    (thm "rwa [← Foo.parse]", [`Foo.parse]),
+    (thm "rw [<- Foo.parse, Foo.render.eq_1]", [`Foo.parse, `Foo.render.eq_1]),
+    (thm "erw [Foo.parse]", [`Foo.parse]),
+    (thm "rewrite [Foo.parse]", [`Foo.parse]),
+    (thm "conv => lhs; rw [Foo.parse]", [`Foo.parse])]
+  for (src, expected) in cases do
+    match ← targetsOf src with
+    | .error e => return .error e
+    | .ok got =>
+      if got.size != expected.length || !expected.all got.contains then
+        return .error s!"unfold targets {got.toList}, expected {expected}, for:\n{src}"
+  let strip := AspergillusV2.Temper.BundleShrinkSupport.stripEqSuffix
+  for (nm, expected) in [(`Foo.parse.eq_def, `Foo.parse), (`Foo.parse.eq_12, `Foo.parse),
+      (`Foo.parse.eq_self, `Foo.parse.eq_self), (`Foo.eq_x.parse, `Foo.eq_x.parse),
+      (`eq_def, .anonymous)] do
+    if strip nm != expected then
+      return .error s!"stripEqSuffix {nm} = {strip nm}, expected {expected}"
+  let hasSuffix := AspergillusV2.Temper.BundleShrinkSupport.nameHasSuffix
+  if hasSuffix `Foo.reparse `parse || hasSuffix `parse `Foo.parse || hasSuffix `Foo.parse .anonymous then
+    return .error "nameHasSuffix accepted a non-component suffix"
+  return .ok ()
+
 private def runTemperParSharedE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
     (searchPathMutex : Std.Mutex Unit)
     (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
@@ -6169,6 +6236,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperPremiseBundleAutoE2E ops searchPathMutex scratch),
     ("temper-cache-key / pure SHA-256 NIST vectors, self/toolchain/.olean digests, injective framing, stamp hit & 1-byte invalidation",
       runTemperCacheKeyE2E scratch),
+    ("temper-unfold-targets / CST unfold, delta, simp & rw target extraction ignores comments & strings, covers tactic & conv spellings",
+      runUnfoldTargetExtraction searchPathMutex),
     ("temper-par-shared / planSharedBaseBatches, --module A,B shared-base batch worker, intra-file parallel probe determinism & idempotence",
       runTemperParSharedE2E ops bin template scratch searchPathMutex lakeEnv),
     ("temper-cache-cli / module + decl content-addressed cache stamps, cold/cached speedup, byte-identity & 1-byte invalidation",

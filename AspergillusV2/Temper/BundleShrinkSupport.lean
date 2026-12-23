@@ -409,80 +409,134 @@ def mkPrebuiltBaselineElab (baseEnv preEnv : Environment)
     (baseEnv.find? r.name).isSome || modConsts.contains r.name
   (preElab, modProtRoots)
 
-/-- Extract identifier tokens directly targeted by `unfold <id>` or `simp`/`dsimp`/`rw` `[<id>, ...]`
-    tactic lemma lists in Lean source text. -/
-private def extractUnfoldTokens (src : String) : List String :=
-  let isIdentCh (c : Char) : Bool := c.isAlphanum || c == '_' || c == '.' || c == '\''
-  let parseSeg (seg : String) : List String :=
-    let rec go : List String → List String
-      | [] => []
-      | w :: ws =>
-        let tok := String.ofList (w.toList.takeWhile isIdentCh)
-        if tok.isEmpty || tok == "at" || tok == "in" then []
-        else if tok.length < w.length then [tok]
-        else tok :: go ws
-    go ((seg.splitOn " ").filter (!·.isEmpty))
-  let codeLines := (src.splitOn "\n").map fun rawLine =>
-    match rawLine.splitOn "--" with | code :: _ => code | [] => rawLine
-  let unfoldToks := codeLines.foldl (init := []) fun acc line =>
-    let parts := line.splitOn "unfold "
-    (parts.zip (parts.drop 1)).foldl (init := acc) fun acc' (prev, seg) =>
-      let prevOk := match prev.toList.reverse with | c :: _ => !isIdentCh c | [] => true
-      if prevOk then parseSeg seg ++ acc' else acc'
-  let fullCode := String.intercalate "\n" codeLines
-  let bracketKws := ["simp", "dsimp", "rw", "erw", "delta"]
-  bracketKws.foldl (init := unfoldToks) fun acc kw =>
-    let parts := fullCode.splitOn kw
-    (parts.zip (parts.drop 1)).foldl (init := acc) fun acc' (prev, seg) =>
-      let prevOk := match prev.toList.reverse with | c :: _ => !isIdentCh c | [] => true
-      let nextOk := match seg.toList with | c :: _ => !isIdentCh c || c == '_' | [] => false
-      if !prevOk || !nextOk then acc'
-      else
-        match seg.splitOn "[" with
-        | head :: afterOpen :: _ =>
-          if head.length > 24 || head.contains '\n' || head.contains ';' then acc'
-          else
-            let inside := match afterOpen.splitOn "]" with | b :: _ => b | [] => ""
-            (inside.splitOn ",").foldl (init := acc') fun a item =>
-              let w := ((item.replace "←" " ").replace "<-" " ").trimAsciiStart.toString
-              let tok := String.ofList (w.toList.takeWhile isIdentCh)
-              if tok.isEmpty then a else tok :: a
-        | _ => acc'
+/-- Head identifier of a rewrite-rule term: `f`, `@f`, `f.{u}`, `(f)`, `(f : T)`, and `f x y`
+    all resolve to `f`. Arguments are not targets, and other term shapes name no constant. -/
+private def headIdent? (stx : Lean.Syntax) : Option Lean.Name :=
+  match stx with
+  | .ident _ _ nm _ => some nm
+  | .node _ kind args =>
+    let headIdx? : Option Nat :=
+      if kind == ``Lean.Parser.Term.app || kind == ``Lean.Parser.Term.explicitUniv ||
+          kind == Lean.choiceKind then some 0
+      else if kind == ``Lean.Parser.Term.explicit || kind == ``Lean.Parser.Term.paren ||
+          kind == ``Lean.Parser.Term.typeAscription then some 1
+      else none
+    match headIdx? with
+    | none => none
+    | some i =>
+      match _h : args[i]? with
+      | none => none
+      | some child => headIdent? child
+  | _ => none
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem (Array.mem_of_getElem? _h)
+  simp_wf
+  omega
 
-private def nameMatchesUnfoldSet (toks : Std.HashSet String) (full : String) : Bool :=
-  let rec go (revParts : List String) (acc : String) : Bool :=
-    match revParts with
-    | [] => false
-    | p :: ps =>
-      let cand := if acc.isEmpty then p else p ++ "." ++ acc
-      toks.contains cand || go ps cand
-  go (full.splitOn ".").reverse ""
+/-- Targets named directly by one tactic node: the identifier list of `unfold`/`delta` (never the
+    `at h` location) or the head of a `simp` lemma / `rw` rule term. -/
+private def unfoldTargetsOfNode (kind : Lean.SyntaxNodeKind) (args : Array Lean.Syntax) :
+    List Lean.Name :=
+  if kind == ``Lean.Parser.Tactic.unfold || kind == ``Lean.Parser.Tactic.Conv.unfold ||
+      kind == ``Lean.Parser.Tactic.delta || kind == ``Lean.Parser.Tactic.Conv.delta then
+    match args[1]? with
+    | some (Lean.Syntax.node _ _ ids) => ids.toList.filterMap headIdent?
+    | _ => []
+  else if kind == ``Lean.Parser.Tactic.simpLemma || kind == ``Lean.Parser.Tactic.rwRule then
+    match args.back? with
+    | some term => (headIdent? term).toList
+    | none => []
+  else []
+
+/-- Every constant name targeted by `unfold`, `delta`, a `simp`-family lemma, or a `rw`-family rule
+    anywhere inside `stx` (tactic and `conv` modes). Erased simp lemmas (`-foo`) are not targets. -/
+def collectTacticUnfoldTargetsFromStx (stx : Lean.Syntax) : List Lean.Name :=
+  match stx with
+  | .node _ kind args =>
+    args.attach.foldl (init := unfoldTargetsOfNode kind args) fun acc ⟨child, _⟩ =>
+      collectTacticUnfoldTargetsFromStx child ++ acc
+  | _ => []
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- Union of `collectTacticUnfoldTargetsFromStx` over all commands of a module. -/
+def collectTacticUnfoldTargets (cmds : List ParsedCommand) : Std.HashSet Lean.Name :=
+  cmds.foldl (init := {}) fun acc c => acc.insertMany (collectTacticUnfoldTargetsFromStx c.stx)
+
+/-- Drop a trailing equation-lemma component (`.eq_def` or `.eq_<digits>`). -/
+def stripEqSuffix (nm : Lean.Name) : Lean.Name :=
+  match nm with
+  | .str p s =>
+    if s == Lean.Meta.unfoldThmSuffix || Lean.Meta.isEqnReservedNameSuffix s then p else nm
+  | _ => nm
+
+/-- True iff the components of the non-anonymous name `suffix` end `full`. -/
+def nameHasSuffix (full suffix : Lean.Name) : Bool :=
+  match full, suffix with
+  | .str p s, .str q t => s == t && (q.isAnonymous || nameHasSuffix p q)
+  | .num p m, .num q n => m == n && (q.isAnonymous || nameHasSuffix p q)
+  | _, _ => false
+
+/-- `Lean.Name.appendCore` is component append. (`++` on `Name` also relocates macro scopes and
+    panics when both sides carry them, so no unconditional suffix law holds for it.) -/
+@[simp] theorem nameHasSuffix_append (ns nm : Lean.Name) (h : nm ≠ .anonymous) :
+    nameHasSuffix (ns.appendCore nm) nm = true := by
+  induction nm with
+  | anonymous => exact absurd rfl h
+  | str p s ih =>
+    change (s == s && (p.isAnonymous || nameHasSuffix (ns.appendCore p) p)) = true
+    cases p with
+    | anonymous => exact (Bool.and_true _).trans (beq_self_eq_true s)
+    | _ => rw [ih nofun, beq_self_eq_true, Bool.or_true, Bool.and_true]
+  | num p n ih =>
+    change (n == n && (p.isAnonymous || nameHasSuffix (ns.appendCore p) p)) = true
+    cases p with
+    | anonymous => exact (Bool.and_true _).trans (beq_self_eq_true n)
+    | _ => rw [ih nofun, beq_self_eq_true, Bool.or_true, Bool.and_true]
+
+private theorem anonymous_appendCore (nm : Lean.Name) : Lean.Name.anonymous.appendCore nm = nm := by
+  induction nm with
+  | anonymous => rfl
+  | str p s ih => exact congrArg (Lean.Name.str · s) ih
+  | num p n ih => exact congrArg (Lean.Name.num · n) ih
+
+@[simp] theorem nameHasSuffix_self (nm : Lean.Name) (h : nm ≠ .anonymous) :
+    nameHasSuffix nm nm = true := by
+  have := nameHasSuffix_append .anonymous nm h
+  rwa [anonymous_appendCore] at this
 
 /-- Collect public definitions that are BOTH referenced by a theorem (`.thmInfo`) AND explicitly
-    targeted by `unfold <decl>` in some other checked module `M ≠ modName`. Intersecting kernel
-    theorem references with per-module `unfold` tokens avoids false positives from unrelated
-    modules (e.g. local `unfold parse`) while precisely protecting downstream `unfold`/`split` proofs. -/
+    targeted by `unfold`/`delta`/`simp`/`rw` in some other checked module `M ≠ modName`.
+    Intersecting kernel theorem references with per-module tactic targets avoids false positives from
+    unrelated modules (e.g. local `unfold parse`) while precisely protecting downstream
+    `unfold`/`split` proofs. -/
 def collectExternallyUnfoldedDecls
     (env : Environment) (modName : String)
-    (otherSources : Std.HashMap String String) : Std.HashSet Lean.Name :=
+    (otherTargets : Std.HashMap String (Std.HashSet Lean.Name)) : Std.HashSet Lean.Name :=
   env.header.moduleNames.zipIdx.foldl (init := {}) fun acc (mn, idx) =>
     let mnStr := mn.toString
     if mnStr == modName then acc
     else
-      match otherSources[mnStr]? with
+      match otherTargets[mnStr]? with
       | none => acc
-      | some txt =>
-        let toks : Std.HashSet String :=
-          (extractUnfoldTokens txt).foldl (init := {}) fun s t => s.insert t
-        if toks.isEmpty then acc
+      | some rawTargets =>
+        let targets : List Lean.Name :=
+          rawTargets.fold (init := []) fun ts t =>
+            let base := stripEqSuffix t
+            if base.isAnonymous then ts else base :: ts
+        if targets.isEmpty then acc
         else if h : idx < env.header.moduleData.size then
-          let md := env.header.moduleData[idx]
-          md.constants.foldl (init := acc) fun acc' ci =>
-            match ci with
-            | .thmInfo _ =>
-              (AspergillusV2.KernelEnv.usedConstants ci).foldl (init := acc') fun s c =>
-                if !Lean.isPrivateName c && nameMatchesUnfoldSet toks c.toString then s.insert c else s
-            | _ => acc'
+          let used : Std.HashSet Lean.Name :=
+            env.header.moduleData[idx].constants.foldl (init := {}) fun s ci =>
+              match ci with
+              | .thmInfo _ => s.insertMany (AspergillusV2.KernelEnv.usedConstants ci)
+              | _ => s
+          used.fold (init := acc) fun s c =>
+            if !Lean.isPrivateName c && targets.any (nameHasSuffix c) then s.insert c else s
         else acc
 
 /-- Lowest common ancestor pure module in `orderedNames` for `sopMods` (`none` if `< 2` distinct). -/
