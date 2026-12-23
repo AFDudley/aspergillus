@@ -332,17 +332,27 @@ def exprUsesForbiddenRecursor (e : Lean.Expr) : Bool :=
   | .const nm _ => isForbiddenRecursor nm
   | _           => e.getUsedConstants.any isForbiddenRecursor
 
-/-- True iff the value of `ci` references `Eq.ndrec` or `Eq.rec`. `allowOpaque := true` is required:
-    by default `ConstantInfo.value?` hides theorem proofs. -/
+/-- True iff `nm` is, or is derived from (`match_1.splitter`), a compiled `match` auxiliary.
+    Lean compiles indexed `match`es into `match_N` helpers using `Eq.ndrec`, and hoisting
+    renames `member.match_1` to `helper.match_1`. -/
+private def isMatcherAuxName : Name → Bool
+  | .str p s   => AspergillusV2.KernelEnv.isNumberedAuxSuffix "match_" s || isMatcherAuxName p
+  | .num p _   => isMatcherAuxName p
+  | .anonymous => false
+
+/-- True iff the type or value of `ci` references `Eq.ndrec` or `Eq.rec`. `allowOpaque := true`
+    is required: by default `ConstantInfo.value?` hides theorem proofs. -/
 def constUsesForbiddenRecursor (ci : Lean.ConstantInfo) : Bool :=
+  exprUsesForbiddenRecursor ci.type ||
   (ci.value? (allowOpaque := true)).any exprUsesForbiddenRecursor
 
-/-- True iff some constant of `candConsts` references `Eq.ndrec` / `Eq.rec` in its value while the
-    same-named constant of `baseConsts` is absent or does not. -/
+/-- True iff some non-matcher constant of `candConsts` references `Eq.ndrec` / `Eq.rec` in its
+    type or value while the same-named constant of `baseConsts` is absent or does not. -/
 def candIntroducesForbiddenRecursor
     (baseConsts candConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : Bool :=
   candConsts.any fun nm ci =>
-    constUsesForbiddenRecursor ci && !(baseConsts[nm]?).any constUsesForbiddenRecursor
+    !isMatcherAuxName nm && constUsesForbiddenRecursor ci &&
+    !(baseConsts[nm]?).any constUsesForbiddenRecursor
 
 /-- Extract the declared `Name` from a top-level `Lean.Parser.Command.declaration` syntax node. -/
 def commandDeclName? (cmd : Lean.Syntax) : Option Name :=
@@ -1508,9 +1518,11 @@ def verifyCandidateResult (baseElabEnv : Environment) (candRes : ElabCandidateRe
     compiler-generated constants from the latter (`Color.ctorElim`, `mk.injEq`, ...), many of which
     legitimately use `Eq.ndrec`. Private names are retried under the baseline's compiled module,
     because candidates may be elaborated under an anonymous main module. -/
-def baselineConstsFor (baseElab candRes : ElabCandidateResult) :
+def baselineConstsFor (baseElab candRes : ElabCandidateResult)
+    (fallbackMod? : Option Lean.Name := none) :
     Std.HashMap Lean.Name Lean.ConstantInfo :=
-  let baseModule? := baseElab.newConstants.keys.findSome? (moduleNameOf baseElab.postEnv)
+  let baseModule? :=
+    baseElab.newConstants.keys.findSome? (moduleNameOf baseElab.postEnv) <|> fallbackMod?
   candRes.newConstants.filterMap fun nm _ =>
     baseElab.postEnv.find? nm <|> do
       let modName ← baseModule?
@@ -1518,8 +1530,10 @@ def baselineConstsFor (baseElab candRes : ElabCandidateResult) :
       baseElab.postEnv.find? (mkPrivateNameCore modName user)
 
 /-- True iff `candRes` introduces `Eq.ndrec` / `Eq.rec` relative to `baseElab`. -/
-def candidateIntroducesAdapter (baseElab candRes : ElabCandidateResult) : Bool :=
-  candIntroducesForbiddenRecursor (baselineConstsFor baseElab candRes) candRes.newConstants
+def candidateIntroducesAdapter (baseElab candRes : ElabCandidateResult)
+    (fallbackMod? : Option Lean.Name := none) : Bool :=
+  candIntroducesForbiddenRecursor
+    (baselineConstsFor baseElab candRes fallbackMod?) candRes.newConstants
 
 /-- `verifyCandidateResult` plus the kernel-`Expr` adapter guard: refuses any candidate whose
     elaborated constants introduce `Eq.ndrec` / `Eq.rec` relative to `baseElab`. -/

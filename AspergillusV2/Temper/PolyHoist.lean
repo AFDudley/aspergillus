@@ -1,7 +1,6 @@
 import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
-import AspergillusV2.KernelEnv
 import AspergillusV2.Dedupe
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
@@ -468,37 +467,7 @@ theorem sortPolyHoles_length (holes sorted : List PolyHoleSpec)
     sorted.length = holes.length :=
   (sortPolyHoles_perm holes sorted hOk).length_eq
 
-/-! ### Section 3: Adapter-Residue Guard & Polymorphic Helper Rendering -/
-
-/-- True iff `nm` is, or is derived from (`match_1.splitter`), a compiled `match` auxiliary. -/
-private def isMatcherAuxName : Name → Bool
-  | .str p s   => AspergillusV2.KernelEnv.isNumberedAuxSuffix "match_" s || isMatcherAuxName p
-  | .num p _   => isMatcherAuxName p
-  | .anonymous => false
-
-/-- Pre-edit counterparts in `preEnv` of the constants in `newConsts`, keyed by their `newConsts`
-    name. Looks through `preEnv` itself because a prebuilt baseline's constant map omits compiler
-    auxiliaries (`noConfusion`, `injEq`), and retries private names under `modName` because
-    in-memory elaboration mangles them against the anonymous module. -/
-def preEditConsts (preEnv : Environment) (modName : Name)
-    (newConsts : Std.HashMap Name ConstantInfo) : Std.HashMap Name ConstantInfo :=
-  newConsts.fold (init := {}) fun acc nm _ =>
-    let counterpart? := preEnv.find? nm <|>
-      (privateToUserName? nm).bind fun u => preEnv.find? (mkPrivateNameCore modName u)
-    match counterpart? with
-    | some ci => acc.insert nm ci
-    | none    => acc
-
-/-- True iff some declaration in `newConsts` uses `Eq.ndrec` / `Eq.rec` in its type or value while
-    its `baseConsts` counterpart (if any) does not. Matcher auxiliaries are exempt: Lean itself
-    compiles indexed `match`es to `Eq.ndrec`, and hoisting renames `member.match_1` to
-    `helper.match_1`. -/
-def candIntroducesAdapterConst (baseConsts newConsts : Std.HashMap Name ConstantInfo) : Bool :=
-  let usesAdapter (ci : ConstantInfo) : Bool :=
-    let used := ci.getUsedConstantsAsSet
-    used.contains ``Eq.ndrec || used.contains ``Eq.rec
-  newConsts.any fun nm ci =>
-    !isMatcherAuxName nm && usesAdapter ci && !(baseConsts[nm]?.any usesAdapter)
+/-! ### Section 3: Control-Flow CST Check, Lexical Ident Scan & Polymorphic Helper Rendering -/
 
 /-- True iff `stx` contains a control-flow, local-binding, `do`, or tactic-block term at any depth. -/
 def syntaxUsesControlFlow (stx : Lean.Syntax) : Bool :=

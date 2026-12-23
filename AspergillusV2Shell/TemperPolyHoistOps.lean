@@ -391,7 +391,7 @@ private def discoverPolymorphicAstClusters
       `PolyHoist.sortPolyHoles`).
     - Chooses a single clean `@[simp]` lemma proof form constructively (zero search loops!).
     - Checks `elaborateCandidate` (0 errors, 0 warnings, replay clean, standard axioms),
-      `hasEscapeHatchInNewConsts`, `candIntroducesAdapterConst`, `verifyProtectedClosure`, and
+      `hasEscapeHatchInNewConsts`, `candidateIntroducesAdapter`, `verifyProtectedClosure`, and
       `HoistStrictShrink`. -/
 private def tryBuildPolyClusterInput
     (baseEnv : Environment) (moduleName : NonEmptyText) (fileName : String)
@@ -541,8 +541,7 @@ private def tryBuildPolyClusterInput
     if ← hasEscapeHatchInNewConsts trialElab then
       return .error (PolyHoistDiagnostic.mkText previewName.raw .escapeHatchDetected
         "candidate introduced forbidden escape hatch")
-    let preConsts := preEditConsts baseElab.postEnv moduleName.raw.toName trialElab.newConstants
-    if candIntroducesAdapterConst preConsts trialElab.newConstants then
+    if candidateIntroducesAdapter baseElab trialElab (some moduleName.raw.toName) then
       return .error (PolyHoistDiagnostic.mkText previewName.raw .adapterResidueDetected
         "candidate introduced `Eq.ndrec`/`Eq.rec` adapter residue")
     if !verifyCandidateResult baseElab.postEnv trialElab protectedRoots then

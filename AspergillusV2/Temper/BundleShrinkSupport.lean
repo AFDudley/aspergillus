@@ -539,49 +539,4 @@ def collectExternallyUnfoldedDecls
             if !Lean.isPrivateName c && targets.any (nameHasSuffix c) then s.insert c else s
         else acc
 
-/-- Lowest common ancestor pure module in `orderedNames` for `sopMods` (`none` if `< 2` distinct). -/
-def findSopLibraryHomeModule (orderedNames sopMods : List String)
-    (localDepsMap : Std.HashMap String (List String)) (pureMods : Std.HashSet String) :
-    Option String :=
-  match sopMods.eraseDups with
-  | [] | [_] => none
-  | _ :: _ :: _ =>
-    let ancMap : Std.HashMap String (Std.HashSet String) :=
-      orderedNames.foldl (init := {}) fun am m =>
-        let deps := match localDepsMap[m]? with | some ds => ds | none => []
-        let anc := deps.foldl (init := ({} : Std.HashSet String).insert m) fun s d =>
-          match am[d]? with | some dAnc => dAnc.fold (init := s) (·.insert ·) | none => s.insert d
-        am.insert m anc
-    let commonAncs := orderedNames.filter fun c => pureMods.contains c &&
-      sopMods.all fun s => match ancMap[s]? with | some st => st.contains c | none => false
-    let best := commonAncs.foldl (init := (none : Option (String × Nat))) fun acc c =>
-      let sz := match ancMap[c]? with | some st => st.size | none => 0
-      match acc with | none => some (c, sz) | some (_, bsz) => if sz ≥ bsz then some (c, sz) else acc
-    best.map Prod.fst
-
-theorem findSopLibraryHomeModule_lt_two (orderedNames sopMods : List String)
-    (localDepsMap : Std.HashMap String (List String)) (pureMods : Std.HashSet String)
-    (h : sopMods.eraseDups.length < 2) :
-    findSopLibraryHomeModule orderedNames sopMods localDepsMap pureMods = none := by
-  unfold findSopLibraryHomeModule; split <;> first | rfl | (rename_i hd; simp [hd] at h; omega)
-
-theorem findSopLibraryHomeModule_mem_pure (orderedNames sopMods : List String)
-    (localDepsMap : Std.HashMap String (List String)) (pureMods : Std.HashSet String) (hMod : String)
-    (heq : findSopLibraryHomeModule orderedNames sopMods localDepsMap pureMods = some hMod) :
-    pureMods.contains hMod = true := by
-  unfold findSopLibraryHomeModule at heq; split at heq <;> try cases heq
-  obtain ⟨p, hb, rfl⟩ := Option.map_eq_some_iff.mp heq
-  suffices ∀ (cs : List String) (acc : Option (String × Nat)),
-      (∀ c ∈ cs, pureMods.contains c = true) → (∀ r, acc = some r → pureMods.contains r.1 = true) →
-      ∀ q, cs.foldl _ acc = some q → pureMods.contains q.1 = true from
-    this _ none (fun _ hc => (Bool.and_eq_true _ _ |>.mp (List.mem_filter.mp hc).2).1)
-      (fun _ h => by cases h) p hb
-  intro cs; induction cs with
-  | nil => intro _ _ ha _ hq; exact ha _ hq
-  | cons c l ih =>
-    intro acc hm ha q hq; refine ih _ (fun x hx => hm x (List.mem_cons_of_mem c hx)) (fun r hr => ?_) q hq
-    cases acc with
-    | none => cases hr; exact hm c List.mem_cons_self
-    | some _ => dsimp only at hr; split at hr <;> split at hr <;> cases hr <;> first | exact hm c List.mem_cons_self | exact ha r rfl
-
 end AspergillusV2.Temper.BundleShrinkSupport
