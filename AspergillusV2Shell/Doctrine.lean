@@ -16,6 +16,7 @@ namespace AspergillusV2Shell.Doctrine
 
 open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
+open AspergillusV2.WorkspaceLayout
 open AspergillusV2Shell.ExternalTool
 open AspergillusV2Shell.Store
 
@@ -57,14 +58,14 @@ def defaultDoctrineOps : DoctrineOps where
   listRepoLeanFiles := listRepoLeanFilesAt
 
 /-- Discover `lakefile.toml` using `defaultDoctrineOps`. -/
-def discoverBuildGraph (repoRoot : System.FilePath) :
+def discoverBuildGraph (repoRoot : System.FilePath) (pkgScope : PackageScope := .repoRoot) :
     ExceptT Refusal IO (Option DiscoveredBuildGraph) :=
-  discoverBuildGraphWith defaultDoctrineOps repoRoot
+  discoverBuildGraphWith defaultDoctrineOps repoRoot pkgScope
 
 /-- Check build-graph invariants and `.olean` freshness using `defaultDoctrineOps`. -/
-def checkBuildGraph (repoRoot : System.FilePath) :
+def checkBuildGraph (repoRoot : System.FilePath) (pkgScope : PackageScope := .repoRoot) :
     ExceptT Refusal IO BuildGraphCheckOutcome :=
-  checkBuildGraphWith defaultDoctrineOps repoRoot
+  checkBuildGraphWith defaultDoctrineOps repoRoot pkgScope
 
 /-- Load the repository's compiled `Lean.Environment` and verified metadata once using
     `defaultDoctrineOps`. -/
@@ -74,20 +75,25 @@ def loadRepoLeanEnv (repoRoot : System.FilePath) (disc : DiscoveredBuildGraph) :
 
 /-- Inspect an already-loaded `LoadedRepoEnv` using `defaultDoctrineOps` without
     re-importing `loaded.disc.checkedModules`. -/
-def inspectLoadedLeanEnv (repoRoot : System.FilePath) (loaded : LoadedRepoEnv) :
+def inspectLoadedLeanEnv (repoRoot : System.FilePath) (loaded : LoadedRepoEnv)
+    (replayExternal : ExternalReplayPolicy := .localOnly) :
     ExceptT Refusal IO CheckOutcome :=
-  inspectLoadedLeanEnvWith defaultDoctrineOps repoRoot loaded
+  inspectLoadedLeanEnvWith defaultDoctrineOps repoRoot loaded replayExternal
 
 /-- Inspect the compiled `Lean.Environment` using `defaultDoctrineOps`. -/
-def inspectLeanEnv (repoRoot : System.FilePath) (disc : DiscoveredBuildGraph) :
+def inspectLeanEnv (repoRoot : System.FilePath) (disc : DiscoveredBuildGraph)
+    (replayExternal : ExternalReplayPolicy := .localOnly) :
     ExceptT Refusal IO CheckOutcome :=
-  inspectLeanEnvWith defaultDoctrineOps repoRoot disc
+  inspectLeanEnvWith defaultDoctrineOps repoRoot disc replayExternal
 
 /-- Run full build-graph verification, content-hash `.olean` freshness, `.setup.json` option checks,
     pinned-`lake` sysroot verification, sysroot `.olean` provenance resolution, kernel replay of
-    every non-sysroot module, and pure `AspergillusV2.TypeDoctrine` + `AspergillusV2.ProofQuality`
-    inspection against the target repository. -/
+    every local module (and optionally cached pinned external deps), and pure
+    `AspergillusV2.TypeDoctrine` + `AspergillusV2.ProofQuality` inspection against the target
+    repository. -/
 def runDoctrineCheck : ShellM CheckOutcome :=
-  fun repo => runDoctrineCheckWith defaultDoctrineOps (System.FilePath.mk repo.path.raw)
+  fun repo =>
+    runDoctrineCheckWith defaultDoctrineOps (System.FilePath.mk repo.path.raw)
+      repo.pkgScope repo.replayExternal
 
 end AspergillusV2Shell.Doctrine
