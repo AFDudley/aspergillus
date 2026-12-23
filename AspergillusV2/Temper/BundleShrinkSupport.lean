@@ -158,55 +158,73 @@ def parseSpanPatch (span : ByteSpan) (replacementText : String) :
 def collectExistingDeclNames (env : Environment) : Std.HashSet Lean.Name :=
   env.constants.fold (init := ({} : Std.HashSet Lean.Name)) fun acc nm _ => acc.insert nm
 
-private def lineIndent (line : String) : Nat :=
-  (line.toList.takeWhile fun c => c == ' ' || c == '\t').length
+/-- Item list of a tactic sequence node (`tac; ...` or `{ tac; ... }`). Tactics and separators
+    alternate, so two tactics occupy three entries. -/
+private def tacticSeqItems? (kind : Lean.SyntaxNodeKind) (args : Array Lean.Syntax) :
+    Option (Array Lean.Syntax) :=
+  let items? :=
+    if kind == ``Lean.Parser.Tactic.tacticSeq1Indented then args[0]?
+    else if kind == ``Lean.Parser.Tactic.tacticSeqBracketed then args[1]?
+    else none
+  items?.map (·.getArgs)
 
-private def containsSubstring (haystack needle : String) : Bool :=
-  (haystack.splitOn needle).length > 1
+/-- Scan the body of one `by` block for a second tactic step: a sequence of two or more tactics, a
+    non-empty sequence nested inside another tactic (`insideTactic`), a `have`, a `·` bullet, or
+    `<;>`. Nested `by` blocks are separate proofs and are not entered. -/
+private def tacticBlockIsMultiStep (insideTactic : Bool) (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ kind args =>
+    if kind == ``Lean.Parser.Term.byTactic then false
+    else if kind == ``Lean.Parser.Tactic.tacticHave__ || kind == ``Lean.cdot ||
+        kind == ``Lean.Parser.Tactic.«tactic_<;>_» then true
+    else
+      match tacticSeqItems? kind args with
+      | some items =>
+        items.size ≥ 3 || (insideTactic && !items.isEmpty) ||
+          args.attach.any fun ⟨child, _⟩ => tacticBlockIsMultiStep true child
+      | none => args.attach.any fun ⟨child, _⟩ => tacticBlockIsMultiStep insideTactic child
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  all_goals
+    have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf
+    omega
 
-private def hasMultiStepInlineProof (after : String) : Bool :=
-  let t := after.trimAscii.toString
-  containsSubstring t ";" || containsSubstring t "·" || containsSubstring t "have "
+/-- True iff `stx` contains a `by` block with more than one tactic step, i.e. one eligible for
+    `GoalProofClass`-witnessed proof shrinking. -/
+def syntaxHasMultiStepProof (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ kind args =>
+    (kind == ``Lean.Parser.Term.byTactic && args.any (tacticBlockIsMultiStep false)) ||
+      args.attach.any fun ⟨child, _⟩ => syntaxHasMultiStepProof child
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
 
-/-- Fast zero-elaboration source scan detecting whether a file may contain a multi-step `by`
-    tactic block eligible for `GoalProofClass`-witnessed proof shrinking. -/
-def hasPotentialMultiStepProofSource (src : SourceBytes) : Bool :=
-  match String.fromUTF8? src.raw with
-  | none => false
-  | some text =>
-    let lines := text.splitOn "\n"
-    let rec go : List String → Bool
-      | [] => false
-      | line :: rest =>
-        let trimmed := line.trimAscii.toString
-        if trimmed.startsWith "--" then go rest
-        else
-          let baseInd := lineIndent line
-          let hasByEnd := trimmed.endsWith ":= by" || trimmed.endsWith " by" || trimmed == "by"
-          let inlineHit :=
-            match trimmed.splitOn ":= by " with
-            | _ :: after :: _ => hasMultiStepInlineProof after
-            | _ => false
-          if inlineHit then true
-          else if hasByEnd then
-            let proofLines :=
-              rest.takeWhile fun l =>
-                let lt := l.trimAscii.toString
-                lt.isEmpty || lt.startsWith "--" || lineIndent l > baseInd
-            let nonEmpty :=
-              proofLines.filter fun l =>
-                let lt := l.trimAscii.toString
-                !lt.isEmpty && !lt.startsWith "--"
-            match nonEmpty with
-            | _ :: _ :: _ => true
-            | _ => go rest
-          else
-            go rest
-    go lines
+private def isIfThenElseKind (kind : Lean.SyntaxNodeKind) : Bool :=
+  kind == ``termIfThenElse || kind == ``termDepIfThenElse
+
+/-- True iff `stx` contains a term-level `if ... then ... else if ...` chain: an `if` whose `else`
+    branch (its last child) is itself an `if`. -/
+def syntaxHasElseIfChain (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ kind args =>
+    (isIfThenElseKind kind && args.back?.any (isIfThenElseKind ·.getKind)) ||
+      args.attach.any fun ⟨child, _⟩ => syntaxHasElseIfChain child
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
 
 /-- Pure fast-path predicate for `Temper.Local` only: true iff module `modName` has a
     `reexportWrapperTheorem`, `aliasHypothesis`, or `else if` scalar-chain candidate. -/
-def moduleNeedsLocalPass (env : Environment) (modName : String) (src : SourceBytes)
+def moduleNeedsLocalPass (env : Environment) (modName : String) (cmds : List ParsedCommand)
     (protectedRoots : List ProtectedRoot) : Bool :=
   let envHasLocal :=
     match env.header.moduleNames.findIdx? (fun mn => mn.toString == modName) with
@@ -225,26 +243,21 @@ def moduleNeedsLocalPass (env : Environment) (modName : String) (src : SourceByt
               hasAliasBinderInType dv.type
             | _ => false
       else false
-  if envHasLocal then true
-  else
-    match String.fromUTF8? src.raw with
-    | some s => containsSubstring s "else if"
-    | none   => false
+  envHasLocal || cmds.any fun c => syntaxHasElseIfChain c.stx
 
 /-- Pure fast-path predicate: true iff module `modName` has at least one real `Temper` candidate
     (dead private decl, `reexportWrapperTheorem`, `aliasHypothesis`, `rawScalarIfChain`,
     `Hoist` cluster member, `Fca` struct bundle candidate, or potentially shrinkable multi-step
-    `by` proof). Modules where this returns `false` are skipped in <1 ms without
-    `preloadEnvWithParsers` or `elaborateCandidate`. -/
-def moduleNeedsTemperPass (env : Environment) (modName : String) (src : SourceBytes)
+    `by` proof). Modules where this returns `false` are skipped without `elaborateCandidate`. -/
+def moduleNeedsTemperPass (env : Environment) (modName : String) (cmds : List ParsedCommand)
     (deadPrivMods : Std.HashSet String) (hoistMods : Std.HashSet String)
     (bundleMods : Std.HashSet String)
     (protectedRoots : List ProtectedRoot) : Bool :=
   deadPrivMods.contains modName ||
   hoistMods.contains modName ||
   bundleMods.contains modName ||
-  moduleNeedsLocalPass env modName src protectedRoots ||
-  hasPotentialMultiStepProofSource src
+  moduleNeedsLocalPass env modName cmds protectedRoots ||
+  cmds.any fun c => syntaxHasMultiStepProof c.stx
 
 /-- Parse a dotted Lean constant name (including numeric components such as private indices)
     without string-eval heuristics. -/

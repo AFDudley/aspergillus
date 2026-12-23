@@ -306,6 +306,7 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
     (runHoist runBundle : Bool)
     (preloadedBaseEnv? : Option Lean.Environment)
     (declCacheCtx? : Option (System.FilePath × ContentDigest))
+    (curCmds? : Option (List ParsedCommand))
     (curRaw : ByteArray) :
     IO (Except String (ByteArray × Lean.Environment × Option Lean.Environment × List NonEmptyText)) := do
   let curSrc ←
@@ -344,14 +345,24 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
       pure (nextSrc, rwDecls, rejectDiags)
     | .error e =>
       pure (curSrc, [], [mkDiag "generic-sop: " s!"'{relPath}': {e}"])
-  let needLocal :=
-    AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsLocalPass preEnv modName afterSop protectedRoots
+  let needLocalOrHoist ←
+    if runHoist then pure true
+    else
+      let afterSopCmds ←
+        match (if afterSop.raw == curSrc.raw then curCmds? else none) with
+        | some cmds => pure cmds
+        | none =>
+          match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans baseEnv relPath afterSop with
+          | .ok (_, cmds) => pure cmds
+          | .error e => return .error s!"cannot parse '{relPath}': {e}"
+      pure (AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsLocalPass
+        preEnv modName afterSopCmds protectedRoots)
   -- Pass 1 & 2: skip Local/Hoist completely when the module has zero Local/Hoist candidates;
   -- reuse compiled `preEnv` as baseline when `afterSop` is unchanged (zero redundant elaboration).
   let localPreElab? :=
     if afterSop.raw == curSrc.raw then some preBuiltElab else none
   let (afterLocalHoist, localHoistRewritten) ←
-    if needLocal || runHoist then
+    if needLocalOrHoist then
       match ← AspergillusV2Shell.TemperLocalHoistOps.applyLocalAndHoistFixpoint
           baseEnv modNe relPath afterSop modProtectedRoots [modNe] runHoist
           localPreElab? none extUnfoldedDefs with
@@ -471,16 +482,20 @@ private def parseModuleCommandsWithFallback (loaded : LoadedRepoEnv)
       let imports ← ExceptT.mk <| AspergillusV2Shell.TemperOps.parseModuleImports relPath sb
       parseWith (← preload imports)
 
-/-- `unfold`/`delta`/`simp`/`rw` targets of every checked module, each module parsed once.
-    In-memory sources from `metaMap` take priority over the files on disk. -/
+/-- `unfold`/`delta`/`simp`/`rw` targets of every checked module. Commands already in `parsedCmds`
+    are reused; other modules are parsed here, with in-memory sources from `metaMap` taking
+    priority over the files on disk. -/
 private def collectModUnfoldTargets (repoRoot : System.FilePath) (loaded : LoadedRepoEnv)
+    (initEnvRef : IO.Ref (Option Lean.Environment))
+    (parsedCmds : Std.HashMap String (List ParsedCommand))
     (metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray)) :
     IO (Std.HashMap String (Std.HashSet Lean.Name) × List NonEmptyText) := do
-  let initEnvRef ← IO.mkRef (none : Option Lean.Environment)
   let mut targets : Std.HashMap String (Std.HashSet Lean.Name) := {}
   let mut diags : List NonEmptyText := []
   for (modName, relPath) in loaded.disc.modToRelPath.toList do
     let parsed ← ExceptT.run do
+      if let some cmds := parsedCmds[modName]? then
+        return cmds
       let bytes ←
         match metaMap[modName]? with
         | some (_, _, _, bs) => pure bs
@@ -517,6 +532,7 @@ private def runBatchInProcess
     (hoistMods bundleMods : Std.HashSet String)
     (cacheDir? : Option System.FilePath)
     (envDigestMap : Std.HashMap String ContentDigest)
+    (parsedCmds : Std.HashMap String (List ParsedCommand))
     (batch : List String) :
     IO (Except String (List (String × System.FilePath × ByteArray) × List NonEmptyText)) := do
   let mut sharedBase? : Option (List (Lean.Name × Bool) × Lean.Environment) := none
@@ -555,7 +571,7 @@ private def runBatchInProcess
       match ← temperSingleFilePass searchPath preEnv modUnfoldTargets roots protectedClosureNames protectedDefNames
           bloatHotspotNames glossaryText modName relPath imports
           (hoistMods.contains modName) (bundleMods.contains modName)
-          preloadedBaseEnv? declCacheCtx? origBytes with
+          preloadedBaseEnv? declCacheCtx? parsedCmds[modName]? origBytes with
       | .error e => return .error e
       | .ok (newBytes, usedBaseEnv, validPostEnv?, modDiags) =>
         diags := modDiags.reverse ++ diags
@@ -609,8 +625,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     premiseBundleMods.fold (init := structBundleMods) fun s m => s.insert m
   let bloatHotspotNames : Std.HashSet String :=
     dedupeRep.proofBloatHotspots.foldl (init := {}) fun s h => s.insert h.declName.raw
-  -- Read original bytes and parse headers only (`parseModuleImports` <0.1ms/file); skip clean
-  -- modules without ever calling `preloadEnvWithParsers` or `elaborateCandidate`.
+  -- Read original bytes and parse headers only (`parseModuleImports` <0.1ms/file).
   let mut snapshots : List (System.FilePath × ByteArray) := []
   let mut rawEntries : List (String × List String) := []
   let mut metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray) := {}
@@ -778,6 +793,10 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
             let newBloat : Std.HashSet String :=
               newDedupe.proofBloatHotspots.foldl (init := {}) fun s h => s.insert h.declName.raw
             pure (postCross, updatedMeta, newDeadMods, newHoistMods, newBundleMods, newBloat, newDedupe)
+  -- Parse each selected module once; `parsedCmds` is reused by every later pass that reads the same
+  -- source. An unparsable module is reported and judged on its environment candidates alone.
+  let initEnvRef ← IO.mkRef (none : Option Lean.Environment)
+  let mut parsedCmds : Std.HashMap String (List ParsedCommand) := {}
   let mut activeMods2 : Std.HashSet String := {}
   for m in selectedMods do
     match curMetaMap[m.raw]? with
@@ -787,8 +806,16 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
       | .error e =>
         diags := diags ++ [mkDiag "source-parse: " s!"'{relPath}': {e}"]
       | .ok sb =>
+        let cmds ←
+          match ← (parseModuleCommandsWithFallback curLoaded initEnvRef relPath sb).run with
+          | .ok cmds =>
+            parsedCmds := parsedCmds.insert m.raw cmds
+            pure cmds
+          | .error e =>
+            diags := diags ++ [mkDiag "command-parse: " s!"'{relPath}': {e}"]
+            pure []
         if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
-              curLoaded.env m.raw sb curDeadPrivMods curHoistMods curBundleMods roots ||
+              curLoaded.env m.raw cmds curDeadPrivMods curHoistMods curBundleMods roots ||
            AspergillusV2.Temper.GenericSop.moduleHasGenericSopCandidates
               curLoaded.env m.raw then
           activeMods2 := activeMods2.insert m.raw
@@ -848,13 +875,13 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   | [singleBatch] =>
     let (modUnfoldTargets, unfoldDiags) ←
       if singleBatch.any curHoistMods.contains then
-        collectModUnfoldTargets repoRoot curLoaded curMetaMap
+        collectModUnfoldTargets repoRoot curLoaded initEnvRef parsedCmds curMetaMap
       else
         pure ({}, [])
     diags := diags ++ unfoldDiags
     match ← runBatchInProcess curLoaded.searchPath curLoaded.env modUnfoldTargets roots protectedClosureNames
         protectedDefNames curBloatHotspots glossaryText curMetaMap importKeysMap localDepsMap
-        curHoistMods curBundleMods (cacheCtx?.map (·.1)) preEnvDigestMap singleBatch with
+        curHoistMods curBundleMods (cacheCtx?.map (·.1)) preEnvDigestMap parsedCmds singleBatch with
     | .error e =>
       return .temperRefused (mkRefusal "temper: " e
         (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))

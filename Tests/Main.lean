@@ -5371,24 +5371,28 @@ private def runTemperCacheKeyE2E (scratch : System.FilePath) : IO (Except String
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
-/-- `unfold`/`delta`/`simp`/`rw` target extraction over the real Lean parser: comments and string
-    literals yield nothing; every tactic and `conv` spelling yields its target. -/
-private def runUnfoldTargetExtraction (searchPathMutex : Std.Mutex Unit) :
-    IO (Except String Unit) := do
+/-- Load the `Init` parser environment once and return a parser from fixture text to commands. -/
+private def initFixtureParser (searchPathMutex : Std.Mutex Unit) :
+    IO (String → IO (Except String (List AspergillusV2.ShellSupport.ParsedCommand))) := do
   let env ←
     searchPathMutex.atomically fun _ => do
       let sp ← Lean.searchPathRef.get
       match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers sp #[{ module := `Init }] with
       | .ok e => pure e
       | .error e => throw (IO.userError s!"preloadEnvWithParsers failed: {e}")
-  let targetsOf (src : String) : IO (Except String (Std.HashSet Lean.Name)) := do
+  return fun src => do
     match SourceBytes.parse src.toUTF8 with
     | .error e => return .error e
     | .ok sb =>
-      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans env "Unfold.lean" sb with
+      match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans env "Fixture.lean" sb with
       | .error e => return .error s!"{e}\n{src}"
-      | .ok (_, cmds) =>
-        return .ok (AspergillusV2.Temper.BundleShrinkSupport.collectTacticUnfoldTargets cmds)
+      | .ok (_, cmds) => return .ok cmds
+
+/-- `unfold`/`delta`/`simp`/`rw` target extraction over the real Lean parser: comments and string
+    literals yield nothing; every tactic and `conv` spelling yields its target. -/
+private def runUnfoldTargetExtraction (searchPathMutex : Std.Mutex Unit) :
+    IO (Except String Unit) := do
+  let parse ← initFixtureParser searchPathMutex
   let thm (tac : String) : String := s!"theorem t (h : a = b) : a = b := by\n  {tac}\n"
   let cases : List (String × List Lean.Name) := [
     -- Text that only looks like a tactic.
@@ -5422,9 +5426,10 @@ private def runUnfoldTargetExtraction (searchPathMutex : Std.Mutex Unit) :
     (thm "rewrite [Foo.parse]", [`Foo.parse]),
     (thm "conv => lhs; rw [Foo.parse]", [`Foo.parse])]
   for (src, expected) in cases do
-    match ← targetsOf src with
+    match ← parse src with
     | .error e => return .error e
-    | .ok got =>
+    | .ok cmds =>
+      let got := AspergillusV2.Temper.BundleShrinkSupport.collectTacticUnfoldTargets cmds
       if got.size != expected.length || !expected.all got.contains then
         return .error s!"unfold targets {got.toList}, expected {expected}, for:\n{src}"
   let strip := AspergillusV2.Temper.BundleShrinkSupport.stripEqSuffix
@@ -5436,6 +5441,66 @@ private def runUnfoldTargetExtraction (searchPathMutex : Std.Mutex Unit) :
   let hasSuffix := AspergillusV2.Temper.BundleShrinkSupport.nameHasSuffix
   if hasSuffix `Foo.reparse `parse || hasSuffix `parse `Foo.parse || hasSuffix `Foo.parse .anonymous then
     return .error "nameHasSuffix accepted a non-component suffix"
+  return .ok ()
+
+/-- `syntaxHasMultiStepProof` and `syntaxHasElseIfChain` over the real Lean parser: comments, string
+    literals and look-alike terms never trigger them; every multi-step or chained spelling does. -/
+private def runTemperCandidateSyntax (searchPathMutex : Std.Mutex Unit) :
+    IO (Except String Unit) := do
+  let parse ← initFixtureParser searchPathMutex
+  let thm (proof : String) : String := s!"theorem t : p := {proof}\n"
+  -- `(source, has multi-step proof, has else-if chain)`
+  let cases : List (String × Bool × Bool) := [
+    -- Comments and string literals.
+    ("-- := by have x := 1; rfl\ndef x := 1\n", false, false),
+    ("/- else if -/\ndef x := 1\n", false, false),
+    ("/-- if a then b else if c then d else e := by\n  a\n  b -/\ndef x := 1\n", false, false),
+    ("def s := \":= by\\n  a\\n  b\"\n", false, false),
+    ("def s := \":= by\n  a\n  b\"\n", false, false),
+    ("def t := \"else if\"\n", false, false),
+    (thm "by\n  -- have x := 1; rfl\n  /- · rfl <;> rfl -/\n  rfl", false, false),
+    (thm "by exact f \"have x; · y <;> z else if\"", false, false),
+    -- One tactic step, however many lines or nested terms it has.
+    (thm "by rfl", false, false),
+    (thm "by\n  simp only [a,\n    b,\n    c]", false, false),
+    (thm "by exact f (by rfl) (by simp)", false, false),
+    (thm "by exact have x := 1; f x (· + 1)", false, false),
+    ("def x := have y := 1; y\n", false, false),
+    -- Multi-step proofs.
+    (thm "by\n  intro h\n  exact h", true, false),
+    (thm "by\n  -- first step\n  intro h\n\n  exact h", true, false),
+    (thm "by intro h; exact h", true, false),
+    (thm "by { intro h; exact h }", true, false),
+    (thm "by (intro h; exact h)", true, false),
+    (thm "by constructor <;> rfl", true, false),
+    (thm "by · rfl", true, false),
+    (thm "by have x := h", true, false),
+    (thm "by have : p := h", true, false),
+    (thm "by\n  cases h with\n  | inl a => exact a\n  | inr b => exact b", true, false),
+    (thm "by exact f (by intro h; exact h)", true, false),
+    (thm "f (by intro h; exact h)", true, false),
+    -- `if` without a chained `else` branch.
+    ("def f := if a then b else c\n", false, false),
+    ("def f := if a then (if b then c else d) else e\n", false, false),
+    ("def f := if a then b else g (if c then d else e)\n", false, false),
+    -- `else if` chains.
+    ("def f := if a then b else if c then d else e\n", false, true),
+    ("def f :=\n  if a then b\n  else if c then d\n  else e\n", false, true),
+    ("def f := if a then b else /- note -/ if c then d else e\n", false, true),
+    ("def f := if h : a then b else if c then d else e\n", false, true),
+    ("def f := if a then b else if h : c then d else e\n", false, true),
+    ("def f := g (fun x => if a then b else if c then d else e)\n", false, true),
+    (thm "by\n  intro h\n  exact if a then b else if c then d else e", true, true)]
+  for (src, multiStep, elseIf) in cases do
+    match ← parse src with
+    | .error e => return .error e
+    | .ok cmds =>
+      let gotMulti :=
+        cmds.any fun c => AspergillusV2.Temper.BundleShrinkSupport.syntaxHasMultiStepProof c.stx
+      let gotElseIf :=
+        cmds.any fun c => AspergillusV2.Temper.BundleShrinkSupport.syntaxHasElseIfChain c.stx
+      if cmds.isEmpty || gotMulti != multiStep || gotElseIf != elseIf then
+        return .error s!"multi-step {gotMulti} (expected {multiStep}), else-if {gotElseIf} (expected {elseIf}), for:\n{src}"
   return .ok ()
 
 private def runTemperParSharedE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
@@ -6142,6 +6207,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperCacheKeyE2E scratch),
     ("temper-unfold-targets / CST unfold, delta, simp & rw target extraction ignores comments & strings, covers tactic & conv spellings",
       runUnfoldTargetExtraction searchPathMutex),
+    ("temper-candidate-syntax / CST multi-step `by` and `else if` chain predicates ignore comments & strings, cover every spelling",
+      runTemperCandidateSyntax searchPathMutex),
     ("temper-par-shared / planSharedBaseBatches, --module A,B shared-base batch worker, intra-file parallel probe determinism & idempotence",
       runTemperParSharedE2E ops bin template scratch searchPathMutex lakeEnv),
     ("temper-cache-cli / module + decl content-addressed cache stamps, cold/cached speedup, byte-identity & 1-byte invalidation",
