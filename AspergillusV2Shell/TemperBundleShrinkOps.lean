@@ -578,15 +578,13 @@ private def extractDiagnosticWarnedEdits (cmdSrc : SourceBytes) (msgs : Lean.Mes
   let fileMap := FileMap.ofString srcStr
   let mut warnSpans : List (Nat × Nat) := []
   for msg in msgList do
-    if msg.severity == .warning then
-      let txt ← msg.data.toString
-      if isUnusedDiagnosticText txt then
-        let wStart := (fileMap.ofPosition msg.pos).byteIdx
-        let wEnd :=
-          match msg.endPos with
-          | some ep => (fileMap.ofPosition ep).byteIdx
-          | none    => wStart
-        warnSpans := (wStart, wEnd) :: warnSpans
+    if isUnusedLinterMessage msg then
+      let wStart := (fileMap.ofPosition msg.pos).byteIdx
+      let wEnd :=
+        match msg.endPos with
+        | some ep => (fileMap.ofPosition ep).byteIdx
+        | none    => wStart
+      warnSpans := (wStart, wEnd) :: warnSpans
   if warnSpans.isEmpty then
     return []
   return edits.filter fun e =>
