@@ -444,14 +444,28 @@ private def workerStageFile (buildDir : System.FilePath) (modName : String) : Sy
   workerStageDir buildDir / (modName ++ ".lean")
 
 private def runWorkerTemperBatch (repoRoot : System.FilePath) (batch : List String) :
-    IO (Except String Unit) := do
+    IO (Except String (List NonEmptyText)) := do
   let batchArg := String.intercalate "," batch
   let args := #["--json", "temper", "--module", batchArg, "--no-rebuild", repoRoot.toString]
   match ← AspergillusV2Shell.ExternalTool.runTool .aspergillusSelf args .probeExitStatus (some repoRoot) with
   | .error e =>
     return .error s!"failed spawning isolated temper worker for '{batchArg}': {e}"
-  | .ok (.exitedZero _ _) =>
-    return .ok ()
+  | .ok (.exitedZero stdout _) =>
+    match Lean.Json.parse stdout.trimAscii.toString with
+    | .error e =>
+      return .error s!"isolated temper worker for '{batchArg}' emitted malformed JSON: {e}"
+    | .ok j =>
+      match j.getObjVal? "diagnostics" with
+      | .error e =>
+        return .error s!"isolated temper worker for '{batchArg}' JSON missing 'diagnostics': {e}"
+      | .ok (.arr arr) =>
+        match arr.toList.mapM (fun item => item.getStr? >>= NonEmptyText.parse) with
+        | .error e =>
+          return .error s!"isolated temper worker for '{batchArg}' invalid 'diagnostics' entry: {e}"
+        | .ok workerDiags =>
+          return .ok workerDiags
+      | .ok _ =>
+        return .error s!"isolated temper worker for '{batchArg}' JSON 'diagnostics' is not an array"
   | .ok (.exitedNonZero code stdout stderr) =>
     let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
     return .error s!"isolated temper worker for '{batchArg}' exited {code}: {detail}"
@@ -899,6 +913,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     let batchesArr := manyBatches.toArray
     let nextIdx ← Std.Mutex.new (0 : Nat)
     let resultsArr ← Std.Mutex.new (Array.replicate batchesArr.size (none : Option String))
+    let diagsArr ← Std.Mutex.new (Array.replicate batchesArr.size ([] : List NonEmptyText))
     let workerLoop : IO Unit := do
       let rec loop : Nat → IO Unit
         | 0 => pure ()
@@ -911,7 +926,10 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
             let batch := batchesArr[idx]
             let res ← runWorkerTemperBatch repoRoot batch
             match res with
-            | .ok () => pure ()
+            | .ok batchDiags =>
+              diagsArr.atomically do
+                let arr ← get
+                set (arr.setIfInBounds idx batchDiags)
             | .error msg =>
               resultsArr.atomically do
                 let arr ← get
@@ -946,6 +964,9 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
       return .temperRefused (mkRefusal "temper: " e
         (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
     | none =>
+      let batchDiagsAll ← diagsArr.atomically get
+      for batchDiags in batchDiagsAll do
+        diags := diags ++ batchDiags
       for modName in uncachedActiveOrdered do
         match curMetaMap[modName]? with
         | none => pure ()
@@ -980,13 +1001,15 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           return .temperRefused (mkRefusal "temper: " s!"failed writing worker stage '{sf}': {e}"
             (NonEmptyText.ofLiteral "check filesystem permissions and rerun"))
     return .temperClean { TemperSummary.empty curLoaded.disc.snapshot.packageName with
-      protectedRoots := FiniteCount.saturate roots.length }
+      protectedRoots := FiniteCount.saturate roots.length
+      diagnostics := diags }
   | _, _ =>
     if pendingWrites.isEmpty then
       match rebuild with
       | .skipRebuild =>
         return .temperClean { TemperSummary.empty curLoaded.disc.snapshot.packageName with
-          protectedRoots := FiniteCount.saturate roots.length }
+          protectedRoots := FiniteCount.saturate roots.length
+          diagnostics := diags }
       | .rebuildAndVerify =>
         let certVerdict := verifyProtectedClosure preLoaded.env curLoaded.env preClosure
         match certVerdict with
@@ -1025,7 +1048,8 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     match rebuild with
     | .skipRebuild =>
       return .temperClean { TemperSummary.empty preLoaded.disc.snapshot.packageName with
-        protectedRoots := FiniteCount.saturate roots.length }
+        protectedRoots := FiniteCount.saturate roots.length
+        diagnostics := diags }
     | .rebuildAndVerify =>
       -- Run one real `lake build` and roll back atomically on failure.
       match ← AspergillusV2Shell.ExternalTool.runTool .lake #["build"] .probeExitStatus (some repoRoot) with
