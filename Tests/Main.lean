@@ -367,8 +367,9 @@ private structure Verdict where
   raw      : String
 
 private def runCheck (ops : HarnessOps) (bin dir : System.FilePath)
-    (env : Array (String × Option String) := #[]) : IO (Except String Verdict) := do
-  let out ← ops.runCmd bin #["--json", "check", dir.toString] "." env
+    (env : Array (String × Option String) := #[])
+    (extraArgs : Array String := #[]) : IO (Except String Verdict) := do
+  let out ← ops.runCmd bin (#["--json", "check"] ++ extraArgs ++ #[dir.toString]) "." env
   match Json.parse out.stdout.trimAscii.toString with
   | .error e => pure (.error s!"invalid JSON ({e})\n{failureText "check" out}")
   | .ok j =>
@@ -2637,10 +2638,14 @@ private def cliTour (ops : HarnessOps) (failures : IO.Ref (Array String)) (bin :
   let run (args : Array String) : IO CmdResult :=
     ops.runCmd bin args "." #[]
   let help ← run #["--help"]
-  report failures "aspergillus --help: exit 0, mentions check, temper, --check, --module, and --json"
+  report failures "aspergillus --help: exit 0, mentions check, temper, --check, --module, --package, --replay-external, and --json"
     (if help.exitCode == 0 && hasSub help.stdout "check" && hasSub help.stdout "temper" &&
-        hasSub help.stdout "--check" && hasSub help.stdout "--module" && hasSub help.stdout "--json" then .ok ()
+        hasSub help.stdout "--check" && hasSub help.stdout "--module" && hasSub help.stdout "--package" &&
+        hasSub help.stdout "--replay-external" && hasSub help.stdout "--json" then .ok ()
      else .error (failureText "help" help))
+  let badPkg ← run #["check", "--package", "../escape"]
+  report failures "aspergillus check --package ../escape: exit 2"
+    (if badPkg.exitCode == 2 then .ok () else .error (failureText "bad --package" badPkg))
   let bogus ← run #["--bogus-flag"]
   report failures "aspergillus --bogus-flag: exit 2"
     (if bogus.exitCode == 2 then .ok () else .error (failureText "bogus flag" bogus))
@@ -6146,6 +6151,111 @@ private def runPathDepSmugglingE2E (ops : HarnessOps) (bin template scratch : Sy
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- End-to-end CLI verification of nested monorepo `--package`, `subtrees.tsv`, pinned external
+    `lakefile.lean` deps (no `.setup.json`), `--replay-external` cache, `temper --check --package`,
+    and fail-closed orphan/dirty/tamper refusals. -/
+private def runNestedMonorepoAndPinnedExtE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let (mono, stateHome) := (scratch / s!"nested-mono-{nonce}", scratch / s!"nested-state-{nonce}")
+  let (subDir, extDir) := (mono / "subpkg", mono / "subpkg" / ".lake" / "packages" / "ext_dep")
+  let env := lakeEnv ++ #[("XDG_STATE_HOME", some stateHome.toString)]
+  let checkSub (extra : Array String := #[]) := runCheck ops bin mono env (#["--package", "subpkg"] ++ extra)
+  let expectCleanSub (label : String) (v : Verdict) : Except String Unit :=
+    if let .error m := expectClean v then .error s!"{label}: {m}"
+    else if !hasSub v.raw "\"violations\":[]" then .error s!"{label}: missing violations:[]\n{v.raw}"
+    else .ok ()
+  try
+    IO.FS.createDirAll extDir; IO.FS.createDirAll stateHome
+    for (p, c) in [(".gitignore", ".lake/\n"),
+        ("lakefile.lean", "import Lake\nopen Lake DSL\npackage ext_dep where\n  leanOptions := #[⟨`autoImplicit, true⟩, ⟨`warningAsError, false⟩]\n@[default_target]\nlean_lib ExtDep where\n"),
+        ("ExtDep.lean", "namespace ExtDep\ndef extId (x : α) : α := x\ndef extBanner (unused : Nat) : String := \"ext-banner-v1\"\nend ExtDep\n")] do
+      applyEdit extDir (.write p c)
+    initGitRepo ops extDir "ext_dep" "ext_dep"
+    let revOut ← runIn ops extDir "git" #["rev-parse", "HEAD"]
+    mustSucceed "ext_dep rev-parse" revOut
+    let extRev := revOut.stdout.trimAscii.toString
+    let subLake := mkStrictLakefile "subpkg" ["SubDomain", "SubInspect", "SubShell", "sub_app", "sub_tests"] "sub_tests"
+      [("inspectionLib", "\"SubInspect\""), ("shellLib", "\"SubShell\"")] ["SubDomain", "SubInspect", "SubShell"]
+      [("sub_app", "SubMain"), ("sub_tests", "Tests.Main")] ++
+      s!"\n[[require]]\nname = \"ext_dep\"\ngit = \"https://example.invalid/ext_dep.git\"\nrev = \"{extRev}\"\n"
+    let manifest := (Json.mkObj [("version", "1.3.0"), ("packagesDir", ".lake/packages"), ("name", "subpkg"),
+      ("lakeDir", ".lake"), ("fixedToolchain", false), ("packages", Json.arr #[Json.mkObj [
+        ("url", "https://example.invalid/ext_dep.git"), ("type", "git"), ("subDir", .null), ("scope", ""),
+        ("rev", extRev), ("name", "ext_dep"), ("manifestFile", "lake-manifest.json"),
+        ("inputRev", extRev), ("inherited", false), ("configFile", "lakefile.lean")]])]).compress ++ "\n"
+    for (p, c) in [(".gitignore", ".lake/\n"),
+        ("subtrees.tsv", "# vendored subtrees\nguarded_sub\tupstream\tmain\nsubpkg/guarded_sub\tupstream\tmain\n"),
+        ("guarded_sub/Guarded.lean", "def guardedThing : Nat := 1\n"),
+        ("subpkg/guarded_sub/NestedGuarded.lean", "def nestedGuardedThing : Nat := 2\n"),
+        ("subpkg/lean-toolchain", ← IO.FS.readFile (template / "lean-toolchain")),
+        ("subpkg/" ++ lakefile, subLake), ("subpkg/lake-manifest.json", manifest),
+        ("subpkg/SubDomain.lean", "import ExtDep\nnamespace SubDomain\ninductive Mode | a | b deriving BEq, DecidableEq\ndef Mode.flip : Mode → Mode | .a => .b | .b => .a\ndef useExt (m : Mode) : Mode := ExtDep.extId m\n@[simp] theorem Mode.flip_flip (m : Mode) : m.flip.flip = m := by cases m <;> simp [Mode.flip]\nend SubDomain\n"),
+        ("subpkg/SubInspect.lean", "import SubDomain\nnamespace SubInspect\ndef step : SubDomain.Mode → SubDomain.Mode := SubDomain.Mode.flip\nend SubInspect\n"),
+        ("subpkg/SubShell.lean", "import SubShell.ExternalTool\n"),
+        ("subpkg/SubShell/ExternalTool.lean", externalToolRunTrueSrc "SubShell.ExternalTool"),
+        ("subpkg/SubMain.lean", "import SubShell\ndef main : IO UInt32 := pure 0\n"),
+        ("subpkg/Tests/Main.lean", "def main : IO UInt32 := pure 0\n")] do
+      applyEdit mono (.write p c)
+    initGitRepo ops mono "monorepo" "init"
+    let built ← runIn ops subDir "lake" #["--offline", "build"] env
+    if built.exitCode != 0 then return .error (failureText "nested subpkg lake --offline build failed" built)
+    let extSetup := extDir / ".lake" / "build" / "ir" / "ExtDep.setup.json"
+    if (← extSetup.pathExists) then IO.FS.removeFile extSetup
+    let extOlean := extDir / ".lake" / "build" / "lib" / "lean" / "ExtDep.olean"
+    let extTrace := extDir / ".lake" / "build" / "lib" / "lean" / "ExtDep.trace"
+    if !(← extOlean.pathExists) || !(← extTrace.pathExists) then return .error s!"missing {extOlean} or {extTrace}"
+    -- Positive 1–2: default check --package and cached --replay-external (cold + warm hit).
+    match ← checkSub with | .error e => return .error e | .ok v => if let .error m := expectCleanSub "check" v then return .error m
+    match ← checkSub #["--replay-external"] with | .error e => return .error e | .ok v => if let .error m := expectCleanSub "replay #1" v then return .error m
+    let replayCacheDir := stateHome / "aspergillus" / "external-replay-cache"
+    if ((← replayCacheDir.readDir).toList.filter (·.fileName.endsWith ".ok")).isEmpty then
+      return .error s!"expected external replay cache stamp under {replayCacheDir}"
+    match ← checkSub #["--replay-external"] with | .error e => return .error e | .ok v => if let .error m := expectCleanSub "replay #2" v then return .error m
+    -- Positive 3: temper --check --package subpkg.
+    let tOut ← ops.runCmd bin #["--json", "temper", "--check", "--package", "subpkg", mono.toString] "." env
+    if tOut.exitCode != 0 then return .error (failureText "temper --check --package subpkg failed" tOut)
+    match Json.parse tOut.stdout.trimAscii.toString with
+    | .ok j => match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict" with
+      | .ok true, .ok "unchangedExact" => pure ()
+      | _, _ => return .error s!"unexpected temper JSON: {tOut.stdout}"
+    | .error e => return .error s!"invalid temper JSON ({e})\n{tOut.stdout}"
+    -- Negative 4: unguarded orphan .lean inside subpkg/ refused (then removed).
+    applyEdit subDir (.write "Orphan.lean" "def orphanVal : Nat := 0\n")
+    match ← checkSub with
+    | .error e => return .error e
+    | .ok v => if !(v.exitCode != 0 && !v.ok && !v.tags.isEmpty && hasSub v.raw "Orphan.lean" && hasSub v.raw "orphan .lean") then
+        return .error s!"orphan check did not refuse Orphan.lean:\n{v.raw}"
+    IO.FS.removeFile (subDir / "Orphan.lean")
+    -- Negative 5: dirty pinned external git working tree refused, then restored.
+    applyEdit extDir (.append "lakefile.lean" "\n-- dirty\n")
+    match ← checkSub with
+    | .error e => return .error e
+    | .ok v => if let .error m := expectShellRefusal "local or untracked modifications" v then return .error s!"dirty ext_dep: {m}"
+    mustSucceed "restore ext_dep" (← runIn ops extDir "git" #["checkout", "--", "lakefile.lean"])
+    -- Negative 6: tamper ExtDep.olean and rebuild subpkg so Lake replays ExtDep; check refuses content-hash mismatch.
+    let rawOlean ← IO.FS.readBinFile extOlean
+    let needle := "ext-banner-v1".toUTF8
+    let mut (mutated, patched) := (rawOlean, false)
+    for i in [0 : rawOlean.size - needle.size + 1] do
+      let mut eq := true
+      for j in [0 : needle.size] do if rawOlean.get! (i + j) != needle.get! j then eq := false
+      if eq then mutated := mutated.set! (i + needle.size - 1) '2'.toNat.toUInt8; patched := true; break
+    if !patched then return .error "harness bug: ext-banner-v1 absent from ExtDep.olean"
+    IO.FS.removeFile extOlean
+    IO.FS.writeBinFile extOlean mutated
+    let emptyCache := stateHome / "empty-cache"
+    IO.FS.createDirAll emptyCache
+    mustSucceed "rebuild subpkg after ExtDep.olean tamper" (← runIn ops subDir "lake" #["--offline", "--rehash", "build"] #[("LAKE_CACHE_DIR", some emptyCache.toString)])
+    match ← checkSub with
+    | .error e => return .error e
+    | .ok v => if let .error m := expectShellRefusal "content-hash mismatch" v then return .error s!"tampered ExtDep.olean: {m}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll mono).toBaseIO
+    let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -6178,7 +6288,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("isolation / nonexistent LEAN_PATH and hostile ELAN_TOOLCHAIN/LAKE_OVERRIDE_LEAN still check clean",
       runLeanPathNonexistent ops bin template),
     ("offline / .lake/package-overrides.json path override passes clean, refuses lakefile.lean & symlinks",
-      runPackageOverridesOffline ops bin template scratch lakeEnv)]
+      runPackageOverridesOffline ops bin template scratch lakeEnv),
+    ("monorepo-pinned-ext / --package, subtrees.tsv, pinned external lakefile.lean, --replay-external cache, temper --check, orphan/dirty/tamper refusals",
+      runNestedMonorepoAndPinnedExtE2E ops bin template scratch lakeEnv)]
   let searchPathMutex ← Std.Mutex.new ()
   let corpusJobs : List (String × IO (Except String Unit)) := [
     ("negative control / legitimate pure idiom corpus (incl. theorem-only, ground decide, budget comment/string notes) builds and checks clean",
@@ -6296,7 +6408,7 @@ def main : IO UInt32 := do
   let t1 ← IO.monoMsNow
   let failed ← failures.get
   if failed.isEmpty then
-    IO.println s!"ALL TESTS PASSED ({poolPassed + 7} checks in {t1 - t0}ms)"
+    IO.println s!"ALL TESTS PASSED ({poolPassed + 8} checks in {t1 - t0}ms)"
     return 0
   else
     IO.eprintln s!"{failed.size} FAILED: {failed}"
