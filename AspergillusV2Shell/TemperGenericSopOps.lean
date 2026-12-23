@@ -11,16 +11,11 @@ import AspergillusV2.Temper.GenericSop
 import AspergillusV2.Temper.GenericSop.Reflect
 import AspergillusV2.Temper.GenericSop.RefinedLib
 import AspergillusV2.Temper.GenericSop.RefinedPlan
-import AspergillusV2.Temper.GenericSop.CoreLib
-import AspergillusV2.Temper.GenericSop.CodecLib
-import AspergillusV2.Temper.GenericSop.BeqLib
-import AspergillusV2.Temper.GenericSop.CodecPlan
-import AspergillusV2.Temper.GenericSop.BeqPlan
 import AspergillusV2Shell.TemperOps
 
 /-!
-  Thin imperative shell runner for datatype-generic flat n-ary SOP (`SopNP`/`SopNS`/`SopEquiv`)
-  and nominal refined wrapper (`SopRefinedEquiv`) factoring (`AspergillusV2Shell.TemperGenericSopOps`).
+  Thin imperative shell runner for nominal refined wrapper (`SopRefinedEquiv`) factoring
+  (`AspergillusV2Shell.TemperGenericSopOps`).
 
   - Strict `ModuleRoleAllowlist` compliance: every public declaration returns `IO ...`;
     all pure helpers are `private def`.
@@ -107,26 +102,23 @@ private def renderRefinedExprs (env : Environment) (reqs : List (Name × Name ×
     | .error _ => pure ()
   return out
 
-/-- Execute the constructive single-shot datatype-generic SOP (`SopNP`/`SopNS`/`SopEquiv`,
-    `SopCodec`, `SopBeq`) and refined-wrapper (`SopRefinedEquiv`) factoring pass on `src`. -/
+/-- Execute the constructive single-shot refined-wrapper (`SopRefinedEquiv`) factoring pass on `src`. -/
 def applyGenericSopPass
     (baseEnv preEnv : Environment)
     (modName fileName : String)
     (src : SourceBytes)
     (protectedNames : Std.HashSet String)
-    (protectedDefNames : Std.HashSet String)
-    (sharedLibImport? : Option NonEmptyText := none) :
+    (protectedDefNames : Std.HashSet String) :
     IO (Except String (SourceBytes × GenericSopReport)) := do
   if !moduleHasGenericSopCandidates preEnv modName then
     return .ok (src, mkGenericSopReport [] [] src.size src.size 0 0)
-  let (flatCodes, idxSkips) := reflectFlatInductivesInModule preEnv modName
+  let (_, idxSkips) := reflectFlatInductivesInModule preEnv modName
   let (wrappersK, wrapSkips) := detectRefinedWrappersKernel preEnv modName
   let cmds ←
     match ← parseCommandsWithSpans baseEnv fileName src with
     | .ok (_, cs) => pure cs
     | .error e => return .error e
   let totalBeforeCst := cmds.foldl (fun acc c => acc + countCstNodes c.stx) 0
-  let cmdsWithNs := collectCommandsWithNamespace cmds
   -- Protected non-theorem definitions are never modified; theorems remain eligible as long as
   -- their statement types stay alpha-equivalent and axioms stay standard.
   let defGuard := protectedDefNames
@@ -146,21 +138,15 @@ def applyGenericSopPass
     assemblePlansForFamily .refinedWrapper src totalBeforeCst refinedCands fun group =>
       let allNeeds := (group.flatMap (·.needs)).eraseDups
       refinedHelperLibSrc allNeeds
-  let (codecCands, codecDecls) :=
-    match discoverWireOpsExpr? preEnv with
-    | some wireOps => planSopCodecEdits preEnv flatCodes cmdsWithNs src defGuard wireOps (discoverFieldCodecs preEnv) true
-    | none => ([], [])
-  let (beqCands, beqDecls) := planSopBeqEdits preEnv flatCodes cmdsWithNs defGuard (discoverFieldBeqs preEnv) true
-  let (sopPlans, sopPlanSkips) := buildSopPlans preEnv modName src totalBeforeCst sharedLibImport? codecCands codecDecls beqCands beqDecls
-  let allSkips := idxSkips ++ wrapSkips ++ refinedSkips ++ rPlanSkips ++ sopPlanSkips
-  let allPlans := refinedPlans.reverse ++ sopPlans
+  let allSkips := idxSkips ++ wrapSkips ++ refinedSkips ++ rPlanSkips
+  let allPlans := refinedPlans.reverse
   if allPlans.isEmpty then
     return .ok (src, mkGenericSopReport [] allSkips src.size src.size totalBeforeCst totalBeforeCst)
   let baseConsts := moduleConstsFromEnv preEnv modName
   -- Align `mainModule` with `modName` so `private` inductive names in derived instances
   -- (`DecidableEq` on `private inductive`) match `preEnv`'s `_private.<mod>.*` prefix identically.
   let elabBaseEnv := baseEnv.setMainModule (parseDottedName modName)
-  -- Single-shot validation (1 elaboration per module; single-family retry only if combined batch > 1 fails).
+  -- Single-shot validation (1 elaboration per module).
   let tryPlans (ps : List GenericSopPlan) : IO (Except NonEmptyText (SourceBytes × Nat)) := do
     match disjointPatchesOfPlans ps with
     | .error err => return .error (NonEmptyText.ofOr "patch overlap" err)
@@ -183,14 +169,6 @@ def applyGenericSopPass
   | .ok (finalSrc, afterCst) =>
     return .ok (finalSrc, mkGenericSopReport allPlans allSkips src.size finalSrc.size totalBeforeCst afterCst)
   | .error batchErr =>
-    if allPlans.length > 1 then
-      let singles : List (List GenericSopPlan) :=
-        [refinedPlans.reverse,
-         (buildSopPlans preEnv modName src totalBeforeCst sharedLibImport? codecCands codecDecls [] []).1,
-         (buildSopPlans preEnv modName src totalBeforeCst sharedLibImport? [] [] beqCands beqDecls).1].filter (!·.isEmpty)
-      for ps in singles do
-        if let .ok (finalSrc, afterCst) := ← tryPlans ps then
-          return .ok (finalSrc, mkGenericSopReport ps (allSkips ++ [.elabRejected batchErr]) src.size finalSrc.size totalBeforeCst afterCst)
     return .ok (src, mkGenericSopReport [] (allSkips ++ [.elabRejected batchErr])
       src.size src.size totalBeforeCst totalBeforeCst)
 

@@ -327,21 +327,12 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
     AspergillusV2.Temper.BundleShrinkSupport.collectExternallyUnfoldedDecls preEnv modName allModSources
   let protectedNameSet : Std.HashSet String :=
     protectedClosureNames.foldl (fun s n => s.insert n.toString) {}
-  -- Pass 0.5: datatype-generic flat n-ary SOP (`SopNP`/`SopNS`/`SopEquiv`) +
-  -- `SopRefinedEquiv` factoring directly over `InductiveVal`/`ConstructorVal` (`numIndices = 0`).
+  -- Pass 0.5: `SopRefinedEquiv` factoring directly over `InductiveVal`/`ConstructorVal` (`numIndices = 0`).
   -- Runs first while `preEnv` and `curSrc` are 100% synchronized (`ConstantInfo` + `declRangeExt`),
   -- so unified `SopRefinedEquiv` combinators take priority over ad-hoc single-def hoisting.
-  let sharedLibImport? : Option NonEmptyText :=
-    match baseEnv.getModuleIdxFor? `SopNP with
-    | some idx =>
-      match baseEnv.header.moduleNames[idx.toNat]? with
-      | some mn => some (NonEmptyText.ofOr "SopNP" mn.toString)
-      | none    => some (NonEmptyText.ofLiteral "SopNP")
-    | none =>
-      if (baseEnv.find? `SopNP).isSome then some (NonEmptyText.ofLiteral "SopNP") else none
   let (afterSop, sopRewritten, sopDiags) ←
     match ← AspergillusV2Shell.TemperGenericSopOps.applyGenericSopPass
-        baseEnv preEnv modName relPath curSrc protectedNameSet protectedDefNames sharedLibImport? with
+        baseEnv preEnv modName relPath curSrc protectedNameSet protectedDefNames with
     | .ok (nextSrc, sopRep) =>
       let rwDecls := sopRep.accepted.flatMap fun p => p.edits.map (·.declName.raw)
       let rejectDiags := sopRep.skipped.filterMap fun
@@ -523,80 +514,6 @@ private def runBatchInProcess
           modifiedRev := (modName, fp, newBytes) :: modifiedRev
   return .ok (modifiedRev.reverse, diags.reverse)
 
-private def planSopLcaAppend (preLoaded : LoadedRepoEnv) (orderedNames : List String)
-    (selectedMods : List NonEmptyText)
-    (metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray))
-    (localDepsMap : Std.HashMap String (List String)) (protectedDefNames : Std.HashSet String) :
-    IO (Option (System.FilePath × ByteArray × ByteArray) × List NonEmptyText) := do
-  if (preLoaded.env.find? `SopNP).isSome then return (none, [])
-  let candMods := orderedNames.filterMap fun modName =>
-    let (cs, _) := AspergillusV2.Temper.GenericSop.reflectFlatInductivesInModule preLoaded.env modName
-    if cs.any (·.ctors.length ≥ 2) then some (modName, cs) else none
-  if candMods.length < 2 then return (none, [])
-  let mut diags : List NonEmptyText := []
-  let parseEnv ←
-    match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers preLoaded.searchPath #[{ module := `Init }] with
-    | .ok e => pure e
-    | .error e => diags := mkDiag "sop-lca-init-parser: " e :: diags; pure preLoaded.env
-  let wireOps? := AspergillusV2.Temper.GenericSop.discoverWireOpsExpr? preLoaded.env
-  let fieldCodecs := if wireOps?.isSome then AspergillusV2.Temper.GenericSop.discoverFieldCodecs preLoaded.env else {}
-  let fieldBeqs := AspergillusV2.Temper.GenericSop.discoverFieldBeqs preLoaded.env
-  let dummyLib := some (NonEmptyText.ofLiteral "SopNP")
-  let mut codecMods : List String := []
-  let mut beqMods : List String := []
-  let mut totalSavings : Nat := 0
-  for (modName, flatCodes) in candMods do
-    if let some (relPath, _, imports, origBytes) := metaMap[modName]? then
-      match SourceBytes.parse origBytes with
-      | .error e => diags := mkDiag "sop-lca-source: " s!"'{relPath}': {e}" :: diags
-      | .ok sb =>
-        let cmds? ←
-          match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans parseEnv relPath sb with
-          | .ok (_, cs) => pure (some cs)
-          | .error e1 =>
-            match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers preLoaded.searchPath imports with
-            | .ok mEnv =>
-              match ← AspergillusV2Shell.TemperOps.parseCommandsWithSpans mEnv relPath sb with
-              | .ok (_, cs) => pure (some cs)
-              | .error e2 => diags := mkDiag "sop-lca-parse: " s!"'{relPath}': {e2}" :: diags; pure none
-            | .error e2 => diags := mkDiag "sop-lca-parse: " s!"'{relPath}': {e1}; {e2}" :: diags; pure none
-        if let some cmds := cmds? then
-          let cmdsWithNs := AspergillusV2.Temper.Hoist.collectCommandsWithNamespace cmds
-          let modEnv := preLoaded.env.setMainModule (AspergillusV2.Temper.BundleShrinkSupport.parseDottedName modName)
-          let baseCst := cmds.length + 1
-          let (c2, d2) :=
-            match wireOps? with
-            | some wireOps => AspergillusV2.Temper.GenericSop.planSopCodecEdits modEnv flatCodes cmdsWithNs sb protectedDefNames wireOps fieldCodecs true
-            | none => ([], [])
-          let (c3, d3) := AspergillusV2.Temper.GenericSop.planSopBeqEdits modEnv flatCodes cmdsWithNs protectedDefNames fieldBeqs true
-          let (plans, _) := AspergillusV2.Temper.GenericSop.buildSopPlans modEnv modName sb baseCst dummyLib c2 d2 c3 d3
-          for p in plans do
-            totalSavings := totalSavings + (p.beforeBytes.val - p.afterBytes.val)
-            match p.family with
-            | .taggedCodecRoundTrip => codecMods := modName :: codecMods
-            | .flatInductiveLaws => beqMods := modName :: beqMods
-            | .refinedWrapper => pure ()
-  let realSopMods := (codecMods ++ beqMods).eraseDups
-  if realSopMods.length < 2 then return (none, diags.reverse)
-  let valPfxs := preLoaded.disc.snapshot.libs.map fun l => l.name.raw ++ ".Types.Values"
-  let pureMods : Std.HashSet String :=
-    selectedMods.foldl (init := {}) fun s m =>
-      if valPfxs.any fun p => m.raw == p || m.raw.startsWith (p ++ ".") then s
-      else s.insert m.raw
-  match AspergillusV2.Temper.BundleShrinkSupport.findSopLibraryHomeModule orderedNames realSopMods localDepsMap pureMods with
-  | none => return (none, diags.reverse)
-  | some lcaMod =>
-    match metaMap[lcaMod]? with
-    | none => return (none, diags.reverse)
-    | some (_, lcaFp, _, lcaBytes) =>
-      let parts :=
-        [(AspergillusV2.Temper.GenericSop.sopCoreLibDecl false).source.raw] ++
-        (if !codecMods.isEmpty then [(AspergillusV2.Temper.GenericSop.sopCodecLibDecl false).source.raw] else []) ++
-        (if !beqMods.isEmpty then [(AspergillusV2.Temper.GenericSop.sopBeqLibDecl false).source.raw] else [])
-      let libBytes := ("\n\n" ++ String.intercalate "\n" parts ++ "\n").toUTF8
-      if totalSavings ≤ libBytes.size then return (none, diags.reverse)
-      return (some (lcaFp, lcaBytes, libBytes), diags.reverse)
-
 private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv)
     (modSel : ModuleSelection) (rebuild : RebuildPolicy) : IO Event := do
   let mut diags : List NonEmptyText := []
@@ -647,7 +564,6 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   let mut metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray) := {}
   let mut importKeysMap : Std.HashMap String (List (Lean.Name × Bool)) := {}
   let mut localDepsMap : Std.HashMap String (List String) := {}
-  let mut activeMods : Std.HashSet String := {}
   for m in selectedMods do
     match preLoaded.disc.modToRelPath[m.raw]? with
     | none => pure ()
@@ -670,11 +586,6 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           | .error e =>
             return .temperRefused (mkRefusal "temper: " s!"cannot parse header of '{relPath}': {e}"
               (NonEmptyText.ofLiteral "fix syntax errors before running `aspergillus temper`"))
-        if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
-              preLoaded.env m.raw sb deadPrivMods hoistMods bundleMods roots ||
-           AspergillusV2.Temper.GenericSop.moduleHasGenericSopCandidates
-              preLoaded.env m.raw then
-          activeMods := activeMods.insert m.raw
         let localDeps := (imports.toList.map (·.module.toString)).filter targetSet.contains
         snapshots := (fp, origBytes) :: snapshots
         rawEntries := (m.raw, localDeps) :: rawEntries
@@ -682,8 +593,6 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         importKeysMap := importKeysMap.insert m.raw (AspergillusV2.ShellSupport.importsKeyOf imports)
         localDepsMap := localDepsMap.insert m.raw localDeps
   let orderedNames := topoSortModuleNames rawEntries.reverse
-  -- Compute cache context & check whether all active modules are already at fixpoint BEFORE
-  -- running expensive cross-module probes so warm cached runs skip redundant cross-module work.
   let cacheDir := AspergillusV2Shell.TemperCacheOps.temperCacheDir preLoaded.disc.buildDir
   let binDig? ←
     match ← AspergillusV2Shell.TemperCacheOps.computeSelfBinaryDigest with
@@ -708,74 +617,22 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     | _, _ => false
   let preProtDigest := AspergillusV2.Temper.CacheKey.computeProtectedRootsDigest
     (protectedClosureNames.map (·.toString))
-  let preActiveOrdered := orderedNames.filter activeMods.contains
-  let preCheckMemoRef ← IO.mkRef ({} : Std.HashMap String ContentDigest)
-  let mut allPreCached :=
-    !isWorkerMode && cacheCtx?.isSome && deadPrivMods.isEmpty &&
-    dedupeRep.exactDefClones.isEmpty && dedupeRep.exactTheoremClones.isEmpty &&
-    !preActiveOrdered.isEmpty
-  if allPreCached then
-    match cacheCtx? with
-    | some (cDir, binDig, tcDig, glossDig) =>
-      for modName in preActiveOrdered do
-        if allPreCached then
-          match metaMap[modName]? with
-          | some (_, _, imports, curBytes) =>
-            let depDigests ←
-              AspergillusV2Shell.TemperCacheOps.computeImportsOleanDigestsMemo
-                preCheckMemoRef preLoaded.searchPath imports
-            let rewDig := AspergillusV2.Temper.CacheKey.computeRewrittenOrBloatedDigest
-              (hoistMods.contains modName) (bundleMods.contains modName) bloatHotspotNames.toList
-            let modKey := AspergillusV2.Temper.CacheKey.computeModuleCacheKey {
-              aspergillusBinDigest     := binDig
-              leanToolchainDigest      := tcDig
-              depDigests               := depDigests
-              moduleSourceDigest       := AspergillusV2.Temper.CacheKey.sha256 curBytes
-              protectedRootsDigest     := preProtDigest
-              rewrittenOrBloatedDigest := rewDig
-              glossaryDigest           := glossDig
-            }
-            if !(← AspergillusV2Shell.TemperCacheOps.isModuleFixpointCached cDir modKey) then
-              allPreCached := false
-          | none => allPreCached := false
-    | none => allPreCached := false
   -- Repo-level cross-module pass BEFORE per-module workers (only when `modSel == .allModules`
-  -- and at least one active module is not yet at its cached fixpoint).
+  -- and `dedupeRep` reports exact clones).
   let (curLoaded, curMetaMap, curDeadPrivMods, curHoistMods, curBundleMods, curBloatHotspots, curDedupeRep) ←
     match modSel with
     | .single _ | .batch _ =>
       pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
     | .allModules =>
-      let (sopLcaAppend?, sopLcaDiags) ←
-        if !allPreCached then
-          planSopLcaAppend preLoaded orderedNames selectedMods metaMap localDepsMap protectedDefNames
-        else
-          pure (none, [])
-      diags := diags ++ sopLcaDiags
-      let hasDedupeCross :=
-        !dedupeRep.exactTheoremClones.isEmpty ||
-        !dedupeRep.exactDefClones.isEmpty
-      let hasCrossWork := !allPreCached && (hasDedupeCross || sopLcaAppend?.isSome)
-      if !hasCrossWork then
+      if dedupeRep.exactTheoremClones.isEmpty && dedupeRep.exactDefClones.isEmpty then
         pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
       else
         let importDag : Std.HashMap String (List String) :=
           rawEntries.foldl (init := {}) fun m (k, ds) => m.insert k ds
-        let crossWrites0 ←
-          if hasDedupeCross then
-            AspergillusV2Shell.TemperLocalHoistOps.applyCrossModuleDedupeAndHoistPass
-              preLoaded.searchPath preLoaded.env preLoaded.disc.checkedModules
-              importDag metaMap roots protectedClosureNames dedupeRep
-          else
-            pure []
-        let crossWrites :=
-          match sopLcaAppend? with
-          | none => crossWrites0
-          | some (lcaFp, lcaBytes, suffixBytes) =>
-            if crossWrites0.any (fun (fp, _) => fp == lcaFp) then
-              crossWrites0.map fun (fp, bs) => if fp == lcaFp then (fp, bs ++ suffixBytes) else (fp, bs)
-            else
-              crossWrites0 ++ [(lcaFp, lcaBytes ++ suffixBytes)]
+        let crossWrites ←
+          AspergillusV2Shell.TemperLocalHoistOps.applyCrossModuleDedupeAndHoistPass
+            preLoaded.searchPath preLoaded.env preLoaded.disc.checkedModules
+            importDag metaMap roots protectedClosureNames dedupeRep
         if crossWrites.isEmpty then
           pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
         else
