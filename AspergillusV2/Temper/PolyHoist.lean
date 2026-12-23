@@ -1,6 +1,7 @@
 import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
+import AspergillusV2.KernelEnv
 import AspergillusV2.Dedupe
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
@@ -469,11 +470,70 @@ theorem sortPolyHoles_length (holes sorted : List PolyHoleSpec)
 
 /-! ### Section 3: Adapter-Residue Guard & Polymorphic Helper Rendering -/
 
-/-- Reject any synthesized candidate source containing forbidden PUMPKIN Pi adapter residue
-    (`Eq.ndrec`, `suffices hAlias`, `generalize `). -/
-def containsAdapterResidue (src : String) : Bool :=
-  let hasSub (needle : String) : Bool := (src.splitOn needle).length > 1
-  hasSub "Eq.ndrec" || hasSub "Eq.rec " || hasSub "suffices hAlias" || hasSub "generalize "
+/-- True iff `nm` is, or is derived from (`match_1.splitter`), a compiled `match` auxiliary. -/
+private def isMatcherAuxName : Name → Bool
+  | .str p s   => AspergillusV2.KernelEnv.isNumberedAuxSuffix "match_" s || isMatcherAuxName p
+  | .num p _   => isMatcherAuxName p
+  | .anonymous => false
+
+/-- Pre-edit counterparts in `preEnv` of the constants in `newConsts`, keyed by their `newConsts`
+    name. Looks through `preEnv` itself because a prebuilt baseline's constant map omits compiler
+    auxiliaries (`noConfusion`, `injEq`), and retries private names under `modName` because
+    in-memory elaboration mangles them against the anonymous module. -/
+def preEditConsts (preEnv : Environment) (modName : Name)
+    (newConsts : Std.HashMap Name ConstantInfo) : Std.HashMap Name ConstantInfo :=
+  newConsts.fold (init := {}) fun acc nm _ =>
+    let counterpart? := preEnv.find? nm <|>
+      (privateToUserName? nm).bind fun u => preEnv.find? (mkPrivateNameCore modName u)
+    match counterpart? with
+    | some ci => acc.insert nm ci
+    | none    => acc
+
+/-- True iff some declaration in `newConsts` uses `Eq.ndrec` / `Eq.rec` in its type or value while
+    its `baseConsts` counterpart (if any) does not. Matcher auxiliaries are exempt: Lean itself
+    compiles indexed `match`es to `Eq.ndrec`, and hoisting renames `member.match_1` to
+    `helper.match_1`. -/
+def candIntroducesAdapterConst (baseConsts newConsts : Std.HashMap Name ConstantInfo) : Bool :=
+  let usesAdapter (ci : ConstantInfo) : Bool :=
+    let used := ci.getUsedConstantsAsSet
+    used.contains ``Eq.ndrec || used.contains ``Eq.rec
+  newConsts.any fun nm ci =>
+    !isMatcherAuxName nm && usesAdapter ci && !(baseConsts[nm]?.any usesAdapter)
+
+/-- True iff `stx` contains a control-flow, local-binding, `do`, or tactic-block term at any depth. -/
+def syntaxUsesControlFlow (stx : Lean.Syntax) : Bool :=
+  match stx with
+  | .node _ k args =>
+    k == ``Lean.Parser.Term.match || k == ``termIfThenElse || k == ``termDepIfThenElse ||
+    k == ``termIfLet || k == ``Lean.Parser.Term.let || k == ``Lean.Parser.Term.letrec ||
+    k == ``Lean.Parser.Term.have || k == ``Lean.Parser.Term.do ||
+    k == ``Lean.Parser.Term.byTactic ||
+    args.attach.any fun ⟨a, _⟩ => syntaxUsesControlFlow a
+  | _ => false
+termination_by sizeOf stx
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_›
+  simp_wf
+  omega
+
+/-- True iff the atomic identifier `ident` occurs in `text` as a whole identifier token, either
+    alone or as the head of a field access (`m`, `m.field`), but not as a field (`x.m`, `.m`).
+    Purely lexical, so string-literal contents count (`s!"{m}"` uses `m`). -/
+def identUsedInExprText (ident text : String) : Bool :=
+  -- `cur` is the identifier run being read; `dots` counts the dots immediately before it
+  -- (exactly one makes it a field; `a...m` does not).
+  let closeRun (cur : String) (dots : Nat) (found : Bool) : Bool :=
+    found || (cur == ident && dots != 1)
+  let (cur, _, dots, found) :=
+    text.foldl (init := ("", false, 0, false)) fun (cur, quoted, dots, found) c =>
+      if quoted then (cur.push c, c != idEndEscape, dots, found)
+      else if isIdRest c && !(cur.isEmpty && (c == '!' || c == '?' || c == '\'')) then
+        (cur.push c, false, dots, found)
+      else if c == idBeginEscape && cur.isEmpty then (cur.push c, true, dots, found)
+      else
+        let dots' := if c != '.' then 0 else if cur.isEmpty then dots + 1 else 1
+        ("", false, dots', closeRun cur dots found)
+  closeRun cur dots found
 
 /-- Render a single term-level `PolyHoleSpec` binder according to its `PolyBinderVis`. -/
 def renderPolyBinder (h : PolyHoleSpec) : NonEmptyText :=
@@ -578,7 +638,7 @@ def renderPolyDelegationCall (hoistedName : NonEmptyText)
     if h.boundVars.isEmpty then a
     else NonEmptyText.ofOr "_" s!"fun {String.intercalate " " (h.boundVars.map fun bv =>
       let m := match (firstBaseNames.idxOf? bv).bind (baseArgs[·]?) with | some b => b.raw | none => bv.raw
-      if a.raw == m || a.raw.startsWith (m ++ ".") || ["(" ++ m ++ ".", " " ++ m ++ ".", " " ++ m ++ ")", " " ++ m ++ " "].any (fun p => (a.raw.splitOn p).length > 1) then m else "_")} => {a.raw}"
+      if identUsedInExprText m a.raw then m else "_")} => {a.raw}"
   let explicitArgs (hs : List PolyHoleSpec) : List NonEmptyText :=
     hs.filterMap fun h =>
       match h.visibility with
@@ -1044,8 +1104,6 @@ def extractAstTemplateMulti
               let tmplBody := applyAstByteEdits src0 p0.byteIdx q0.byteIdx bEdits
               if finalHoles.any (fun h => h.paramName.raw == tmplBody.trimAscii.toString) then
                 .error .noStrictShrink
-              else if containsAdapterResidue tmplBody then
-                .error .adapterResidueDetected
               else
                 match NonEmptyText.parse tmplBody, NonEmptyText.parse tmplRetTy with
                 | .ok bodyNe, .ok retNe =>
