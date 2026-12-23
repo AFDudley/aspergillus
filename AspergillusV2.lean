@@ -41,6 +41,7 @@ import AspergillusV2.Machine.Slice0
 import AspergillusV2.TestHarnessSpec
 import AspergillusV2.CounterexampleGen
 import AspergillusV2.ShellSupport
+import AspergillusV2.WorkspaceLayout
 
 /-!
   `AspergillusV2`: Pure Lean 4.35.0 verification, doctrine inspection, refactoring,
