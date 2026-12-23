@@ -88,36 +88,6 @@ private def synthesizePolyHolesMeta
     return .error (.arityExceeded, s!"{rawHoles.length} holes > max {maxPolyHoleArity}")
   if rawHoles.isEmpty then
     return .ok []
-  -- Pure local matcher: check if a concrete `Expr` corresponds to a source-text argument `argTxt`.
-  let litMatchesText (e : Expr) (txt : String) : Bool :=
-    let t := txt.trimAscii.toString
-    match e with
-    | .const nm _ =>
-      let u := userName nm
-      nm.toString == t || u.toString == t || lastNameComponent u == t ||
-        (t.startsWith "." && "." ++ lastNameComponent u == t) ||
-        (!enclosingNs.isAnonymous && (enclosingNs ++ t.toName) == u) ||
-        (!t.isEmpty && u.toString.endsWith ("." ++ t))
-    | .lit (.natVal n) => toString n == t
-    | .lit (.strVal s) => s!"\"{s}\"" == t
-    | .app .. =>
-      if e.getAppFn.isConstOf ``Except.error && t.startsWith ".error ." then
-        let wantCtor := (t.drop 8).trimAscii.toString
-        match e.getAppArgs.back? with
-        | some arg =>
-          match arg.getAppFn with
-          | .const anm _ => lastNameComponent (userName anm) == wantCtor
-          | _            => false
-        | none => false
-      else if e.getAppFn.isConstOf ``Char.ofNat && t.startsWith "'" && t.endsWith "'" && t.length == 3 then
-        match t.toList with
-        | ['\'', ch, '\''] =>
-          match e.getAppArgs.back? with
-          | some (.lit (.natVal n)) => n == ch.toNat
-          | _                       => false
-        | _ => false
-      else false
-    | _ => false
   let coreCtx : Core.Context := {
     fileName       := "<polyhoist-meta>"
     fileMap        := FileMap.ofString ""
@@ -139,7 +109,7 @@ private def synthesizePolyHolesMeta
       let matched? := pureDiffs.findSome? fun d =>
         if d.exprs.length == argStrs.length &&
            ((d.exprs.zip argStrs).zipIdx).all (fun ((e, s), i) =>
-             litMatchesText e s || exprMatchesProjText env d.localScope i e s) then
+             exprMatchesClosedText enclosingNs e s || exprMatchesProjText env d.localScope i e s) then
           some d
         else none
       let (memberEs, localScope) ←
@@ -150,25 +120,16 @@ private def synthesizePolyHolesMeta
           let resolved? : Option (List Expr) :=
             (memberConsts.zip argStrs).mapM fun ((mNm, _), s) =>
               let t := s.trimAscii.toString
-              match t.toNat? with
-              | some n => some (Expr.lit (.natVal n))
+              match sourceLiteralExpr? t with
+              | some lit => some lit
               | none =>
-                if t.startsWith "\"" && t.endsWith "\"" && t.length ≥ 2 then
-                  let inner := (t.drop 1 |>.dropEnd 1).toString
-                  some (Expr.lit (.strVal inner))
-                else if t.startsWith "'" && t.endsWith "'" && t.length == 3 then
-                  match t.toList with
-                  | ['\'', ch, '\''] =>
-                    some (Expr.app (Expr.const ``Char.ofNat []) (Expr.lit (.natVal ch.toNat)))
-                  | _ => none
-                else
-                  let mNs := mNm.getPrefix
-                  let r? := resolveConstName? env t enclosingNs localNames (some moduleName) <|>
-                            resolveConstName? env t mNs localNames (some moduleName) <|>
-                            resolveConstName? env t .anonymous localNames (some moduleName)
-                  match r? with
-                  | some r => some (Expr.const r.name (r.info.levelParams.map Level.param))
-                  | none   => none
+                let mNs := mNm.getPrefix
+                let r? := resolveConstName? env t enclosingNs localNames (some moduleName) <|>
+                          resolveConstName? env t mNs localNames (some moduleName) <|>
+                          resolveConstName? env t .anonymous localNames (some moduleName)
+                match r? with
+                | some r => some (Expr.const r.name (r.info.levelParams.map Level.param))
+                | none   => none
           match resolved? with
           | some es => pure (es, [])
           | none    =>
@@ -461,7 +422,7 @@ private def tryBuildPolyClusterInput
     let previewName ←
       match resolvePolyHoistName mNames skeleton existingDecls with
       | .skippedNoStem =>
-        return .error (PolyHoistDiagnostic.mkText stemLabel .nameCollision "no deterministic stem name")
+        return .error (PolyHoistDiagnostic.mkText stemLabel .noSharedStem "no deterministic stem name")
       | .skippedCollision cand =>
         return .error (PolyHoistDiagnostic.mkText stemLabel .nameCollision s!"collision on '{cand.raw}'")
       | .named nm => pure nm
@@ -638,11 +599,10 @@ def collectPolyHoistCandidates
           diags := d :: diags
           match d.reason with
           | .nameCollision =>
-            if d.detail.raw.startsWith "collision" then
-              match resolvePolyHoistName mNames sc.skeleton usedNames with
-              | .skippedCollision cand => collisions := cand :: collisions
-              | _ => pure ()
-            else nNoStem := nNoStem + 1
+            match resolvePolyHoistName mNames sc.skeleton usedNames with
+            | .skippedCollision cand => collisions := cand :: collisions
+            | _ => pure ()
+          | .noSharedStem => nNoStem := nNoStem + 1
           | _ => pure ()
       | none => pure ()
   -- Phase 2: Lift high-ROI polymorphic multi-declaration clusters discovered from AST skeletons.
@@ -666,11 +626,10 @@ def collectPolyHoistCandidates
         diags := d :: diags
         match d.reason with
         | .nameCollision =>
-          if d.detail.raw.startsWith "collision" then
-            match resolvePolyHoistName mNames emptySkel usedNames with
-            | .skippedCollision cand => collisions := cand :: collisions
-            | _ => pure ()
-          else nNoStem := nNoStem + 1
+          match resolvePolyHoistName mNames emptySkel usedNames with
+          | .skippedCollision cand => collisions := cand :: collisions
+          | _ => pure ()
+        | .noSharedStem => nNoStem := nNoStem + 1
         | _ => pure ()
   return (inputs.reverse, collisions.reverse, nNoStem, diags.reverse)
 

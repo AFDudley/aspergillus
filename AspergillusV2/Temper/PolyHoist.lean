@@ -1,6 +1,7 @@
 import Lean
 import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
+import AspergillusV2.KernelEnv
 import AspergillusV2.Dedupe
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
@@ -37,6 +38,7 @@ namespace AspergillusV2.Temper.PolyHoist
 
 open Lean
 open AspergillusV2.Types.Values
+open AspergillusV2.KernelEnv
 open AspergillusV2.Dedupe
 open AspergillusV2.SyntaxPatch
 open AspergillusV2.ShellSupport
@@ -176,6 +178,7 @@ inductive PolyHoistSkipReason where
   | escapeHatchDetected
   | noStrictShrink
   | nameCollision
+  | noSharedStem
   | protectedConflict
   | cyclicDependency
   | insufficientMembers
@@ -195,6 +198,7 @@ def all : List PolyHoistSkipReason := [
   .escapeHatchDetected,
   .noStrictShrink,
   .nameCollision,
+  .noSharedStem,
   .protectedConflict,
   .cyclicDependency,
   .insufficientMembers,
@@ -212,6 +216,7 @@ def code : PolyHoistSkipReason → NonEmptyText
   | .escapeHatchDetected    => NonEmptyText.ofLiteral "escapeHatchDetected"
   | .noStrictShrink         => NonEmptyText.ofLiteral "noStrictShrink"
   | .nameCollision          => NonEmptyText.ofLiteral "nameCollision"
+  | .noSharedStem           => NonEmptyText.ofLiteral "noSharedStem"
   | .protectedConflict      => NonEmptyText.ofLiteral "protectedConflict"
   | .cyclicDependency       => NonEmptyText.ofLiteral "cyclicDependency"
   | .insufficientMembers    => NonEmptyText.ofLiteral "insufficientMembers"
@@ -1246,11 +1251,71 @@ def collectPureExprDiffs (valList tyList : List Expr) : List PureExprDiff :=
   let fromVals := collectPureExprDiffsGo 18 100 [] valList fromTypes
   fromVals.reverse
 
+/-- True iff `suffix` is a nonempty trailing component sequence of `full` (reflexive). Text that is
+    not an identifier parses to `.anonymous` and never matches. -/
+def isNonemptyNameSuffix (suffix full : Name) : Bool :=
+  !suffix.isAnonymous && suffix.isSuffixOf full
+
+/-- Scan the text following an opening `quote`: true iff the first unescaped `quote` is the very
+    last character, so one literal spans the whole text (`"a\"b"` but not `"a" ++ "b"`). -/
+def closesQuoteAtEnd (quote : Char) : List Char → Bool
+  | []                => false
+  | '\\' :: _ :: rest => closesQuoteAtEnd quote rest
+  | c :: rest         => if c == quote then rest.isEmpty else closesQuoteAtEnd quote rest
+
+/-- Kernel expression denoted by source text consisting of exactly one natural, string, or
+    character literal, with escapes decoded by Lean's own literal decoders. -/
+def sourceLiteralExpr? (txt : String) : Option Expr :=
+  let t := txt.trimAscii.toString
+  match t.toList with
+  | '"' :: rest =>
+    if closesQuoteAtEnd '"' rest then
+      (Lean.Syntax.decodeStrLit t).map fun s => .lit (.strVal s)
+    else none
+  | '\'' :: rest =>
+    if closesQuoteAtEnd '\'' rest then
+      (Lean.Syntax.decodeCharLit t).map fun c =>
+        .app (.const ``Char.ofNat []) (.lit (.natVal c.toNat))
+    else none
+  | _ => (Lean.Syntax.decodeNatLitVal? t).map fun n => .lit (.natVal n)
+
+/-- Name after the leading dot of a dot-identifier token (`.foo`, `.foo.bar`). -/
+def dotIdentName? (tok : String) : Option Name :=
+  match tok.toList with
+  | '.' :: rest =>
+    let nm := (String.ofList rest).toName
+    if nm.isAnonymous then none else some nm
+  | _ => none
+
+/-- Match a closed `Expr` against source text naming a constant (`c`, `Ns.c`, `.c`), spelling a
+    literal, or applying `Except.error` to a dot-identifier constructor (`.error .c`). -/
+def exprMatchesClosedText (enclosingNs : Name) (e : Expr) (txt : String) : Bool :=
+  match e with
+  | .const nm _ =>
+    let t := txt.trimAscii.toString
+    let u := userName nm
+    match dotIdentName? t with
+    | some leaf => isNonemptyNameSuffix leaf u
+    | none      =>
+      let id := t.toName
+      id == nm || isNonemptyNameSuffix id u || (!id.isAnonymous && enclosingNs ++ id == u)
+  | .lit _ => sourceLiteralExpr? txt == some e
+  | .app fn arg =>
+    if e.getAppFn.isConstOf ``Except.error then
+      match ((txt.splitToList Char.isWhitespace).filter (!·.isEmpty)).map dotIdentName? with
+      | [some `error, some ctor] =>
+        match arg.getAppFn with
+        | .const anm _ => isNonemptyNameSuffix ctor (userName anm)
+        | _            => false
+      | _ => false
+    else fn.isConstOf ``Char.ofNat && sourceLiteralExpr? txt == some e
+  | _ => false
+
 mutual
   /-- Match an `FVar`-rooted field/method projection (`x`, `x.f`, `x.f.g`, `(x.f a)`) against source text. -/
   def exprMatchesProjText (env : Environment) (scope : List PureLocalDecl) (idx : Nat) (e : Expr) (txt : String) : Bool :=
     let t0 := txt.trimAscii.toString
-    let t := if t0.startsWith "(" && t0.endsWith ")" then ((t0.drop 1).dropEnd 1).trimAscii.toString else t0
+    let t := if isOuterParenthesized t0 then ((t0.drop 1).dropEnd 1).trimAscii.toString else t0
     let leafOf : Name → String | .str _ s => s | nm => nm.toString
     match e with
     | .mdata _ b => exprMatchesProjText env scope idx b t
@@ -1333,12 +1398,13 @@ def isDefCommandSyntax (stx : Lean.Syntax) : Bool :=
     `helperName` outside the hoisted declarations themselves so sibling proofs stay valid. -/
 def collectSameFileUnfoldPatches (src : SourceBytes) (cmds : List ParsedCommand)
     (memberNames : List String) (helperName : NonEmptyText) : List RawSpanPatch :=
+  let members := memberNames.map String.toName
   let memberStarts := (collectCommandsWithNamespace cmds).filterMap fun (c, _, fullNm) =>
-    if memberNames.any fun mn => mn == fullNm.toString || fullNm.toString.endsWith ("." ++ mn) then
+    if members.any (isNonemptyNameSuffix · fullNm) then
       some c.anchor.span.startByte.val else none
   let patchTok (stx : Lean.Syntax) (sep : String) : Option RawSpanPatch :=
     let tok := syntaxText src stx
-    if !tok.isEmpty && memberNames.any fun mn => mn == tok || mn.endsWith ("." ++ tok) then
+    if members.any (isNonemptyNameSuffix tok.toName ·) then
       (mkExactAnchor? src stx).bind fun anc => mkTextPatch? anc s!"{tok}{sep}{helperName.raw}"
     else none
   let rec walk : Lean.Syntax → List RawSpanPatch
