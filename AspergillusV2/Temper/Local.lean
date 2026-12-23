@@ -320,6 +320,30 @@ def containsForbiddenAdapter (text : String) : Bool :=
   containsSubstring text "Eq.rec" ||
   (containsSubstring text "(fun " && containsSubstring text " rfl")
 
+/-- True iff `nm` is one of the equality recursors a rebinding adapter elaborates to. -/
+def isForbiddenRecursor (nm : Name) : Bool :=
+  nm == ``Eq.ndrec || nm == ``Eq.rec
+
+/-- True iff the kernel term `e` references `Eq.ndrec` or `Eq.rec`.
+    A bare constant is matched directly because `Expr.getUsedConstants` is `opaque` to the kernel;
+    compound terms use its pointer-cached traversal, which stays linear on shared proof DAGs. -/
+def exprUsesForbiddenRecursor (e : Lean.Expr) : Bool :=
+  match e with
+  | .const nm _ => isForbiddenRecursor nm
+  | _           => e.getUsedConstants.any isForbiddenRecursor
+
+/-- True iff the value of `ci` references `Eq.ndrec` or `Eq.rec`. `allowOpaque := true` is required:
+    by default `ConstantInfo.value?` hides theorem proofs. -/
+def constUsesForbiddenRecursor (ci : Lean.ConstantInfo) : Bool :=
+  (ci.value? (allowOpaque := true)).any exprUsesForbiddenRecursor
+
+/-- True iff some constant of `candConsts` references `Eq.ndrec` / `Eq.rec` in its value while the
+    same-named constant of `baseConsts` is absent or does not. -/
+def candIntroducesForbiddenRecursor
+    (baseConsts candConsts : Std.HashMap Lean.Name Lean.ConstantInfo) : Bool :=
+  candConsts.any fun nm ci =>
+    constUsesForbiddenRecursor ci && !(baseConsts[nm]?).any constUsesForbiddenRecursor
+
 /-- Extract the declared `Name` from a top-level `Lean.Parser.Command.declaration` syntax node. -/
 def commandDeclName? (cmd : Lean.Syntax) : Option Name :=
   match cmd with
@@ -922,12 +946,34 @@ private def exprInductsOnBinderClean (env : Environment) (varAbsIdx curDepth : N
   | .mdata _ b => exprInductsOnBinderClean env varAbsIdx curDepth b
   | _ => false
 
+/-- Scan the text following an opening `(`, with `depth` further parentheses open inside it: true
+    iff the matching `)` is the very last character. Delimiters inside string literals (`inString`)
+    and character literals are skipped. -/
+def closesOuterParenAtEnd : (depth : Nat) → (inString : Bool) → List Char → Bool
+  | _,     _,     []                                => false
+  | d,     true,  '\\' :: _ :: rest                 => closesOuterParenAtEnd d true rest
+  | d,     inStr, '"' :: rest                       => closesOuterParenAtEnd d (!inStr) rest
+  | d,     true,  _ :: rest                         => closesOuterParenAtEnd d true rest
+  | d,     false, '\'' :: '\\' :: _ :: '\'' :: rest => closesOuterParenAtEnd d false rest
+  | d,     false, '\'' :: _ :: '\'' :: rest         => closesOuterParenAtEnd d false rest
+  | d,     false, '(' :: rest                       => closesOuterParenAtEnd (d + 1) false rest
+  | 0,     false, ')' :: rest                       => rest.isEmpty
+  | d + 1, false, ')' :: rest                       => closesOuterParenAtEnd d false rest
+  | d,     false, _ :: rest                         => closesOuterParenAtEnd d false rest
+
+/-- True iff one matching pair of parentheses encloses all of `s`: `"(a + b)"` but not
+    `"(a) + (b)"`. -/
+def isOuterParenthesized (s : String) : Bool :=
+  match s.toList with
+  | '(' :: rest => closesOuterParenAtEnd 0 false rest
+  | _           => false
+
 /-- Determine whether an expression string needs parentheses when substituted as an argument. -/
 def classifyRhsParens (rhsText : String) : RhsParenKind :=
   let t := rhsText.trimAscii.toString
   if t.isEmpty then .atomic
-  else if t.startsWith "(" && t.endsWith ")" then .atomic
-  else if t.any (fun c => c == ' ' || c == '\n' || c == '\t' || c == '+' || c == '-' ||
+  else if isOuterParenthesized t then .atomic
+  else if t.any (fun c => c == '(' || c == ' ' || c == '\n' || c == '\t' || c == '+' || c == '-' ||
       c == '*' || c == '/' || c == ':' || c == '=' || c == '∧' || c == '∨' || c == '→') then
     .needsParens
   else .atomic
@@ -1457,6 +1503,37 @@ def verifyCandidateResult (baseElabEnv : Environment) (candRes : ElabCandidateRe
     let closure := computeProtectedClosure baseElabEnv protectedRoots
     (verifyProtectedClosure baseElabEnv candRes.postEnv closure []).isAccepted
 
+/-- Baseline constants of `baseElab` corresponding to those of `candRes`, keyed by candidate name.
+    Read from `baseElab.postEnv`, not `baseElab.newConstants`: prebuilt baselines omit private and
+    compiler-generated constants from the latter (`Color.ctorElim`, `mk.injEq`, ...), many of which
+    legitimately use `Eq.ndrec`. Private names are retried under the baseline's compiled module,
+    because candidates may be elaborated under an anonymous main module. -/
+def baselineConstsFor (baseElab candRes : ElabCandidateResult) :
+    Std.HashMap Lean.Name Lean.ConstantInfo :=
+  let baseModule? := baseElab.newConstants.keys.findSome? (moduleNameOf baseElab.postEnv)
+  candRes.newConstants.filterMap fun nm _ =>
+    baseElab.postEnv.find? nm <|> do
+      let modName ← baseModule?
+      let user ← privateToUserName? nm
+      baseElab.postEnv.find? (mkPrivateNameCore modName user)
+
+/-- True iff `candRes` introduces `Eq.ndrec` / `Eq.rec` relative to `baseElab`. -/
+def candidateIntroducesAdapter (baseElab candRes : ElabCandidateResult) : Bool :=
+  candIntroducesForbiddenRecursor (baselineConstsFor baseElab candRes) candRes.newConstants
+
+/-- `verifyCandidateResult` plus the kernel-`Expr` adapter guard: refuses any candidate whose
+    elaborated constants introduce `Eq.ndrec` / `Eq.rec` relative to `baseElab`. -/
+def verifyAdapterFreeCandidate (baseElab candRes : ElabCandidateResult)
+    (protectedRoots : List ProtectedRoot) : Bool :=
+  verifyCandidateResult baseElab.postEnv candRes protectedRoots &&
+  !candidateIntroducesAdapter baseElab candRes
+
+/-- Diagnostic suffix naming the adapter guard when it is what refused `candRes`. -/
+def forbiddenRecursorNote (baseElab candRes : ElabCandidateResult) : String :=
+  if candidateIntroducesAdapter baseElab candRes then
+    " introduces Eq.ndrec/Eq.rec"
+  else ""
+
 /-! ### Section 6: Kernel Theorems (`INV-TEMP-06`) -/
 
 /-- No protected root from `Certificate` is ever included in `ReexportPlan.deleted`.
@@ -1494,6 +1571,34 @@ theorem aliasPlan_never_emits_adapter (res : AliasPlanResult) :
     simp only [TacticFallbackStep.all, List.mem_cons, List.not_mem_nil, or_false] at hMem
     rcases hMem with rfl | rfl | rfl | rfl | rfl <;>
       exact ⟨rfl, by decide⟩
+
+/-- The kernel-`Expr` guard detects `Eq.ndrec`.
+    Enforces: INV-TEMP-06 -/
+theorem exprUsesForbiddenRecursor_eq_ndrec :
+    exprUsesForbiddenRecursor (Lean.Expr.const ``Eq.ndrec []) = true := by decide
+
+/-- The kernel-`Expr` guard detects `Eq.rec`.
+    Enforces: INV-TEMP-06 -/
+theorem exprUsesForbiddenRecursor_eq_rec :
+    exprUsesForbiddenRecursor (Lean.Expr.const ``Eq.rec []) = true := by decide
+
+/-- No accepted `Temper.Local` / `Temper.Hoist` candidate introduces `Eq.ndrec` / `Eq.rec`.
+    Enforces: INV-TEMP-06 -/
+theorem verifyAdapterFreeCandidate_no_recursor (baseElab candRes : ElabCandidateResult)
+    (roots : List ProtectedRoot) (h : verifyAdapterFreeCandidate baseElab candRes roots = true) :
+    candidateIntroducesAdapter baseElab candRes = false := by
+  simp only [verifyAdapterFreeCandidate, Bool.and_eq_true, Bool.not_eq_true'] at h
+  exact h.2
+
+/-- If the outer parenthesis closes before the end of the text, the text is not enclosed by it. -/
+theorem closesOuterParenAtEnd_early (c : Char) (rest : List Char) :
+    closesOuterParenAtEnd 0 false (')' :: c :: rest) = false := rfl
+
+theorem isOuterParenthesized_empty : isOuterParenthesized "" = false := by decide
+
+theorem isOuterParenthesized_split : isOuterParenthesized "(a) + (b)" = false := by decide
+
+theorem isOuterParenthesized_whole : isOuterParenthesized "(a + b)" = true := by decide
 
 /-- Every `AliasPlanResult` carries pairwise non-overlapping sorted patches.
     Enforces: INV-TEMP-06 -/
