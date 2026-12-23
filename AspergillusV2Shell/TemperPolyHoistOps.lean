@@ -390,8 +390,9 @@ private def discoverPolymorphicAstClusters
     - Calls `synthesizePolyHolesMeta` (`Meta.mkLambdaFVars`, `Meta.inferType`, `Meta.isTypeCorrect`,
       `PolyHoist.sortPolyHoles`).
     - Chooses a single clean `@[simp]` lemma proof form constructively (zero search loops!).
-    - Checks `containsAdapterResidue`, `elaborateCandidate` (0 errors, 0 warnings, replay clean,
-      standard axioms), `hasEscapeHatchInNewConsts`, `verifyProtectedClosure`, and `HoistStrictShrink`. -/
+    - Checks `elaborateCandidate` (0 errors, 0 warnings, replay clean, standard axioms),
+      `hasEscapeHatchInNewConsts`, `candIntroducesAdapterConst`, `verifyProtectedClosure`, and
+      `HoistStrictShrink`. -/
 private def tryBuildPolyClusterInput
     (baseEnv : Environment) (moduleName : NonEmptyText) (fileName : String)
     (src : SourceBytes) (baseElab : ElabCandidateResult)
@@ -494,19 +495,12 @@ private def tryBuildPolyClusterInput
     -- short bodies emit `@[simp] private theorem <stem>_eq` (`rfl` or `by unfold <stem>; rfl`);
     -- large multi-line bodies omit the body-duplicating theorem so real file bytes shrink cleanly.
     let bodyRaw := tmpl.templateBodyText.raw
-    let usesControl :=
-      (bodyRaw.splitOn "match ").length > 1 ||
-      (bodyRaw.splitOn "if ").length > 1 ||
-      (bodyRaw.splitOn "let ").length > 1 ||
-      (bodyRaw.splitOn "have ").length > 1
+    let usesControl := mRows.any fun (_, _, _, rhs, _) => syntaxUsesControlFlow rhs
     let emitSimp := !isEqns && !(bodyRaw.any (· == '\n')) && bodyRaw.length ≤ 140
     let simpProof := if usesControl then s!"by unfold {previewName.raw}; rfl" else "rfl"
     let (defTxt, simpTxt) :=
       renderPolyHelperAndLemmaWithProof true previewName sortedHoles baseBinders baseNames
         tmpl.templateRetTyText tmpl.templateBodyText simpProof isEqns
-    if containsAdapterResidue defTxt.raw || (emitSimp && containsAdapterResidue simpTxt.raw) then
-      return .error (PolyHoistDiagnostic.mkText previewName.raw .adapterResidueDetected
-        "emitted helper or lemma contains forbidden adapter residue")
     let defBuf ←
       match SourceBytes.parse defTxt.raw.toUTF8 with
       | .ok b    => pure b
@@ -547,6 +541,10 @@ private def tryBuildPolyClusterInput
     if ← hasEscapeHatchInNewConsts trialElab then
       return .error (PolyHoistDiagnostic.mkText previewName.raw .escapeHatchDetected
         "candidate introduced forbidden escape hatch")
+    let preConsts := preEditConsts baseElab.postEnv moduleName.raw.toName trialElab.newConstants
+    if candIntroducesAdapterConst preConsts trialElab.newConstants then
+      return .error (PolyHoistDiagnostic.mkText previewName.raw .adapterResidueDetected
+        "candidate introduced `Eq.ndrec`/`Eq.rec` adapter residue")
     if !verifyCandidateResult baseElab.postEnv trialElab protectedRoots then
       return .error (PolyHoistDiagnostic.mkText previewName.raw .protectedConflict
         "protected closure check rejected candidate")
