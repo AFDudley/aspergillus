@@ -913,16 +913,6 @@ def tacticGroupGoalsMayMatchInConsts
 
 /-! ### Section 7: Kernel Theorems (Non-Trivial, Standard Axioms Only) -/
 
-/-- Every accepted `CstClonePlan` rewrites at least two clone sites. -/
-theorem cstClonePlan_sites_ge_two (p : CstClonePlan) :
-    2 ≤ p.sites.length :=
-  p.sitesGeTwo
-
-/-- Every accepted `CstClonePlan`'s helper name never carries a trailing `_1`/`_2` suffix. -/
-theorem cstClonePlan_no_numeric_suffix (p : CstClonePlan) :
-    hasTrailingNumericSuffix p.helperName.raw = false :=
-  p.noNumericSuffix
-
 /-- Every pair of rewrite sites across ALL plans emitted by `selectIntraModuleCstPlans`
     has strictly disjoint byte spans. -/
 theorem selectIntraModuleCstPlans_disjoint

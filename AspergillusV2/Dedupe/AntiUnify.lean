@@ -1377,12 +1377,6 @@ theorem analyzeNearMissClones_cluster_invariants
     2 ≤ c.instances.length ∧ c.skeleton.holes.length ≤ maxHoleArity ∧ 0 < c.netSavings.val :=
   ⟨mdlCluster_instances_ge_two c, c.arityOk, c.netSavings.valid⟩
 
-/-- Every `MdlCluster` satisfies `skeleton.holes.length ≤ maxHoleArity` (`5`) by construction.
-    Enforces: INV-DEDUPE-02 -/
-theorem mdlCluster_holeArity_le (c : MdlCluster) :
-    c.skeleton.holes.length ≤ maxHoleArity :=
-  c.arityOk
-
 /-- Every `MdlCluster` emitted by `analyzeNearMissClones` has positive Stitch MDL savings
     (`0 < netSavings.val`) and positive shared skeleton nodes (`0 < sharedNodes.val`). -/
 theorem mdlCluster_savings_and_shared_pos (c : MdlCluster) :

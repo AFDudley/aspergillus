@@ -317,11 +317,6 @@ def mkGenericSopReport (accepted : List GenericSopPlan) (skipped : List SopSkipR
 
 /-! ### Section 2: Kernel-Proved Plan Invariants -/
 
-/-- Every inductive targeted by an accepted `GenericSopPlan` is flat (`numIndices = 0`). -/
-theorem sopPlan_numIndices_zero (plan : GenericSopPlan) :
-    ∀ st ∈ plan.targetIndexStatuses, st.isFlat :=
-  plan.numIndicesZero
-
 /-- Every accepted `GenericSopPlan` strictly reduces UTF-8 byte count. -/
 theorem sopPlan_strict_byte_shrink (plan : GenericSopPlan) :
     plan.afterBytes.val < plan.beforeBytes.val :=
@@ -346,10 +341,6 @@ def rawPatchesOfPlan (plan : GenericSopPlan) : List RawSpanPatch :=
 /-- Build a verified `DisjointPatches` value from a list of `GenericSopPlan`s. -/
 def disjointPatchesOfPlans (plans : List GenericSopPlan) : Except String DisjointPatches :=
   DisjointPatches.fromList (plans.flatMap rawPatchesOfPlan)
-
-/-- Every accepted `GenericSopPlan` carries non-empty edit coverage. -/
-theorem sopPlan_edits_nonempty (plan : GenericSopPlan) : 1 ≤ plan.edits.length :=
-  plan.editsNonEmpty
 
 /-- Every edit's bytes end in a call of one of the seven `SopRefinedEquiv` combinators on
     `rIso_<wrapperLeaf>`. -/
