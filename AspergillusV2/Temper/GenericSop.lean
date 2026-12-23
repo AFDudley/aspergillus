@@ -20,9 +20,11 @@ import AspergillusV2.TypeDoctrine
      `Hashable` / `LawfulHashable` / `Ord` / `ByteArray` `DecidableEq` instances and
      single-branch `parse` / `parse_self` / `parse_ok_val` definitions and theorems factor
      through a single emitted `private structure SopRefinedEquiv` combinator library.
-  2. Closed reflection types (`SopFieldSpec`, `SopCtorSpec`, `SopInductiveCode`,
-     `SopLibraryDecl`) in `AspergillusV2.Temper.GenericSop.Types` and proof-carrying
-     `GenericSopPlan` invariants (`usageWitness`, `noWildcardArms`).
+  2. Closed reflection types (`SopFieldSpec`, `SopCtorSpec`, `SopInductiveCode`) in
+     `AspergillusV2.Temper.GenericSop.Types`.
+  3. Closed edit AST (`RefinedEditForm` + `IsoHeaderSlot`): every `SopRewriteEdit` is one of the
+     seven `SopRefinedEquiv` combinator calls applied to `rIso_<wrapperLeaf>`, and its bytes are
+     provably the rendering of that AST.
 
   Hard invariants:
   - Zero `IO`, zero `Lean.Json`, zero `partial`, zero `unsafe`, zero `sorry`, zero fuel.
@@ -79,34 +81,194 @@ structure RefinedWrapperInfo where
   indexStatus   : InductiveIndexStatus
   deriving Repr, BEq, DecidableEq
 
-/-- One concrete command/declaration rewrite edit produced by a generic SOP plan. -/
+/-- Closed `@[simp]` attribute status derived from `Lean.Meta.simpExtension` or attribute syntax. -/
+inductive SimpAttrPresence where
+  | plain
+  | withSimp
+  deriving Repr, BEq, DecidableEq
+
+def SimpAttrPresence.prefixText : SimpAttrPresence → String
+  | .plain    => ""
+  | .withSimp => "@[simp] "
+
+/-- Closed explicit/anonymous instance naming extracted from `Lean.Parser.Command.instance`. -/
+inductive InstanceNameSpec where
+  | unnamed
+  | named (instName : NonEmptyText)
+  deriving Repr, BEq, DecidableEq
+
+/-- Closed visibility modifier of a rewritten declaration. -/
+inductive DeclVisibility where
+  | standard
+  | privateDecl
+  | protectedDecl
+  deriving Repr, BEq, DecidableEq
+
+def DeclVisibility.prefixText : DeclVisibility → String
+  | .standard      => ""
+  | .privateDecl   => "private "
+  | .protectedDecl => "protected "
+
+/-- Header of a rewritten `instance` command. -/
+structure InstanceHeader where
+  visibility : DeclVisibility
+  nameSpec   : InstanceNameSpec
+  deriving Repr, BEq, DecidableEq
+
+def InstanceHeader.render (h : InstanceHeader) : String :=
+  h.visibility.prefixText ++
+    match h.nameSpec with
+    | .unnamed  => "instance : "
+    | .named nm => "instance " ++ nm.raw ++ " : "
+
+/-- Header of a rewritten `theorem` command. -/
+structure TheoremHeader where
+  simpAttr   : SimpAttrPresence
+  visibility : DeclVisibility
+  thmName    : NonEmptyText
+  deriving Repr, BEq, DecidableEq
+
+def TheoremHeader.render (h : TheoremHeader) : String :=
+  h.simpAttr.prefixText ++ h.visibility.prefixText ++ "theorem " ++ h.thmName.raw ++ " "
+
+/-- Typed quantifier binder of a rewritten `theorem` command. -/
+structure QuantBinder where
+  binderInfo : Lean.BinderInfo
+  varName    : NonEmptyText
+  varType    : NonEmptyText
+  deriving Repr, BEq
+
+def QuantBinder.render (b : QuantBinder) : String :=
+  let body := b.varName.raw ++ " : " ++ b.varType.raw
+  match b.binderInfo with
+  | .implicit       => "{" ++ body ++ "}"
+  | .strictImplicit => "⦃" ++ body ++ "⦄"
+  | .instImplicit   => "[" ++ body ++ "]"
+  | .default        => "(" ++ body ++ ")"
+
+/-- Name of the emitted `SopRefinedEquiv` witness for the wrapper with leaf name `wrapperLeaf`. -/
+def refinedIsoSymbol (wrapperLeaf : NonEmptyText) : NonEmptyText :=
+  NonEmptyText.prependLiteral "rIso_" wrapperLeaf.raw
+
+/-- Closed slot for the `private def rIso_<wrapperLeaf>` emitted ahead of a wrapper's first edit. -/
+inductive IsoHeaderSlot where
+  | none
+  | prepend (isoDefSrc : NonEmptyText)
+  deriving Repr, BEq, DecidableEq
+
+/-- Closed Family 1 replacement declaration: one constructor per `SopRefinedEquiv` combinator.
+    There is no constructor for a `match` or for a raw body, so every form is a single combinator
+    call on `rIso_<wrapperLeaf>`. -/
+inductive RefinedEditForm where
+  | hashableInst (wrapperLeaf : NonEmptyText) (header : InstanceHeader) (wrapperType : NonEmptyText)
+  | lawfulHashableInst (wrapperLeaf : NonEmptyText) (header : InstanceHeader)
+      (wrapperType : NonEmptyText)
+  | ordInst (wrapperLeaf : NonEmptyText) (header : InstanceHeader) (wrapperType : NonEmptyText)
+  | byteArrayDecEqInst (wrapperLeaf : NonEmptyText) (header : InstanceHeader)
+      (wrapperType : NonEmptyText)
+  | refinedParse (wrapperLeaf : NonEmptyText) (visibility : DeclVisibility)
+      (fnName paramName baseType errType wrapperType errValue : NonEmptyText)
+  | parseSelfThm (wrapperLeaf : NonEmptyText) (header : TheoremHeader) (wrapped : QuantBinder)
+      (parseFn rawField errValue : NonEmptyText)
+  | parseOkValThm (wrapperLeaf : NonEmptyText) (header : TheoremHeader)
+      (input wrapped : QuantBinder) (hypName parseFn rawField errValue : NonEmptyText)
+  deriving Repr, BEq
+
+namespace RefinedEditForm
+
+def wrapperLeaf : RefinedEditForm → NonEmptyText
+  | .hashableInst leaf .. | .lawfulHashableInst leaf .. | .ordInst leaf ..
+  | .byteArrayDecEqInst leaf .. | .refinedParse leaf .. | .parseSelfThm leaf ..
+  | .parseOkValThm leaf .. => leaf
+
+def isoSymbolName (form : RefinedEditForm) : NonEmptyText :=
+  refinedIsoSymbol form.wrapperLeaf
+
+/-- The `SopRefinedEquiv` combinator called by `form`. -/
+def combinatorName : RefinedEditForm → NonEmptyText
+  | .hashableInst ..       => NonEmptyText.ofLiteral "rHash"
+  | .lawfulHashableInst .. => NonEmptyText.ofLiteral "rLHash"
+  | .ordInst ..            => NonEmptyText.ofLiteral "rOrd"
+  | .byteArrayDecEqInst .. => NonEmptyText.ofLiteral "rBaDecEq"
+  | .refinedParse ..       => NonEmptyText.ofLiteral "rParse"
+  | .parseSelfThm ..       => NonEmptyText.ofLiteral "rParse_self"
+  | .parseOkValThm ..      => NonEmptyText.ofLiteral "rParse_ok"
+
+/-- Declaration text of `form` up to (excluding) `:=`. -/
+def signatureText : RefinedEditForm → String
+  | .hashableInst _ hd ty       => hd.render ++ "Hashable " ++ ty.raw
+  | .lawfulHashableInst _ hd ty => hd.render ++ "LawfulHashable " ++ ty.raw
+  | .ordInst _ hd ty            => hd.render ++ "Ord " ++ ty.raw
+  | .byteArrayDecEqInst _ hd ty => hd.render ++ "DecidableEq " ++ ty.raw
+  | .refinedParse _ vis fn param base errTy ty _ =>
+    vis.prefixText ++ "def " ++ fn.raw ++ " (" ++ param.raw ++ " : " ++ base.raw ++ ") : Except " ++
+      sopParenTy errTy.raw ++ " " ++ ty.raw
+  | .parseSelfThm _ hd x fn rawField _ =>
+    hd.render ++ x.render ++ " : " ++ fn.raw ++ " " ++ x.varName.raw ++ "." ++ rawField.raw ++
+      " = .ok " ++ x.varName.raw
+  | .parseOkValThm _ hd b x h fn rawField _ =>
+    hd.render ++ b.render ++ " " ++ x.render ++ " (" ++ h.raw ++ " : " ++ fn.raw ++ " " ++
+      b.varName.raw ++ " = .ok " ++ x.varName.raw ++ ") : " ++ x.varName.raw ++ "." ++
+      rawField.raw ++ " = " ++ b.varName.raw
+
+/-- Combinator arguments following the `rIso_<wrapperLeaf>` argument. -/
+def trailingArgs : RefinedEditForm → String
+  | .hashableInst .. | .lawfulHashableInst .. | .ordInst .. | .byteArrayDecEqInst .. => ""
+  | .refinedParse _ _ _ param _ _ _ err => " " ++ sopParenTy err.raw ++ " " ++ param.raw
+  | .parseSelfThm _ _ x _ _ err         => " " ++ sopParenTy err.raw ++ " " ++ x.varName.raw
+  | .parseOkValThm _ _ _ _ h _ _ err    => " " ++ sopParenTy err.raw ++ " " ++ h.raw
+
+def render (form : RefinedEditForm) : NonEmptyText :=
+  NonEmptyText.ofLiteral
+    (form.signatureText ++ " := " ++ form.combinatorName.raw ++ " " ++ form.isoSymbolName.raw ++
+      form.trailingArgs)
+    (by intro h; simpa using congrArg String.utf8ByteSize h)
+
+/-- Every caller-supplied text slot of `form`. -/
+def slots : RefinedEditForm → List NonEmptyText
+  | .hashableInst leaf hd ty | .lawfulHashableInst leaf hd ty | .ordInst leaf hd ty
+  | .byteArrayDecEqInst leaf hd ty =>
+    match hd.nameSpec with
+    | .unnamed  => [leaf, ty]
+    | .named nm => [leaf, ty, nm]
+  | .refinedParse leaf _ fn param base errTy ty err => [leaf, fn, param, base, errTy, ty, err]
+  | .parseSelfThm leaf hd x fn rawField err =>
+    [leaf, hd.thmName, x.varName, x.varType, fn, rawField, err]
+  | .parseOkValThm leaf hd b x h fn rawField err =>
+    [leaf, hd.thmName, b.varName, b.varType, x.varName, x.varType, h, fn, rawField, err]
+
+end RefinedEditForm
+
+/-- Replacement text of an edit: the optional `rIso_` definition followed by the rendered form. -/
+def renderPatchText (isoHeader : IsoHeaderSlot) (form : RefinedEditForm) : NonEmptyText :=
+  match isoHeader with
+  | .none        => form.render
+  | .prepend src => src.prepend ("\n\n" ++ form.render.raw)
+
+/-- One declaration rewrite edit. `rendered` pins `replacement` to the rendering of
+    `isoHeader` + `form`, so no other bytes can be carried. -/
 structure SopRewriteEdit where
   declName    : NonEmptyText
   span        : ByteSpan
+  isoHeader   : IsoHeaderSlot
+  form        : RefinedEditForm
   replacement : SourceBytes
+  rendered    : replacement.raw = (renderPatchText isoHeader form).raw.toUTF8
   family      : SopFamilyKind
-  deriving Repr, DecidableEq
+  deriving Repr
 
-instance : BEq SopRewriteEdit :=
-  ⟨fun a b => a.declName == b.declName && a.span == b.span &&
-    a.replacement == b.replacement && a.family == b.family⟩
-
-/-- Decidable predicate asserting that `e`'s UTF-8 replacement text contains `sym.raw`. -/
-def SopRewriteEdit.usesSymbol (e : SopRewriteEdit) (sym : NonEmptyText) : Prop :=
-  AspergillusV2.Temper.Local.containsSubstring
-    (match String.fromUTF8? e.replacement.raw with | some s => s | none => "")
-    sym.raw = true
-
-instance SopRewriteEdit.decUsesSymbol (e : SopRewriteEdit) (sym : NonEmptyText) :
-    Decidable (e.usesSymbol sym) := by
-  unfold SopRewriteEdit.usesSymbol
-  infer_instance
+/-- Render `isoHeader` + `form` into an edit, refusing text longer than `maxFileBytes`. -/
+def SopRewriteEdit.ofForm (declName : NonEmptyText) (span : ByteSpan) (family : SopFamilyKind)
+    (isoHeader : IsoHeaderSlot) (form : RefinedEditForm) : Except String SopRewriteEdit :=
+  let bytes := (renderPatchText isoHeader form).raw.toUTF8
+  if h : bytes.size ≤ maxFileBytes then
+    .ok { declName, span, isoHeader, form, family
+          replacement := SourceBytes.ofProof bytes h, rendered := rfl }
+  else .error s!"rendered edit for '{declName.raw}' exceeds maxFileBytes"
 
 /-- Proof-carrying refactoring plan for one generic SOP family within a single module:
     - `numIndicesZero`: every targeted inductive has `numIndices = 0`.
     - `editsNonEmpty`: at least one rewrite edit is applied.
-    - `usageWitness`: every rewrite edit references `sopSymbolUsed`.
-    - `noWildcardArms`: no rewrite edit contains wildcard mismatch arm `"| _, _"`.
     - `strictShrink`: strictly fewer UTF-8 bytes AND strictly fewer CST nodes. -/
 structure GenericSopPlan where
   family              : SopFamilyKind
@@ -115,11 +277,8 @@ structure GenericSopPlan where
   numIndicesZero      : ∀ st ∈ targetIndexStatuses, st.isFlat
   helperAnchor        : SubtreeAnchor
   helperSrc           : SourceBytes
-  sopSymbolUsed       : NonEmptyText
   edits               : List SopRewriteEdit
   editsNonEmpty       : 1 ≤ edits.length
-  usageWitness        : ∀ e ∈ edits, e.usesSymbol sopSymbolUsed
-  noWildcardArms      : ∀ e ∈ edits, ¬ e.usesSymbol (NonEmptyText.ofLiteral "| _, _")
   beforeBytes         : ByteOffset
   afterBytes          : ByteOffset
   beforeCstNodes      : FiniteCount
@@ -136,24 +295,6 @@ structure GenericSopReport where
   beforeCstNodes : FiniteCount
   afterCstNodes  : FiniteCount
   deriving Repr
-
-/-- Closed descriptor of a single `private` helper-library emission slot. -/
-structure HelperEmissionSpec where
-  enclosingNs  : NonEmptyText
-  insertAnchor : SubtreeAnchor
-  helperSrc    : SourceBytes
-  deriving Repr, DecidableEq
-
-/-- Closed internal record for a candidate refined-wrapper instance/codec rewrite. -/
-inductive RefinedEditKind where
-  | hashableInst
-  | lawfulHashableInst
-  | ordInst
-  | byteArrayDecEqInst
-  | parseDef
-  | parseSelfThm
-  | parseOkValThm
-  deriving Repr, BEq, DecidableEq
 
 /-- Candidate rewrite paired with its enclosing namespace and required helper combinators. -/
 structure SopCandidateEdit where
@@ -210,15 +351,59 @@ def disjointPatchesOfPlans (plans : List GenericSopPlan) : Except String Disjoin
 theorem sopPlan_edits_nonempty (plan : GenericSopPlan) : 1 ≤ plan.edits.length :=
   plan.editsNonEmpty
 
-/-- Every rewrite edit in an accepted `GenericSopPlan` references `plan.sopSymbolUsed`. -/
-theorem sopPlan_uses_symbol (plan : GenericSopPlan) :
-    ∀ e ∈ plan.edits, e.usesSymbol plan.sopSymbolUsed :=
-  plan.usageWitness
+/-- Every edit's bytes end in a call of one of the seven `SopRefinedEquiv` combinators on
+    `rIso_<wrapperLeaf>`. -/
+theorem sopEdit_targets_iso (e : SopRewriteEdit) :
+    ∃ pre comb args : String,
+      comb ∈ ["rHash", "rLHash", "rOrd", "rBaDecEq", "rParse", "rParse_self", "rParse_ok"] ∧
+      e.replacement.raw =
+        (pre ++ " := " ++ comb ++ " rIso_" ++ e.form.wrapperLeaf.raw ++ args).toUTF8 := by
+  have hcomb : e.form.combinatorName.raw ∈
+      ["rHash", "rLHash", "rOrd", "rBaDecEq", "rParse", "rParse_self", "rParse_ok"] := by
+    cases e.form <;> simp only [RefinedEditForm.combinatorName, NonEmptyText.ofLiteral,
+      List.mem_cons, true_or, or_true]
+  rw [e.rendered, show " rIso_" = " " ++ "rIso_" by decide]
+  cases e.isoHeader with
+  | none =>
+    refine ⟨e.form.signatureText, _, e.form.trailingArgs, hcomb, ?_⟩
+    simp [-String.reduceAppend, renderPatchText, RefinedEditForm.render, RefinedEditForm.isoSymbolName,
+      refinedIsoSymbol, NonEmptyText.ofLiteral, String.append_assoc]
+  | prepend src =>
+    refine ⟨src.raw ++ "\n\n" ++ e.form.signatureText, _, e.form.trailingArgs, hcomb, ?_⟩
+    simp [-String.reduceAppend, renderPatchText, RefinedEditForm.render, RefinedEditForm.isoSymbolName,
+      refinedIsoSymbol, NonEmptyText.ofLiteral, String.append_assoc]
 
-/-- No rewrite edit in an accepted `GenericSopPlan` contains a wildcard mismatch arm `"| _, _"`. -/
-theorem sopPlan_no_wildcard_arms (plan : GenericSopPlan) :
-    ∀ e ∈ plan.edits, ¬ e.usesSymbol (NonEmptyText.ofLiteral "| _, _") :=
-  plan.noWildcardArms
+private theorem bar_not_mem_sopParenTy (s : String) (h : '|' ∉ s.toList) :
+    '|' ∉ (sopParenTy s).toList := by
+  unfold sopParenTy
+  split <;> simp_all [toString]
+
+/-- Rendering introduces no `match` arm, wildcard or otherwise: a `|` in a rendered form can only
+    come from a caller-supplied slot. -/
+theorem refinedEditForm_render_no_match_arm (form : RefinedEditForm)
+    (h : ∀ t ∈ form.slots, '|' ∉ t.raw.toList) : '|' ∉ form.render.raw.toList := by
+  have hv (v : DeclVisibility) : '|' ∉ v.prefixText.toList := by cases v <;> decide
+  have hs (a : SimpAttrPresence) : '|' ∉ a.prefixText.toList := by cases a <;> decide
+  have hq (b : QuantBinder) (hn : '|' ∉ b.varName.raw.toList) (ht : '|' ∉ b.varType.raw.toList) :
+      '|' ∉ b.render.toList := by
+    rcases b with ⟨bi, _, _⟩
+    cases bi <;> simp_all [QuantBinder.render]
+  have hi (hd : InstanceHeader) (hn : ∀ nm, hd.nameSpec = .named nm → '|' ∉ nm.raw.toList) :
+      '|' ∉ hd.render.toList := by
+    rcases hd with ⟨v, spec⟩
+    cases spec <;> simp_all [InstanceHeader.render]
+  cases form with
+  | hashableInst _ hd _ | lawfulHashableInst _ hd _ | ordInst _ hd _ | byteArrayDecEqInst _ hd _ =>
+    have := hi hd
+    rcases hd with ⟨v, _ | nm⟩ <;>
+      simp_all [RefinedEditForm.render, RefinedEditForm.slots, RefinedEditForm.signatureText,
+        RefinedEditForm.combinatorName, RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
+        RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral]
+  | refinedParse | parseSelfThm | parseOkValThm =>
+    simp_all [RefinedEditForm.render, RefinedEditForm.slots, RefinedEditForm.signatureText,
+      RefinedEditForm.combinatorName, RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
+      RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral, TheoremHeader.render,
+      bar_not_mem_sopParenTy]
 
 /-- Construct a `GenericSopPlan` only when all structural invariants hold. -/
 def mkGenericSopPlan?
@@ -227,43 +412,34 @@ def mkGenericSopPlan?
     (targetIndexStatuses : List InductiveIndexStatus)
     (helperAnchor : SubtreeAnchor)
     (helperSrc : SourceBytes)
-    (sopSymbolUsed : NonEmptyText)
     (edits : List SopRewriteEdit)
     (beforeBytes afterBytes beforeCst afterCst : Nat) :
     Except SopSkipReason GenericSopPlan :=
   if hFlat : ∀ st ∈ targetIndexStatuses, st.isFlat then
     if hEdits : 1 ≤ edits.length then
-      if hUse : ∀ e ∈ edits, e.usesSymbol sopSymbolUsed then
-        if hNoWild : ∀ e ∈ edits, ¬ e.usesSymbol (NonEmptyText.ofLiteral "| _, _") then
-          if hBb : beforeBytes ≤ maxFileBytes then
-            if hAb : afterBytes ≤ maxFileBytes then
-              let bf := FiniteCount.saturate beforeCst
-              let af := FiniteCount.saturate afterCst
-              if hShrink : afterBytes < beforeBytes ∧ af.val < bf.val then
-                .ok {
-                  family              := family
-                  targetTypes         := targetTypes
-                  targetIndexStatuses := targetIndexStatuses
-                  numIndicesZero      := hFlat
-                  helperAnchor        := helperAnchor
-                  helperSrc           := helperSrc
-                  sopSymbolUsed       := sopSymbolUsed
-                  edits               := edits
-                  editsNonEmpty       := hEdits
-                  usageWitness        := hUse
-                  noWildcardArms      := hNoWild
-                  beforeBytes         := ByteOffset.ofProof beforeBytes hBb
-                  afterBytes          := ByteOffset.ofProof afterBytes hAb
-                  beforeCstNodes      := bf
-                  afterCstNodes       := af
-                  strictShrink        := hShrink
-                }
-              else
-                .error .nonShrinking
-            else .error .nonShrinking
+      if hBb : beforeBytes ≤ maxFileBytes then
+        if hAb : afterBytes ≤ maxFileBytes then
+          let bf := FiniteCount.saturate beforeCst
+          let af := FiniteCount.saturate afterCst
+          if hShrink : afterBytes < beforeBytes ∧ af.val < bf.val then
+            .ok {
+              family              := family
+              targetTypes         := targetTypes
+              targetIndexStatuses := targetIndexStatuses
+              numIndicesZero      := hFlat
+              helperAnchor        := helperAnchor
+              helperSrc           := helperSrc
+              edits               := edits
+              editsNonEmpty       := hEdits
+              beforeBytes         := ByteOffset.ofProof beforeBytes hBb
+              afterBytes          := ByteOffset.ofProof afterBytes hAb
+              beforeCstNodes      := bf
+              afterCstNodes       := af
+              strictShrink        := hShrink
+            }
           else .error .nonShrinking
-        else .error (.nonMatchingShape sopSymbolUsed)
-      else .error (.nonMatchingShape sopSymbolUsed)
+        else .error .nonShrinking
+      else .error .nonShrinking
     else .error (.insufficientGroupSize FiniteCount.zero)
   else
     let badName :=
@@ -325,20 +501,19 @@ def moduleHasSopRefinedEquiv (env : Environment) (modName : String) : Bool :=
   moduleHasConstLeaf env modName "SopRefinedEquiv"
 
 /-- Assemble a proof-carrying `GenericSopPlan` from validated candidate edits and a non-empty
-    `SopLibraryDecl`, refusing any non-flat inductive, empty edit list, unreferenced symbol,
-    wildcard mismatch arm, or non-shrinking result. -/
+    helper library, refusing any non-flat inductive, empty edit list, or non-shrinking result. -/
 def buildPlanFromCandidateEdits
     (family : SopFamilyKind)
     (helperAnchor : SubtreeAnchor)
-    (helperDecl : SopLibraryDecl)
+    (helperText : NonEmptyText)
     (cands : List SopCandidateEdit)
     (beforeBytes afterBytes beforeCst afterCst : Nat) :
     Except SopSkipReason GenericSopPlan :=
-  match SourceBytes.parse helperDecl.source.raw.toUTF8 with
+  match SourceBytes.parse helperText.raw.toUTF8 with
   | .error _ => .error .nonShrinking
   | .ok helperSb =>
     mkGenericSopPlan? family ((cands.map (·.wrapperName)).eraseDups) (cands.map (·.indexStatus))
-      helperAnchor helperSb helperDecl.symbolName (cands.map (·.edit))
+      helperAnchor helperSb (cands.map (·.edit))
       beforeBytes afterBytes beforeCst afterCst
 
 /-- Build a zero-length insertion `SubtreeAnchor` immediately preceding `span`. -/
@@ -352,7 +527,7 @@ def assemblePlansForFamily
     (src : SourceBytes)
     (baseCst : Nat)
     (cands : List SopCandidateEdit)
-    (helperFor : List SopCandidateEdit → SopLibraryDecl) :
+    (helperFor : List SopCandidateEdit → NonEmptyText) :
     List GenericSopPlan × List SopSkipReason :=
   if cands.isEmpty then ([], [])
   else
@@ -362,15 +537,15 @@ def assemblePlansForFamily
       match group with
       | [] => (plans, skips)
       | first :: _ =>
-        let helperDecl := helperFor group
+        let helperText := helperFor group
         let deltaRemoved := group.foldl (fun acc c => acc + c.edit.span.len) 0
-        let deltaInserted := group.foldl (fun acc c => acc + c.edit.replacement.size) helperDecl.source.raw.utf8ByteSize
+        let deltaInserted := group.foldl (fun acc c => acc + c.edit.replacement.size) helperText.raw.utf8ByteSize
         let estAfterBytes := src.size + deltaInserted - deltaRemoved
         let earliestSpan :=
           group.foldl (init := first.edit.span) fun best c =>
             if c.edit.span.startByte.val < best.startByte.val then c.edit.span else best
         let hAnchor := insertAnchorAt earliestSpan
-        match buildPlanFromCandidateEdits family hAnchor helperDecl group
+        match buildPlanFromCandidateEdits family hAnchor helperText group
             src.size estAfterBytes baseCst (if baseCst > 0 then baseCst - 1 else 0) with
         | .ok plan => (plan :: plans, skips)
         | .error reason => (plans, reason :: skips)

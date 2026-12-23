@@ -5891,6 +5891,8 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
     s!"    case rightScore =>\n" ++
     s!"      show Nat\n" ++
     s!"      exact ({nm}.score rightWrapper : Nat)\n\n"
+  -- `check` refuses raw-primitive indices such as `Nat`, so the family is indexed by a closed sum.
+  let indexedDecl := "inductive IndexedTag : ArbErr → Type\n  | z : IndexedTag .badToken\n"
   try
     freshCopy template dir
     let valF := "FixtureDomain/Types/Values.lean"
@@ -5898,6 +5900,7 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
     applyEdit dir (.write valF (
       "namespace FixtureDomain.Types.Values\n\n" ++
       "inductive ArbErr\n  | badToken\n  | badTag\n  | badKey\n  | badSeal\n  | badBadge\n  deriving Repr, BEq, DecidableEq\n\n" ++
+      indexedDecl ++ "\n" ++
       "def isGoodBytes (bs : ByteArray) : Bool := bs.size == 8\n\n" ++
       "instance : Ord ByteArray where\n  compare a b := compare a.data b.data\n\n" ++
       mkArbWrap "MyToken" "checkToken" "alpha_law" "gamma_law" "badToken" false ++
@@ -5920,9 +5923,14 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
     let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
     if run1.exitCode != 0 then return .error (failureText "generic-sop-arb temper run1 failed" run1)
     match Json.parse run1.stdout.trimAscii.toString with
-    | .ok j => match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict" with
-      | .ok true, .ok "unchangedExact" => pure ()
-      | _, _ => return .error s!"unexpected generic-sop-arb run1 JSON: {run1.stdout}"
+    | .ok j => match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict",
+          j.getObjValAs? (Array String) "diagnostics" with
+      | .ok true, .ok "unchangedExact", .ok diags =>
+        let refusals := diags.filter (·.startsWith "generic-sop-indexed: ")
+        let expected := s!"generic-sop-indexed: '{valF}': refused indexed family 'FixtureDomain.Types.Values.IndexedTag'"
+        if refusals != #[expected] then
+          return .error s!"expected exactly one IndexedTag refusal, got {refusals}: {run1.stdout}"
+      | _, _, _ => return .error s!"unexpected generic-sop-arb run1 JSON: {run1.stdout}"
     | .error e => return .error s!"invalid JSON from generic-sop-arb run1 ({e})\n{run1.stdout}"
     let valA ← IO.FS.readFile (dir / valF)
     let ordA ← IO.FS.readFile (dir / ordF)
@@ -5931,7 +5939,7 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
     if !(afterVal < beforeVal) then return .error s!"expected strict shrink ({beforeVal} -> {afterVal})"
     if !(afterOrd < beforeOrd) then return .error s!"expected Ord-only module strict shrink ({beforeOrd} -> {afterOrd})"
     for needle in [
-        "private structure SopRefinedEquiv",
+        indexedDecl, "private structure SopRefinedEquiv",
         "rIso_MyToken", "rIso_MyTag", "rIso_MyKey", "rIso_MySeal", "rIso_MyBadge",
         "instance : DecidableEq MyToken := rBaDecEq rIso_MyToken",
         "instance : Hashable MyToken := rHash rIso_MyToken",
@@ -5948,6 +5956,7 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
         "@[simp] theorem beta_law (t : MyTag) : checkTag t.payload = .ok t := rParse_self rIso_MyTag ArbErr.badTag t",
         "theorem delta_law (raw : ByteArray) (t : MyTag) (h : checkTag raw = .ok t) : t.payload = raw := rParse_ok rIso_MyTag ArbErr.badTag h"] do
       if !hasSub valA needle then return .error s!"missing '{needle}' in arbitrary-name tempered output:\n{valA}"
+    if hasSub valA "rIso_IndexedTag" then return .error s!"indexed family was factored:\n{valA}"
     for needle in [
         "private structure SopRefinedEquiv",
         "private def rOrd",
@@ -6219,7 +6228,7 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runPathDepSmugglingE2E ops bin template scratch lakeEnv "evil_bat" "evilbat" "EvilBat" "Batteries.Evil" "Batteries/Evil.lean"),
     ("temper-poly-hoist / Pass A 2-module CLI E2E (A1-A4: wrappers, same-file unfold, FVar proj, declValEqns, guarded unfold; split, check & idempotence)",
       runTemperPolyHoistE2E ops bin template scratch lakeEnv),
-    ("temper-generic-sop-arb / Family 1 arbitrary-name CLI E2E (MyToken/MyTag, checkToken/checkTag, alpha/beta/gamma/delta_law, unnamed instances, check & idempotence)",
+    ("temper-generic-sop-arb / Family 1 arbitrary-name CLI E2E (MyToken/MyTag, checkToken/checkTag, alpha/beta/gamma/delta_law, unnamed instances, indexed-family refusal, check & idempotence)",
       runTemperGenericSopArbitraryNamesE2E ops bin template scratch lakeEnv),
     ("temper-generic-sop-traps / Family 1 semantic soundness negative E2E (constant hash, reversed Ord, unconditional error parser preserved verbatim)",
       runTemperGenericSopSemanticTrapsE2E ops bin template scratch lakeEnv),

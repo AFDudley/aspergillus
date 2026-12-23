@@ -18,8 +18,8 @@ inductive RefinedHelperNeed where
   deriving Repr, BEq, DecidableEq
 
 /-- Minimal `private` `SopRefinedEquiv` combinator library containing only the combinators
-    requested by `needs`, returned as a non-empty `SopLibraryDecl`. -/
-def refinedHelperLibSrc (needs : List RefinedHelperNeed) : SopLibraryDecl :=
+    requested by `needs`, as non-empty source text. -/
+def refinedHelperLibSrc (needs : List RefinedHelperNeed) : NonEmptyText :=
   let has (n : RefinedHelperNeed) := needs.contains n
   let (useP, pBind, pApp) := if has .parseCombinator then (true, " {P : B → Prop}", " P") else (false, "", "")
   let headerTail := if useP then "  toV  : T → B\n  okV  : ∀ x, P (toV x)\n  mkV  : ∀ b, P b → T\n  etaV : ∀ x, mkV (toV x) (okV x) = x\n  toMk : ∀ b h, toV (mkV b h) = b\n"
@@ -47,9 +47,8 @@ def refinedHelperLibSrc (needs : List RefinedHelperNeed) : SopLibraryDecl :=
       "private theorem rParse_self {T B E : Type} {P : B → Prop} [DecidablePred P] (e : SopRefinedEquiv T B P) (err : E) (x : T) : rParse e err (e.toV x) = .ok x := by simp [rParse, e.okV x, e.etaV x]\n" ++
       "private theorem rParse_ok {T B E : Type} {P : B → Prop} [DecidablePred P] (e : SopRefinedEquiv T B P) (err : E) {b : B} {x : T} (h : rParse e err b = .ok x) : e.toV x = b := by unfold rParse at h; split at h <;> cases h; exact e.toMk _ _\n"
     else ""
-  { symbolName := NonEmptyText.ofLiteral "rIso_"
-    source := NonEmptyText.prependLiteral
-      "private structure SopRefinedEquiv (T B : Type)"
-      ((if useP then " (P : B → Prop)" else "") ++ " where\n" ++ headerTail ++ hHash ++ hLawfulHash ++ hOrd ++ hDecEq ++ hParse ++ "\n") }
+  NonEmptyText.prependLiteral
+    "private structure SopRefinedEquiv (T B : Type)"
+    ((if useP then " (P : B → Prop)" else "") ++ " where\n" ++ headerTail ++ hHash ++ hLawfulHash ++ hOrd ++ hDecEq ++ hParse ++ "\n")
 
 end AspergillusV2.Temper.GenericSop
