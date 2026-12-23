@@ -67,17 +67,19 @@ structure DoctrineOps where
   listRepoLeanFiles     : System.FilePath → IO (Except String (List String))
 
 structure DiscoveredBuildGraph where
-  repoRoot       : System.FilePath
-  pkgRoot        : System.FilePath
-  pkgScope       : PackageScope
-  snapshot       : BuildGraphSnapshot
-  pkgSrcDirNorm  : String
-  allSrcDirsNorm : List String
-  modToRelPath   : Std.HashMap String String
-  checkedModules : List NonEmptyText
-  buildTargets   : List String
+  repoRoot              : System.FilePath
+  pkgRoot               : System.FilePath
+  pkgScope              : PackageScope
+  snapshot              : BuildGraphSnapshot
+  pkgSrcDirNorm         : String
+  allSrcDirsNorm        : List String
+  modToRelPath          : Std.HashMap String String
+  checkedModules        : List NonEmptyText
+  buildTargets          : List String
   /-- Lake's decoded `buildDir` resolved against the package root. -/
-  buildDir       : System.FilePath
+  buildDir              : System.FilePath
+  /-- Canonical directory paths of verified `.pinnedExternalReadOnly` external packages. -/
+  pinnedExternalPkgDirs : List System.FilePath
 
 inductive BuildGraphCheckOutcome where
   | noLeanProject (packageName : PackageName)
@@ -483,12 +485,13 @@ private structure TomlRequireEntry where
   subDir : Option String
 
 private structure ManifestPkgEntry where
-  name    : String
-  pkgType : String
-  dir     : Option String
-  url     : Option String
-  rev     : Option String
-  subDir  : Option String
+  name       : String
+  pkgType    : String
+  dir        : Option String
+  url        : Option String
+  rev        : Option String
+  subDir     : Option String
+  configFile : Option String
 
 private def collectTomlRequireEntries (tbl : Lake.Toml.Table) (remedy : NonEmptyText) :
     DoctrineM (List TomlRequireEntry) := do
@@ -547,15 +550,14 @@ private def collectManifestDepEntries (baseDir manifestPath : System.FilePath) (
           let .obj pobj := entry
             | throw (mkRefusal "build-graph: " s!"non-object entry in 'packages' array of {manifestPath}" remedy)
           let pkgName := match jsonStr? pobj "name" with | some s => s | none => "<unnamed>"
-          if let some cf := jsonStr? pobj "configFile" then
-            checkAllowedConfigFile s!"{manifestPath} ({pkgName})" cf
           entries := {
-            name    := pkgName
-            pkgType := match jsonStr? pobj "type" with | some s => s | none => ""
-            dir     := jsonStr? pobj "dir"
-            url     := jsonStr? pobj "url"
-            rev     := jsonStr? pobj "rev"
-            subDir  := jsonStr? pobj "subDir"
+            name       := pkgName
+            pkgType    := match jsonStr? pobj "type" with | some s => s | none => ""
+            dir        := jsonStr? pobj "dir"
+            url        := jsonStr? pobj "url"
+            rev        := jsonStr? pobj "rev"
+            subDir     := jsonStr? pobj "subDir"
+            configFile := jsonStr? pobj "configFile"
           } :: entries
       | some _ =>
         throw (mkRefusal "build-graph: "
@@ -673,13 +675,35 @@ private def verifyMaterializedGitHead (ops : DoctrineOps) (gitDir : System.FileP
         s!"materialized git dependency {label} HEAD '{actual}' does not match lake-manifest.json rev '{expectedRev}' (run `lake build` before read-only check)"
         (NonEmptyText.ofLiteral "run `lake build` to synchronize materialized dependencies with lake-manifest.json"))
 
+/-- Verify a pinned external git dependency working tree has no local or untracked edits. -/
+private def verifyCleanGitWorktree (ops : DoctrineOps) (workTree : System.FilePath)
+    (label : String) (remedy : NonEmptyText) : DoctrineM Unit := do
+  let res ← liftIOExcept "build-graph: " remedy
+    (ops.runGit #["-C", workTree.toString, "status", "--porcelain", "--untracked-files=normal"] none)
+  match res with
+  | .exitedNonZero code stdout stderr =>
+    let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
+    throw (mkRefusal "build-graph: "
+      s!"cannot inspect working tree status of pinned external git dependency {label} (exit {code}): {detail}"
+      remedy)
+  | .exitedZero stdout _ =>
+    if !stdout.trimAscii.toString.isEmpty then
+      throw (mkRefusal "build-graph: "
+        s!"pinned external git dependency {label} has local or untracked modifications (must be a clean read-only checkout)"
+        (NonEmptyText.ofLiteral "revert or remove local modifications in pinned external dependencies before checking"))
+
+private def isNixStoreDir (p : System.FilePath) : IO Bool := do
+  match ← (IO.FS.realPath p).toBaseIO with
+  | .ok rp => pure (rp.toString.startsWith "/nix/store/")
+  | .error _ => pure false
+
 private def resolveTomlPkgsDir (baseDir : System.FilePath) (tbl : Lake.Toml.Table) : System.FilePath :=
   match trimNonEmpty? (decodeTomlD tbl `packagesDir ".lake/packages") with
   | some s => resolveDepPath baseDir s
   | none => baseDir / ".lake" / "packages"
 
-private def listPackageSubdirsIfPresent (dir : System.FilePath) (remedy : NonEmptyText) :
-    DoctrineM (List System.FilePath) := do
+private def listPackageSubdirsIfPresent (dir : System.FilePath) (pinnedKeys : Std.HashSet String)
+    (remedy : NonEmptyText) : DoctrineM (List System.FilePath) := do
   match ← probePathM "build-graph: " remedy dir with
   | .absent | .regularFile | .other => return []
   | .directory | .symlink =>
@@ -690,8 +714,11 @@ private def listPackageSubdirsIfPresent (dir : System.FilePath) (remedy : NonEmp
     for entry in entries do
       let child := dir / entry.fileName
       if ← probeMetadataType "build-graph: " "Lake package entry" remedy child .dir then
-        rejectLakefileLeanInDir child s!"Lake package directory '{child}'" remedy
-        dirs := child :: dirs
+        let isRealDir := (← probePathM "build-graph: " remedy child) == .directory
+        let childKey ← realPathKey child
+        if !(isRealDir && pinnedKeys.contains childKey) then
+          rejectLakefileLeanInDir child s!"Lake package directory '{child}'" remedy
+          dirs := child :: dirs
     return dirs.reverse
 
 private def collectResolvedDepDirs (pkgDir effPkgsDir : System.FilePath)
@@ -727,8 +754,36 @@ private def collectResolvedDepDirs (pkgDir effPkgsDir : System.FilePath)
     rev-mismatched git dependencies BEFORE any `lake` subprocess is ever spawned (`DA-LEAN-01`). -/
 private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (root : System.FilePath)
     (rootTbl : Lake.Toml.Table) (rootPkgsDir : System.FilePath) (remedy : NonEmptyText) :
-    DoctrineM Unit := do
+    DoctrineM (List System.FilePath) := do
   let visitedRef ← IO.mkRef ({} : Std.HashSet String)
+  let pinnedKeysRef ← IO.mkRef ({} : Std.HashSet String)
+  let pinnedDirsRef ← IO.mkRef ([] : List System.FilePath)
+  let recordPinnedDir (dir : System.FilePath) : DoctrineM System.FilePath := do
+    let canonDir ← tryIO "build-graph: " remedy (IO.FS.realPath dir)
+    let key := canonDir.toString
+    let keys ← pinnedKeysRef.get
+    if !keys.contains key then
+      pinnedKeysRef.set (keys.insert key)
+      pinnedDirsRef.modify (canonDir :: ·)
+    return canonDir
+  let recordPinnedSubDir (baseDir canonBase : System.FilePath) (label : String)
+      (subDir? : Option String) (requireNix : Bool) : DoctrineM Unit := do
+    if let some sd := subDir? then
+      let _ ← validateContainedRelDir s!"manifest subDir for {label}" (System.FilePath.mk sd) remedy
+      let subPath := baseDir / sd
+      match ← probePathM "build-graph: " remedy subPath with
+      | .directory =>
+        if requireNix && !(← isNixStoreDir subPath) then
+          throw (mkRefusal "build-graph: "
+            s!"pinned external dependency {label} subDir '{sd}' must be inside /nix/store/" remedy)
+        let canonSub ← tryIO "build-graph: " remedy (IO.FS.realPath subPath)
+        if canonSub != canonBase && !canonSub.toString.startsWith (canonBase.toString ++ "/") then
+          throw (mkRefusal "build-graph: "
+            s!"pinned external dependency {label} subDir '{sd}' escapes '{canonBase}'" remedy)
+        let _ ← recordPinnedDir canonSub
+      | probe =>
+        throw (mkRefusal "build-graph: "
+          s!"pinned external dependency {label} subDir '{sd}' is {probe.describe} (expected directory)" remedy)
   let rec inspectPkg (rem : Nat) (isRoot : Bool) (pkgDir : System.FilePath)
       (preloadedTbl? : Option Lake.Toml.Table) (preloadedPkgsDir? : Option System.FilePath) :
       DoctrineM Unit := do
@@ -853,25 +908,88 @@ private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (root : System.FilePat
                   rejectLakefileLeanInGitTree ops mgd r s!"materialized {label}" remedy
                 if let some mrev := manifestRev? then
                   verifyMaterializedGitHead ops mgd mrev label remedy
+      let mut pinnedNames : Std.HashSet String := {}
+      let taggedEntries : List (ManifestPkgEntry × System.FilePath) :=
+        (manifestEntries.map (·, pkgDir / "lake-manifest.json")) ++
+        (overrideEntries.map (·, pkgDir / ".lake" / "package-overrides.json"))
+      for (me, srcPath) in taggedEntries do
+        let eff := match overrideByName.get? me.name with | some ov => ov | none => me
+        let nixOvDir? ← match overrideByName.get? me.name with
+          | some ov =>
+            if ov.pkgType == "path" then
+              let ovDir := match ov.dir with | some d => resolveDepPath pkgDir d | none => effPkgsDir / me.name
+              if (← probePathM "build-graph: " remedy ovDir) == .directory && (← isNixStoreDir ovDir) then
+                pure (some ovDir)
+              else pure none
+            else pure none
+          | none => pure none
+        let overrideInNixStore := nixOvDir?.isSome
+        let isLocalGit := match eff.url with
+          | none => true
+          | some u => (extractLocalGitPath? pkgDir u).isSome
+        match AspergillusV2.WorkspaceLayout.classifyManifestDep eff.pkgType isLocalGit eff.rev overrideInNixStore with
+        | .localWorkspace =>
+          if let some cf := me.configFile then
+            checkAllowedConfigFile s!"{srcPath} ({me.name})" cf
+          if me.pkgType == "git" then
+            if let some u := me.url then
+              inspectGitDep (some me.name) u none me.rev me.subDir
+        | .pinnedExternalReadOnly =>
+          let label := s!"'{me.name}'"
+          let subDir? := match eff.subDir with | some sd => some sd | none => me.subDir
+          match nixOvDir? with
+          | some ovDir =>
+            let canonOv ← recordPinnedDir ovDir
+            recordPinnedSubDir ovDir canonOv label subDir? true
+            pinnedNames := pinnedNames.insert me.name
+          | none =>
+            let matDir := effPkgsDir / me.name
+            match ← probePathM "build-graph: " remedy matDir with
+            | .absent =>
+              throw (mkRefusal "build-graph: "
+                s!"unmaterialized git dependency {label} (missing '{matDir}'; run `lake update && lake build` before read-only check)"
+                (NonEmptyText.ofLiteral "run `lake update && lake build` so all dependencies are materialized before read-only inspection"))
+            | .symlink =>
+              throw (mkRefusal "build-graph: " s!"refusing symlinked dependency directory '{matDir}' for {label}" remedy)
+            | .regularFile | .other =>
+              throw (mkRefusal "build-graph: " s!"dependency path '{matDir}' for {label} is not a directory" remedy)
+            | .directory =>
+              let some mgd ← resolveGitDirForRepo matDir s!"materialized {label}" remedy
+                | throw (mkRefusal "build-graph: "
+                    s!"pinned external git dependency {label} at '{matDir}' is not a valid git repository" remedy)
+              let some mrev := eff.rev
+                | throw (mkRefusal "build-graph: "
+                    s!"pinned external git dependency {label} is missing 40-hex rev" remedy)
+              verifyMaterializedGitHead ops mgd mrev label remedy
+              verifyCleanGitWorktree ops matDir label remedy
+              let canonMat ← recordPinnedDir matDir
+              recordPinnedSubDir matDir canonMat label subDir? false
+              pinnedNames := pinnedNames.insert me.name
       for req in reqEntries do
         if let some rawGit := req.git then
-          let mrev? := req.name.bind fun nm => (manifestByName.get? nm).bind (·.rev)
-          inspectGitDep req.name rawGit req.rev mrev? req.subDir
-      for me in manifestEntries ++ overrideEntries do
-        if me.pkgType == "git" then
-          if let some u := me.url then
-            inspectGitDep (some me.name) u none me.rev me.subDir
+          let isLocalReq := (extractLocalGitPath? pkgDir rawGit).isSome
+          let isPinnedReq := !isLocalReq && match req.name with
+            | some nm => pinnedNames.contains nm
+            | none => false
+          if !isPinnedReq then
+            let mrev? := req.name.bind fun nm => (manifestByName.get? nm).bind (·.rev)
+            inspectGitDep req.name rawGit req.rev mrev? req.subDir
+      let pinnedKeys ← pinnedKeysRef.get
       let defaultPkgsDir := pkgDir / ".lake" / "packages"
       let scanRoots := dedupList ([pkgsDir, defaultPkgsDir] ++ ([manifestPkgsDir?, overridePkgsDir?].filterMap id))
       let mut pkgDirEntries : List System.FilePath := []
       for sr in scanRoots do
-        let ents ← listPackageSubdirsIfPresent sr remedy
+        let ents ← listPackageSubdirsIfPresent sr pinnedKeys remedy
         pkgDirEntries := pkgDirEntries ++ ents
       let nextDirs :=
         collectResolvedDepDirs pkgDir effPkgsDir reqEntries (manifestEntries ++ overrideEntries) ++ pkgDirEntries
       for dep in nextDirs do
-        inspectPkg rem' false dep none none
+        let isRealDir := (← probePathM "build-graph: " remedy dep) == .directory
+        let depKey ← realPathKey dep
+        if !(isRealDir && pinnedKeys.contains depKey) then
+          inspectPkg rem' false dep none none
   inspectPkg 32 true root (some rootTbl) (some rootPkgsDir)
+  return (← pinnedDirsRef.get).reverse
 
 /-- Extract `[exophial]` / `[aspergillus]` non-pure lib names (`shellLib`, `metaLib`, `testLib`)
     declared in a dependency's `lakefile.toml` (`INV-ARCH-01`, `W5c`). -/
@@ -1132,7 +1250,7 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     -- Refuse `lakefile.lean` in every `[[require]]` / `lake-manifest.json` / `.lake/package-overrides.json` /
     -- `packagesDir` dependency (and local/bare git dependencies) BEFORE any `lake` subprocess can be invoked.
     let resolvedPkgsDir := resolveDepPath pkgRoot pkgCfg.packagesDir.toString
-    checkNoLakefileLeanInDeps ops pkgRoot tbl resolvedPkgsDir lakeRemedy
+    let pinnedExternalPkgDirs ← checkNoLakefileLeanInDeps ops pkgRoot tbl resolvedPkgsDir lakeRemedy
     let (depShellRoots, depShellModules) ← collectDepShellModules pkgRoot tbl resolvedPkgsDir lakeRemedy
     let externLibs ← decodeExternLibs tbl lakeRemedy
 
@@ -1266,16 +1384,17 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath)
       externLibs         := externLibs
     }
     return some {
-      repoRoot       := repoRoot
-      pkgRoot        := pkgRoot
-      pkgScope       := effScope
-      snapshot       := snap
-      pkgSrcDirNorm  := pkgSrcDirNorm
-      allSrcDirsNorm := dedupList allSrcDirs.reverse
-      modToRelPath   := modToRel
-      checkedModules := dedupNonEmpty checkedMods
-      buildTargets   := dedupList buildTargets.reverse
-      buildDir       := resolvedBuildDir
+      repoRoot              := repoRoot
+      pkgRoot               := pkgRoot
+      pkgScope              := effScope
+      snapshot              := snap
+      pkgSrcDirNorm         := pkgSrcDirNorm
+      allSrcDirsNorm        := dedupList allSrcDirs.reverse
+      modToRelPath          := modToRel
+      checkedModules        := dedupNonEmpty checkedMods
+      buildTargets          := dedupList buildTargets.reverse
+      buildDir              := resolvedBuildDir
+      pinnedExternalPkgDirs := pinnedExternalPkgDirs
     }
 
 /-- Resolve a Lake workspace environment variable via `ops.runLake #["--offline", "env", "printenv", var]`. -/
