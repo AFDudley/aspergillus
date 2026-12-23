@@ -24,7 +24,7 @@ import AspergillusV2Shell.CertificateOps
   - Orchestrates `TemperOps.parseCommandsWithSpans`, `TemperOps.applyCommandPatches`,
     `TemperOps.elaborateCandidate`, and `Certificate.verifyProtectedClosure` in-process,
     rolling back any candidate whose elaboration, kernel replay, standard-axiom check, or
-    `Certificate` verification fails.
+    `Certificate` verification fails, or whose kernel terms introduce `Eq.ndrec` / `Eq.rec`.
   - Zero `leanprover-community/repl`, zero subprocesses, zero `partial`, zero `unsafe`,
     zero `sorry`, zero `!`/`getD`/`panic*`.
 -/
@@ -49,7 +49,7 @@ open AspergillusV2Shell.TemperPolyHoistOps
     `by` block), probe the fixed deterministic fallback sequence (`rfl`, `simp`, `omega`, `grind`,
     `aesop`) against `preSrc` together with the non-tactic alias patches. -/
 private def tryAliasFallbackTactics (baseEnv : Environment) (fileName : String)
-    (origElabEnv : Environment) (preSrc : SourceBytes) (plan : AliasPlanResult)
+    (origElab : ElabCandidateResult) (preSrc : SourceBytes) (plan : AliasPlanResult)
     (protectedRoots : List ProtectedRoot) : IO (Option (SourceBytes × ElabCandidateResult)) := do
   let parsed ← parseCommandsWithSpans baseEnv fileName preSrc
   match parsed with
@@ -85,7 +85,7 @@ private def tryAliasFallbackTactics (baseEnv : Environment) (fileName : String)
                   IO.eprintln s!"[aspergillus temper] alias fallback patch failed on '{fileName}': {e}"
                 | .ok patched =>
                   let res ← elaborateCandidate baseEnv fileName patched {} 5000 false
-                  if verifyCandidateResult origElabEnv res protectedRoots then
+                  if verifyAdapterFreeCandidate origElab res protectedRoots then
                     return some (patched, res)
             return none
 
@@ -120,7 +120,7 @@ def applyReexportCleanup (baseEnv : Environment) (fileName : String) (src : Sour
     | .ok sb   => pure sb
     | .error e => return .error e
   let candElab ← elaborateCandidate baseEnv fileName spliced {} 200000 false
-  if verifyCandidateResult baseElab.postEnv candElab protectedRoots then
+  if verifyAdapterFreeCandidate baseElab candElab protectedRoots then
     return .ok (spliced, plan, candElab)
   else
     -- Roll back cleanly on failure.
@@ -185,7 +185,7 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
                 IO.eprintln s!"[aspergillus temper] alias patch apply failed for '{declNm}' on '{fileName}': {e}"
                 | .ok spliced =>
                   let candElab ← elaborateCandidate baseEnv fileName spliced {} 5000 false
-                  if verifyCandidateResult origElab.postEnv candElab protectedRoots then
+                  if verifyAdapterFreeCandidate origElab candElab protectedRoots then
                     curSrc := spliced
                     curElab := candElab
                     results := plan :: results
@@ -193,7 +193,7 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
                     | .ok (_, nextCmds) => curCmds := nextCmds
                     | .error _          => pure ()
                   else if candElab.errors.length ≤ 1 then
-                    match ← tryAliasFallbackTactics baseEnv fileName origElab.postEnv curSrc
+                    match ← tryAliasFallbackTactics baseEnv fileName origElab curSrc
                         plan protectedRoots with
                     | some (fixedSrc, fixedElab) =>
                       curSrc := fixedSrc
@@ -241,7 +241,7 @@ def applyScalarIfChainLowering (baseEnv : Environment) (fileName : String) (src 
     | .ok sb   => pure sb
     | .error e => return .error e
   let candElab ← elaborateCandidate baseEnv fileName spliced {} 200000 false
-  if verifyCandidateResult baseElab.postEnv candElab protectedRoots then
+  if verifyAdapterFreeCandidate baseElab candElab protectedRoots then
     return .ok (spliced, cands, candElab)
   else
     return .ok (src, [], baseElab)
@@ -348,7 +348,7 @@ private def tryBuildHoistClusterInput
         | .error e => lastErr := s!"patch splice failed for '{previewName.raw}': {e}"
         | .ok trialSrc =>
           let trialElab ← elaborateCandidate baseEnv fileName trialSrc {} trialHbCap false
-          if verifyCandidateResult baseElab.postEnv trialElab protectedRoots then
+          if verifyAdapterFreeCandidate baseElab trialElab protectedRoots then
             let names := previewName.raw :: mNames
             let afterCst ←
               match ← parseCommandsWithSpans baseEnv fileName trialSrc with
@@ -375,7 +375,7 @@ private def tryBuildHoistClusterInput
           else
             let errSummary := String.intercalate "; " (trialElab.errors.map (·.raw))
             let replayMsg := match trialElab.replay with | .clean => "" | .failed m => s!" replay={m.raw}"
-            lastErr := s!"trial elaboration rejected for '{previewName.raw}': {errSummary}{replayMsg}"
+            lastErr := s!"trial elaboration rejected for '{previewName.raw}': {errSummary}{replayMsg}{forbiddenRecursorNote baseElab trialElab}"
   return .error lastErr
 
 /-- Run `Temper.Hoist` over Channel A `MdlCluster`s and `StitchAbstraction`s discovered in `src`:
@@ -531,7 +531,7 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
       match applyDisjointPatchesSourceChecked src dp with
       | .ok finalSrc =>
         let finalElab ← elaborateCandidate baseEnv fileName finalSrc {} 200000 false
-        if verifyCandidateResult baseElab.postEnv finalElab protectedRoots then
+        if verifyAdapterFreeCandidate baseElab finalElab protectedRoots then
           return .ok (finalSrc, baseReport, finalElab)
       | .error e =>
         recordErr "batchApply" e
@@ -555,12 +555,12 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
             applyErrors := (HoistDiagnostic.mkText "apply" s!"{plan.hoistedName.raw}: {e}").toNonEmptyText :: applyErrors
           | .ok candSrc =>
             let candElab ← elaborateCandidate baseEnv fileName candSrc {} 200000 false
-            if verifyCandidateResult baseElab.postEnv candElab protectedRoots then
+            if verifyAdapterFreeCandidate baseElab candElab protectedRoots then
               curSrc := candSrc
               curElab := candElab
               appliedPlans := plan :: appliedPlans
             else
-              let errStr := String.intercalate "; " (candElab.errors.map (·.raw))
+              let errStr := String.intercalate "; " (candElab.errors.map (·.raw)) ++ forbiddenRecursorNote baseElab candElab
               applyErrors := (HoistDiagnostic.mkText "elab" s!"{plan.hoistedName.raw}: {errStr}").toNonEmptyText :: applyErrors
       else
         -- Re-run single-plan hoist on the updated buffer so byte anchors stay exact.
@@ -612,12 +612,12 @@ def applyHoistPass (baseEnv : Environment) (moduleName : NonEmptyText) (fileName
                     applyErrors := (HoistDiagnostic.mkText "apply" s!"{plan.hoistedName.raw}: {e}").toNonEmptyText :: applyErrors
                   | .ok candSrc =>
                     let candElab ← elaborateCandidate baseEnv fileName candSrc {} 200000 false
-                    if verifyCandidateResult baseElab.postEnv candElab protectedRoots then
+                    if verifyAdapterFreeCandidate baseElab candElab protectedRoots then
                       curSrc := candSrc
                       curElab := candElab
                       appliedPlans := rePlan :: appliedPlans
                     else
-                      let errStr := String.intercalate "; " (candElab.errors.map (·.raw))
+                      let errStr := String.intercalate "; " (candElab.errors.map (·.raw)) ++ forbiddenRecursorNote baseElab candElab
                       applyErrors := (HoistDiagnostic.mkText "elab" s!"{plan.hoistedName.raw}: {errStr}").toNonEmptyText :: applyErrors
               else
                 applyErrors := (HoistDiagnostic.mkText "reanchor" s!"fewer than 2 re-anchored edits for '{plan.hoistedName.raw}'").toNonEmptyText :: applyErrors
