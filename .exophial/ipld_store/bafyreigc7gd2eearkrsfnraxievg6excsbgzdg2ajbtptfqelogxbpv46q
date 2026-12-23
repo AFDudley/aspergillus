@@ -1,0 +1,455 @@
+¢dkindgLexicondulexy@f% exophial5 Brought Standing-Library Base Lexicon
+noun_sg(artifact, artifact, neutr).
+noun_pl(artifacts, artifact, neutr).
+noun_sg(value, value, neutr).
+noun_pl(values, value, neutr).
+noun_sg(token, token, neutr).
+noun_pl(tokens, token, neutr).
+noun_sg(declaration, declaration, neutr).
+noun_pl(declarations, declaration, neutr).
+noun_sg(clause, clause, neutr).
+noun_pl(clauses, clause, neutr).
+noun_sg(store, store, neutr).
+noun_pl(stores, store, neutr).
+noun_sg(repository, repository, neutr).
+noun_pl(repositories, repository, neutr).
+noun_sg(boundary, boundary, neutr).
+noun_pl(boundaries, boundary, neutr).
+noun_sg(process, process, neutr).
+noun_pl(processes, process, neutr).
+noun_sg(computation, computation, neutr).
+noun_pl(computations, computation, neutr).
+noun_sg(pass, pass, neutr).
+noun_pl(passes, pass, neutr).
+noun_sg(run, run, neutr).
+noun_pl(runs, run, neutr).
+noun_sg(procedure, procedure, neutr).
+noun_pl(procedures, procedure, neutr).
+noun_sg(agent, agent, neutr).
+noun_pl(agents, agent, neutr).
+noun_sg(person, person, neutr).
+noun_pl(persons, person, neutr).
+noun_sg(tool, tool, neutr).
+noun_pl(tools, tool, neutr).
+noun_sg(compiler, compiler, neutr).
+noun_pl(compilers, compiler, neutr).
+noun_sg(parser, parser, neutr).
+noun_pl(parsers, parser, neutr).
+noun_sg(reasoner, reasoner, neutr).
+noun_pl(reasoners, reasoner, neutr).
+noun_sg('external-tool', 'external-tool', neutr).
+noun_pl('external-tools', 'external-tool', neutr).
+noun_sg(executable, executable, neutr).
+noun_pl(executables, executable, neutr).
+noun_sg('e2e-test', 'e2e-test', neutr).
+noun_pl('e2e-tests', 'e2e-test', neutr).
+noun_sg(oracle, oracle, neutr).
+noun_pl(oracles, oracle, neutr).
+noun_sg(verdict, verdict, neutr).
+noun_pl(verdicts, verdict, neutr).
+noun_sg(refusal, refusal, neutr).
+noun_pl(refusals, refusal, neutr).
+noun_sg(commit, commit, neutr).
+noun_pl(commits, commit, neutr).
+noun_sg(issue, issue, neutr).
+noun_pl(issues, issue, neutr).
+noun_sg('issue-bus', 'issue-bus', neutr).
+noun_pl('issue-buses', 'issue-bus', neutr).
+noun_sg(entry, entry, neutr).
+noun_pl(entries, entry, neutr).
+noun_sg('target-repo', 'target-repo', neutr).
+noun_pl('target-repos', 'target-repo', neutr).
+noun_sg(cid, cid, neutr).
+noun_pl(cids, cid, neutr).
+noun_sg(block, block, neutr).
+noun_pl(blocks, block, neutr).
+noun_sg(blockstore, blockstore, neutr).
+noun_pl(blockstores, blockstore, neutr).
+noun_sg(ontology, ontology, neutr).
+noun_pl(ontologies, ontology, neutr).
+noun_sg('complete-lkb', 'complete-lkb', neutr).
+noun_pl('complete-lkbs', 'complete-lkb', neutr).
+noun_sg(lexicon, lexicon, neutr).
+noun_pl(lexicons, lexicon, neutr).
+noun_sg(glossary, glossary, neutr).
+noun_pl(glossaries, glossary, neutr).
+noun_sg(invariant, invariant, neutr).
+noun_pl(invariants, invariant, neutr).
+pn_sg('Git', 'Git', neutr).
+pn_sg('IPLD', 'IPLD', neutr).
+pn_sg('APE', 'APE', neutr).
+pn_sg('Konclude', 'Konclude', neutr).
+tv_finsg(carries, carry).
+tv_infpl(carry, carry).
+tv_pp(carried, carry).
+tv_finsg(contains, contain).
+tv_infpl(contain, contain).
+tv_pp(contained, contain).
+tv_finsg(stores, store).
+tv_infpl(store, store).
+tv_pp(stored, store).
+tv_finsg(records, record).
+tv_infpl(record, record).
+tv_pp(recorded, record).
+tv_finsg(produces, produce).
+tv_infpl(produce, produce).
+tv_pp(produced, produce).
+tv_finsg(verifies, verify).
+tv_infpl(verify, verify).
+tv_pp(verified, verify).
+tv_finsg(identifies, identify).
+tv_infpl(identify, identify).
+tv_pp(identified, identify).
+tv_finsg(invokes, invoke).
+tv_infpl(invoke, invoke).
+tv_pp(invoked, invoke).
+tv_finsg(parses, parse).
+tv_infpl(parse, parse).
+tv_pp(parsed, parse).
+tv_finsg(decides, decide).
+tv_infpl(decide, decide).
+tv_pp(decided, decide).
+tv_finsg(encodes, encode).
+tv_infpl(encode, encode).
+tv_pp(encoded, encode).
+tv_finsg(tracks, track).
+tv_infpl(track, track).
+tv_pp(tracked, track).
+adj_itr(deterministic, deterministic).
+adj_itr(durable, durable).
+adj_itr(closed, closed).
+adj_itr(canonical, canonical).
+adj_itr(immutable, immutable).
+adj_itr(compiled, compiled).
+adj_itr(paired, paired).
+adj_itr(consistent, consistent).
+adj_itr(decidable, decidable).
+
+% --- Repo harvested entries ---
+noun_sg(machine, machine, neutr).
+noun_pl(machines, machine, neutr).
+noun_sg(state, state, neutr).
+noun_pl(states, state, neutr).
+noun_sg('state-rank', 'state-rank', neutr).
+noun_pl('state-ranks', 'state-rank', neutr).
+noun_sg('terminal-outcome', 'terminal-outcome', neutr).
+noun_pl('terminal-outcomes', 'terminal-outcome', neutr).
+noun_sg(transition, transition, neutr).
+noun_pl(transitions, transition, neutr).
+noun_sg(event, event, neutr).
+noun_pl(events, event, neutr).
+noun_sg('refusal-event', 'refusal-event', neutr).
+noun_pl('refusal-events', 'refusal-event', neutr).
+noun_sg(guard, guard, neutr).
+noun_pl(guards, guard, neutr).
+noun_sg(effect, effect, neutr).
+noun_pl(effects, effect, neutr).
+noun_sg(trampoline, trampoline, neutr).
+noun_pl(trampolines, trampoline, neutr).
+noun_sg('refusal-output', 'refusal-output', neutr).
+noun_pl('refusal-outputs', 'refusal-output', neutr).
+noun_sg(command, command, neutr).
+noun_pl(commands, command, neutr).
+noun_sg('check-invocation', 'check-invocation', neutr).
+noun_pl('check-invocations', 'check-invocation', neutr).
+noun_sg('cli-argument', 'cli-argument', neutr).
+noun_pl('cli-arguments', 'cli-argument', neutr).
+noun_sg('unknown-flag', 'unknown-flag', neutr).
+noun_pl('unknown-flags', 'unknown-flag', neutr).
+noun_sg('help-text', 'help-text', neutr).
+noun_pl('help-texts', 'help-text', neutr).
+noun_sg('token-table', 'token-table', neutr).
+noun_pl('token-tables', 'token-table', neutr).
+noun_sg(library, library, neutr).
+noun_pl(libraries, library, neutr).
+noun_sg('pure-core', 'pure-core', neutr).
+noun_pl('pure-cores', 'pure-core', neutr).
+noun_sg(shell, shell, neutr).
+noun_pl(shells, shell, neutr).
+noun_sg('side-effect', 'side-effect', neutr).
+noun_pl('side-effects', 'side-effect', neutr).
+noun_sg('tool-boundary', 'tool-boundary', neutr).
+noun_pl('tool-boundaries', 'tool-boundary', neutr).
+noun_sg('external-invocation', 'external-invocation', neutr).
+noun_pl('external-invocations', 'external-invocation', neutr).
+noun_sg('exit-policy', 'exit-policy', neutr).
+noun_pl('exit-policies', 'exit-policy', neutr).
+noun_sg('raw-primitive', 'raw-primitive', neutr).
+noun_pl('raw-primitives', 'raw-primitive', neutr).
+noun_sg('value-wrapper', 'value-wrapper', neutr).
+noun_pl('value-wrappers', 'value-wrapper', neutr).
+noun_sg('domain-declaration', 'domain-declaration', neutr).
+noun_pl('domain-declarations', 'domain-declaration', neutr).
+noun_sg('production-declaration', 'production-declaration', neutr).
+noun_pl('production-declarations', 'production-declaration', neutr).
+noun_sg('pure-declaration', 'pure-declaration', neutr).
+noun_pl('pure-declarations', 'pure-declaration', neutr).
+noun_sg('duplicate-declaration', 'duplicate-declaration', neutr).
+noun_pl('duplicate-declarations', 'duplicate-declaration', neutr).
+noun_sg('escape-hatch', 'escape-hatch', neutr).
+noun_pl('escape-hatches', 'escape-hatch', neutr).
+noun_sg('pure-checker', 'pure-checker', neutr).
+noun_pl('pure-checkers', 'pure-checker', neutr).
+noun_sg('fuel-constant', 'fuel-constant', neutr).
+noun_pl('fuel-constants', 'fuel-constant', neutr).
+noun_sg('closed-match', 'closed-match', neutr).
+noun_pl('closed-matches', 'closed-match', neutr).
+noun_sg('alias-binder', 'alias-binder', neutr).
+noun_pl('alias-binders', 'alias-binder', neutr).
+noun_sg('admitted-axiom', 'admitted-axiom', neutr).
+noun_pl('admitted-axioms', 'admitted-axiom', neutr).
+noun_sg('build-graph', 'build-graph', neutr).
+noun_pl('build-graphs', 'build-graph', neutr).
+noun_sg('weak-option', 'weak-option', neutr).
+noun_pl('weak-options', 'weak-option', neutr).
+noun_sg('stale-artifact', 'stale-artifact', neutr).
+noun_pl('stale-artifacts', 'stale-artifact', neutr).
+noun_sg(olean, olean, neutr).
+noun_pl(oleans, olean, neutr).
+noun_sg('tracked-file', 'tracked-file', neutr).
+noun_pl('tracked-files', 'tracked-file', neutr).
+noun_sg('kernel-replay', 'kernel-replay', neutr).
+noun_pl('kernel-replays', 'kernel-replay', neutr).
+noun_sg('build-directory', 'build-directory', neutr).
+noun_pl('build-directories', 'build-directory', neutr).
+noun_sg(stratum, stratum, neutr).
+noun_pl(strata, stratum, neutr).
+noun_sg(layer, layer, neutr).
+noun_pl(layers, layer, neutr).
+noun_sg(primitive, primitive, neutr).
+noun_pl(primitives, primitive, neutr).
+noun_sg(rung, rung, neutr).
+noun_pl(rungs, rung, neutr).
+noun_sg(level, level, neutr).
+noun_pl(levels, level, neutr).
+noun_sg(enforcer, enforcer, neutr).
+noun_pl(enforcers, enforcer, neutr).
+noun_sg('machine-clause', 'machine-clause', neutr).
+noun_pl('machine-clauses', 'machine-clause', neutr).
+noun_sg('domain-assumption', 'domain-assumption', neutr).
+noun_pl('domain-assumptions', 'domain-assumption', neutr).
+noun_sg(fact, fact, neutr).
+noun_pl(facts, fact, neutr).
+noun_sg('kernel-proof', 'kernel-proof', neutr).
+noun_pl('kernel-proofs', 'kernel-proof', neutr).
+noun_sg(tour, tour, neutr).
+noun_pl(tours, tour, neutr).
+noun_sg('unit-test', 'unit-test', neutr).
+noun_pl('unit-tests', 'unit-test', neutr).
+noun_sg('test-suite', 'test-suite', neutr).
+noun_pl('test-suites', 'test-suite', neutr).
+noun_sg(mock, mock, neutr).
+noun_pl(mocks, mock, neutr).
+noun_sg('mutation-patch', 'mutation-patch', neutr).
+noun_pl('mutation-patches', 'mutation-patch', neutr).
+noun_sg('sabotage-check', 'sabotage-check', neutr).
+noun_pl('sabotage-checks', 'sabotage-check', neutr).
+noun_sg(failure, failure, neutr).
+noun_pl(failures, failure, neutr).
+noun_sg(doctrine, doctrine, neutr).
+noun_pl(doctrines, doctrine, neutr).
+noun_sg('doctrine-filter', 'doctrine-filter', neutr).
+noun_pl('doctrine-filters', 'doctrine-filter', neutr).
+noun_sg(environment, environment, neutr).
+noun_pl(environments, environment, neutr).
+noun_sg('violation-tag', 'violation-tag', neutr).
+noun_pl('violation-tags', 'violation-tag', neutr).
+noun_sg(violation, violation, neutr).
+noun_pl(violations, violation, neutr).
+noun_sg(target, target, neutr).
+noun_pl(targets, target, neutr).
+noun_sg(field, field, neutr).
+noun_pl(fields, field, neutr).
+noun_sg(predicate, predicate, neutr).
+noun_pl(predicates, predicate, neutr).
+noun_sg('byte-span', 'byte-span', neutr).
+noun_pl('byte-spans', 'byte-span', neutr).
+noun_sg('source-interval', 'source-interval', neutr).
+noun_pl('source-intervals', 'source-interval', neutr).
+noun_sg('disjoint-spans', 'disjoint-spans', neutr).
+noun_pl('disjoint-spanses', 'disjoint-spans', neutr).
+noun_sg('edit-list', 'edit-list', neutr).
+noun_pl('edit-lists', 'edit-list', neutr).
+noun_sg('cst-node', 'cst-node', neutr).
+noun_pl('cst-nodes', 'cst-node', neutr).
+noun_sg(contraction, contraction, neutr).
+noun_pl(contractions, contraction, neutr).
+noun_sg('spec-gap', 'spec-gap', neutr).
+noun_pl('spec-gaps', 'spec-gap', neutr).
+noun_sg(deletion, deletion, neutr).
+noun_pl(deletions, deletion, neutr).
+noun_sg('statement-certificate', 'statement-certificate', neutr).
+noun_pl('statement-certificates', 'statement-certificate', neutr).
+noun_sg('axiom-set', 'axiom-set', neutr).
+noun_pl('axiom-sets', 'axiom-set', neutr).
+noun_sg('dependency-closure', 'dependency-closure', neutr).
+noun_pl('dependency-closures', 'dependency-closure', neutr).
+noun_sg('bridge-witness', 'bridge-witness', neutr).
+noun_pl('bridge-witnesses', 'bridge-witness', neutr).
+noun_sg(temper, temper, neutr).
+noun_pl(tempers, temper, neutr).
+noun_sg('local-temper', 'local-temper', neutr).
+noun_pl('local-tempers', 'local-temper', neutr).
+noun_sg('temper-loop', 'temper-loop', neutr).
+noun_pl('temper-loops', 'temper-loop', neutr).
+noun_sg('shrink-gate', 'shrink-gate', neutr).
+noun_pl('shrink-gates', 'shrink-gate', neutr).
+noun_sg(mend, mend, neutr).
+noun_pl(mends, mend, neutr).
+noun_sg(diagnostic, diagnostic, neutr).
+noun_pl(diagnostics, diagnostic, neutr).
+noun_sg('dedupe-pass', 'dedupe-pass', neutr).
+noun_pl('dedupe-passes', 'dedupe-pass', neutr).
+noun_sg('dedupe-channel', 'dedupe-channel', neutr).
+noun_pl('dedupe-channels', 'dedupe-channel', neutr).
+noun_sg('anti-unifier', 'anti-unifier', neutr).
+noun_pl('anti-unifiers', 'anti-unifier', neutr).
+noun_sg('mdl-cluster', 'mdl-cluster', neutr).
+noun_pl('mdl-clusters', 'mdl-cluster', neutr).
+noun_sg('net-savings', 'net-savings', neutr).
+noun_pl('net-savingses', 'net-savings', neutr).
+noun_sg('fca-pass', 'fca-pass', neutr).
+noun_pl('fca-passes', 'fca-pass', neutr).
+noun_sg('formal-concept', 'formal-concept', neutr).
+noun_pl('formal-concepts', 'formal-concept', neutr).
+noun_sg('galois-adjunction', 'galois-adjunction', neutr).
+noun_pl('galois-adjunctions', 'galois-adjunction', neutr).
+noun_sg('stitch-pass', 'stitch-pass', neutr).
+noun_pl('stitch-passes', 'stitch-pass', neutr).
+noun_sg('corpus-site', 'corpus-site', neutr).
+noun_pl('corpus-sites', 'corpus-site', neutr).
+noun_sg('stitch-abstraction', 'stitch-abstraction', neutr).
+noun_pl('stitch-abstractions', 'stitch-abstraction', neutr).
+noun_sg('clone-pass', 'clone-pass', neutr).
+noun_pl('clone-passes', 'clone-pass', neutr).
+noun_sg('cst-clone', 'cst-clone', neutr).
+noun_pl('cst-clones', 'cst-clone', neutr).
+pn_sg('Lake', 'Lake', neutr).
+pn_sg('Lean', 'Lean', neutr).
+tv_finsg(bounds, bound).
+tv_infpl(bound, bound).
+tv_pp(bounded, bound).
+tv_finsg(checks, check).
+tv_infpl(check, check).
+tv_pp(checked, check).
+tv_finsg(classifies, classify).
+tv_infpl(classify, classify).
+tv_pp(classified, classify).
+tv_finsg(computes, compute).
+tv_infpl(compute, compute).
+tv_pp(computed, compute).
+tv_finsg(conserves, conserve).
+tv_infpl(conserve, conserve).
+tv_pp(conserved, conserve).
+tv_finsg(decodes, decode).
+tv_infpl(decode, decode).
+tv_pp(decoded, decode).
+tv_finsg(decreases, decrease).
+tv_infpl(decrease, decrease).
+tv_pp(decreased, decrease).
+tv_finsg(defines, define).
+tv_infpl(define, define).
+tv_pp(defined, define).
+tv_finsg(derives, derive).
+tv_infpl(derive, derive).
+tv_pp(derived, derive).
+tv_finsg(detects, detect).
+tv_infpl(detect, detect).
+tv_pp(detected, detect).
+tv_finsg(disables, disable).
+tv_infpl(disable, disable).
+tv_pp(disabled, disable).
+tv_finsg(drives, drive).
+tv_infpl(drive, drive).
+tv_pp(drived, drive).
+tv_finsg(emits, emit).
+tv_infpl(emit, emit).
+tv_pp(emited, emit).
+tv_finsg(enforces, enforce).
+tv_infpl(enforce, enforce).
+tv_pp(enforced, enforce).
+tv_finsg(enumerates, enumerate).
+tv_infpl(enumerate, enumerate).
+tv_pp(enumerated, enumerate).
+tv_finsg(evaluates, evaluate).
+tv_infpl(evaluate, evaluate).
+tv_pp(evaluated, evaluate).
+tv_finsg(executes, execute).
+tv_infpl(execute, execute).
+tv_pp(executed, execute).
+tv_finsg(extracts, extract).
+tv_infpl(extract, extract).
+tv_pp(extracted, extract).
+tv_finsg(guides, guide).
+tv_infpl(guide, guide).
+tv_pp(guided, guide).
+tv_finsg(hashes, hash).
+tv_infpl(hash, hash).
+tv_pp(hashed, hash).
+tv_finsg(imports, import).
+tv_infpl(import, import).
+tv_pp(imported, import).
+tv_finsg(inspects, inspect).
+tv_infpl(inspect, inspect).
+tv_pp(inspected, inspect).
+tv_finsg(loads, load).
+tv_infpl(load, load).
+tv_pp(loaded, load).
+tv_finsg(maps, map).
+tv_infpl(map, map).
+tv_pp(mapped, map).
+tv_finsg(masks, mask).
+tv_infpl(mask, mask).
+tv_pp(masked, mask).
+tv_finsg(measures, measure).
+tv_infpl(measure, measure).
+tv_pp(measured, measure).
+tv_finsg(names, name).
+tv_infpl(name, name).
+tv_pp(named, name).
+tv_finsg(observes, observe).
+tv_infpl(observe, observe).
+tv_pp(observed, observe).
+tv_finsg(partitions, partition).
+tv_infpl(partition, partition).
+tv_pp(partitioned, partition).
+tv_finsg(preserves, preserve).
+tv_infpl(preserve, preserve).
+tv_pp(preserved, preserve).
+tv_finsg(protects, protect).
+tv_infpl(protect, protect).
+tv_pp(protected, protect).
+tv_finsg(rejects, reject).
+tv_infpl(reject, reject).
+tv_pp(rejected, reject).
+tv_finsg(repairs, repair).
+tv_infpl(repair, repair).
+tv_pp(repaired, repair).
+tv_finsg(retains, retain).
+tv_infpl(retain, retain).
+tv_pp(retained, retain).
+tv_finsg(rewrites, rewrite).
+tv_infpl(rewrite, rewrite).
+tv_pp(rewrited, rewrite).
+tv_finsg(shrinks, shrink).
+tv_infpl(shrink, shrink).
+tv_pp(shrinked, shrink).
+tv_finsg(traverses, traverse).
+tv_infpl(traverse, traverse).
+tv_pp(traversed, traverse).
+tv_finsg(triggers, trigger).
+tv_infpl(trigger, trigger).
+tv_pp(triggered, trigger).
+tv_finsg(uses, use).
+tv_infpl(use, use).
+tv_pp(used, use).
+adj_itr(acyclic, acyclic).
+adj_itr(admissible, admissible).
+adj_itr(exhaustive, exhaustive).
+adj_itr(external, external).
+adj_itr(nonterminal, nonterminal).
+adj_itr(pure, pure).
+adj_itr(reachable, reachable).
+adj_itr(terminating, terminating).
+adj_itr(total, total).
+adj_itr(valid, valid).
