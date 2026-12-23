@@ -17,6 +17,7 @@ import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
 import AspergillusV2.ShellSupport
+import AspergillusV2.WorkspaceLayout
 
 /-!
   Parameterized Lake build-graph + `Lean.Environment` loader and `AspergillusV2.TypeDoctrine` /
@@ -46,6 +47,7 @@ open AspergillusV2.Types.Values
 open AspergillusV2.Types.Domain
 open AspergillusV2.TypeDoctrine
 open AspergillusV2.ShellSupport
+open AspergillusV2.WorkspaceLayout
 
 export AspergillusV2.ShellSupport (CleanSummary CheckOutcome)
 
@@ -65,13 +67,16 @@ structure DoctrineOps where
   listRepoLeanFiles     : System.FilePath → IO (Except String (List String))
 
 structure DiscoveredBuildGraph where
+  repoRoot       : System.FilePath
+  pkgRoot        : System.FilePath
+  pkgScope       : PackageScope
   snapshot       : BuildGraphSnapshot
   pkgSrcDirNorm  : String
   allSrcDirsNorm : List String
   modToRelPath   : Std.HashMap String String
   checkedModules : List NonEmptyText
   buildTargets   : List String
-  /-- Lake's decoded `buildDir` resolved against the repository root. -/
+  /-- Lake's decoded `buildDir` resolved against the package root. -/
   buildDir       : System.FilePath
 
 inductive BuildGraphCheckOutcome where
@@ -1050,40 +1055,74 @@ private def resolveTargetSrcDir (label : String) (root : System.FilePath) (pkgSr
   ensureNoSymlinkPrefix label root eff remedy
   return eff
 
+private def readSubtreeEntries (repoRoot : System.FilePath) (remedy : NonEmptyText) :
+    DoctrineM (List SubtreeEntry) := do
+  let subtreesPath := repoRoot / "subtrees.tsv"
+  match ← probePathM "build-graph: " remedy subtreesPath with
+  | .absent => return []
+  | .regularFile =>
+    let txt ← tryIO "build-graph: " remedy (IO.FS.readFile subtreesPath)
+    return parseSubtreeTsv txt
+  | probe =>
+    throw (mkRefusal "build-graph: "
+      s!"subtrees.tsv at '{subtreesPath}' is {probe.describe} (expected regular file)"
+      remedy)
+
 /-- Decode `lakefile.toml` through Lake's own TOML decoders, verify `lean-toolchain`, refuse
-    `lakefile.lean` in the root repo and all transitive dependencies (including offline
+    `lakefile.lean` in the target package and all transitive dependencies (including offline
     `.lake/package-overrides.json`), and return `none` strictly when neither `lakefile.toml` nor
-    any `.lean` source file exists in `repoRoot`. -/
-def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
+    any scoped `.lean` source file exists in `pkgRoot`. -/
+def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+    (pkgScope : PackageScope := .repoRoot) :
     ExceptT Refusal IO (Option DiscoveredBuildGraph) := do
-  let repoPathStr := repoRoot.toString
-  let lakefilePath := repoRoot / "lakefile.toml"
-  let lakefileLeanPath := repoRoot / "lakefile.lean"
   let lakeRemedy := NonEmptyText.ofLiteral "ensure lakefile.toml and lean-toolchain are valid and up-to-date"
   let walkRemedy := NonEmptyText.ofLiteral "ensure repository directories are readable and remove symlinked directories or symlinked .lean files"
+  let (pkgRoot, effScope) ← match pkgScope with
+    | .repoRoot => pure (repoRoot, PackageScope.repoRoot)
+    | .subDir rel => do
+      let normSub ← validateContainedRelDir "package subDir" (System.FilePath.mk rel.raw) lakeRemedy
+      if normSub.isEmpty then
+        pure (repoRoot, PackageScope.repoRoot)
+      else
+        ensureNoSymlinkPrefix "package subDir" repoRoot normSub lakeRemedy
+        let candidate := repoRoot / normSub
+        match ← probePathM "build-graph: " lakeRemedy candidate with
+        | .directory =>
+          let normNE ← liftPure "build-graph: " lakeRemedy (NonEmptyText.parse normSub)
+          pure (candidate, PackageScope.subDir normNE)
+        | probe =>
+          throw (mkRefusal "build-graph: "
+            s!"package subDir '{normSub}' at '{candidate}' is {probe.describe} (expected directory)"
+            lakeRemedy)
+  let subtrees ← readSubtreeEntries repoRoot lakeRemedy
+  let pkgPathStr := pkgRoot.toString
+  let lakefilePath := pkgRoot / "lakefile.toml"
+  let lakefileLeanPath := pkgRoot / "lakefile.lean"
 
   match ← probePathM "build-graph: " lakeRemedy lakefileLeanPath with
   | .absent => pure ()
   | .regularFile | .directory | .symlink | .other =>
     throw (mkRefusal "build-graph: "
-      s!"lakefile.lean is forbidden (Lake prioritizes lakefile.lean over lakefile.toml) in {repoPathStr}"
+      s!"lakefile.lean is forbidden (Lake prioritizes lakefile.lean over lakefile.toml) in {pkgPathStr}"
       (NonEmptyText.ofLiteral "delete lakefile.lean and declare the build graph solely in lakefile.toml"))
 
   match ← probePathM "build-graph: " lakeRemedy lakefilePath with
   | .absent =>
-    let allLeanRel ← liftIOExcept "repo-walk: " walkRemedy (ops.listRepoLeanFiles repoRoot)
+    let rawRepoLean ← liftIOExcept "repo-walk: " walkRemedy (ops.listRepoLeanFiles repoRoot)
+    let allLeanRel := filterScopedLeanFiles effScope subtrees rawRepoLean
     if !allLeanRel.isEmpty then
       throw (mkRefusal "build-graph: "
-        s!"Lean source files present without lakefile.toml in {repoPathStr} (fail-closed)"
+        s!"Lean source files present without lakefile.toml in {pkgPathStr} (fail-closed)"
         (NonEmptyText.ofLiteral "add a strict lakefile.toml declaring your Lean targets and options"))
     return none
   | .directory | .symlink | .other =>
     throw (mkRefusal "build-graph: "
-      s!"lakefile.toml is not a regular file in {repoPathStr}"
+      s!"lakefile.toml is not a regular file in {pkgPathStr}"
       lakeRemedy)
   | .regularFile =>
-    verifyLeanToolchain repoRoot lakeRemedy
-    let allLeanRel ← liftIOExcept "repo-walk: " walkRemedy (ops.listRepoLeanFiles repoRoot)
+    verifyLeanToolchain pkgRoot lakeRemedy
+    let rawRepoLean ← liftIOExcept "repo-walk: " walkRemedy (ops.listRepoLeanFiles repoRoot)
+    let allLeanRel := filterScopedLeanFiles effScope subtrees rawRepoLean
     let tbl ← loadTomlFile lakefilePath "lakefile.toml" lakeRemedy
 
     let pkgNameStr := (decodeTomlD tbl `name "").trimAscii.toString
@@ -1092,9 +1131,9 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
 
     -- Refuse `lakefile.lean` in every `[[require]]` / `lake-manifest.json` / `.lake/package-overrides.json` /
     -- `packagesDir` dependency (and local/bare git dependencies) BEFORE any `lake` subprocess can be invoked.
-    let resolvedPkgsDir := resolveDepPath repoRoot pkgCfg.packagesDir.toString
-    checkNoLakefileLeanInDeps ops repoRoot tbl resolvedPkgsDir lakeRemedy
-    let (depShellRoots, depShellModules) ← collectDepShellModules repoRoot tbl resolvedPkgsDir lakeRemedy
+    let resolvedPkgsDir := resolveDepPath pkgRoot pkgCfg.packagesDir.toString
+    checkNoLakefileLeanInDeps ops pkgRoot tbl resolvedPkgsDir lakeRemedy
+    let (depShellRoots, depShellModules) ← collectDepShellModules pkgRoot tbl resolvedPkgsDir lakeRemedy
     let externLibs ← decodeExternLibs tbl lakeRemedy
 
     let parseOptPkgName (s : String) : DoctrineM PackageName := do
@@ -1113,9 +1152,9 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       lakeRemedy
     let pkgExtraDepTargets ← liftPure "build-graph: " lakeRemedy
       (parseNonEmptyList (pkgCfg.extraDepTargets.map (·.toString)))
-    let pkgSrcDirNorm ← resolveTargetSrcDir "package srcDir" repoRoot "" pkgCfg.srcDir lakeRemedy
-    let buildDirNorm ← resolveTargetSrcDir "package buildDir" repoRoot "" pkgCfg.buildDir lakeRemedy
-    let resolvedBuildDir := if buildDirNorm.isEmpty then repoRoot else repoRoot / buildDirNorm
+    let pkgSrcDirNorm ← resolveTargetSrcDir "package srcDir" pkgRoot "" pkgCfg.srcDir lakeRemedy
+    let buildDirNorm ← resolveTargetSrcDir "package buildDir" pkgRoot "" pkgCfg.buildDir lakeRemedy
+    let resolvedBuildDir := if buildDirNorm.isEmpty then pkgRoot else pkgRoot / buildDirNorm
 
     let mut allSrcDirs : List String := [pkgSrcDirNorm]
     let mut modToRel : Std.HashMap String String := {}
@@ -1129,9 +1168,9 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
         | throw (mkRefusal "build-graph: " "[[lean_lib]] missing required `name` field in lakefile.toml" lakeRemedy)
       let libCfg ← runTomlDecode s!"[[lean_lib]] {lNameStr}" lakeRemedy
         (@Lake.LeanLibConfig.decodeToml lNameStr.toName ltbl)
-      let effSrcNorm ← resolveTargetSrcDir s!"[[lean_lib]] {lNameStr} srcDir" repoRoot pkgSrcDirNorm libCfg.srcDir lakeRemedy
+      let effSrcNorm ← resolveTargetSrcDir s!"[[lean_lib]] {lNameStr} srcDir" pkgRoot pkgSrcDirNorm libCfg.srcDir lakeRemedy
       allSrcDirs := effSrcNorm :: allSrcDirs
-      let effSrcDir := if effSrcNorm.isEmpty then repoRoot else repoRoot / effSrcNorm
+      let effSrcDir := if effSrcNorm.isEmpty then pkgRoot else pkgRoot / effSrcNorm
       let globModsRef ← IO.mkRef (#[] : Array String)
       for g in libCfg.globs do
         tryIO "build-graph: " lakeRemedy do
@@ -1174,7 +1213,7 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
         | throw (mkRefusal "build-graph: " "[[lean_exe]] missing required `name` field in lakefile.toml" lakeRemedy)
       let exeCfg ← runTomlDecode s!"[[lean_exe]] {eNameStr}" lakeRemedy
         (@Lake.LeanExeConfig.decodeToml eNameStr.toName etbl)
-      let effSrcNorm ← resolveTargetSrcDir s!"[[lean_exe]] {eNameStr} srcDir" repoRoot pkgSrcDirNorm exeCfg.srcDir lakeRemedy
+      let effSrcNorm ← resolveTargetSrcDir s!"[[lean_exe]] {eNameStr} srcDir" pkgRoot pkgSrcDirNorm exeCfg.srcDir lakeRemedy
       allSrcDirs := effSrcNorm :: allSrcDirs
       let rootModStr := exeCfg.root.toString
       let isTestDriver := match testDriver with | .named td => td.raw == eNameStr | .unnamed => false
@@ -1227,6 +1266,9 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
       externLibs         := externLibs
     }
     return some {
+      repoRoot       := repoRoot
+      pkgRoot        := pkgRoot
+      pkgScope       := effScope
       snapshot       := snap
       pkgSrcDirNorm  := pkgSrcDirNorm
       allSrcDirsNorm := dedupList allSrcDirs.reverse
@@ -1333,10 +1375,11 @@ private def resolveModuleSourcePath (root : System.FilePath) (disc : DiscoveredB
 /-- Phase 1 (build-graph check): discover `lakefile.toml`, check `BuildGraphSnapshot` invariants,
     verify `lean-toolchain`, and verify `.olean` freshness, `.setup.json` strict options, and
     `.trace` content hashes for all declared production modules. -/
-def checkBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
+def checkBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+    (pkgScope : PackageScope := .repoRoot) :
     ExceptT Refusal IO BuildGraphCheckOutcome := do
   let oleanRemedy := NonEmptyText.ofLiteral "run `lake build` to compile up-to-date .olean artifacts with strict options"
-  let some disc ← discoverBuildGraphWith ops repoRoot
+  let some disc ← discoverBuildGraphWith ops repoRoot pkgScope
     | return .noLeanProject .unnamed
   let snapViols := checkBuildGraphSnapshot disc.snapshot
   if !snapViols.isEmpty then
@@ -1345,20 +1388,20 @@ def checkBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
     return .noLeanProject disc.snapshot.packageName
   let irDir := disc.buildDir / "ir"
   let oleanDir := disc.buildDir / "lib" / "lean"
-  verifyModulesFreshAndOptions ops repoRoot irDir oleanDir [oleanDir] disc.checkedModules "" oleanRemedy
+  verifyModulesFreshAndOptions ops disc.pkgRoot irDir oleanDir [oleanDir] disc.checkedModules "" oleanRemedy
   return .readyForEnv disc
 
 /-- Phase 2a (environment loading): resolve and verify pinned `LEAN_SYSROOT`, compute Lake's
     scrubbed `LEAN_PATH` / `LEAN_SRC_PATH` and non-sysroot `.olean` directories, configure
     `Lean.searchPathRef` directly (ignoring ambient `LEAN_PATH`), and import
     `disc.checkedModules` once via `Lean.importModules`. -/
-def loadRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+def loadRepoLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
     (disc : DiscoveredBuildGraph) : ExceptT Refusal IO LoadedRepoEnv := do
   let envRemedy := NonEmptyText.ofLiteral "run `lake build` and ensure Lean toolchain matches lean-toolchain"
   let oleanDir := disc.buildDir / "lib" / "lean"
-  let (sysroot, canonSysrootLib) ← discoverLeanSysroot ops repoRoot envRemedy
-  let lakeSearchPath := System.SearchPath.parse (← lakePrintEnv ops "LEAN_PATH" repoRoot envRemedy)
-  let lakeSrcPath := System.SearchPath.parse (← lakePrintEnv ops "LEAN_SRC_PATH" repoRoot envRemedy)
+  let (sysroot, canonSysrootLib) ← discoverLeanSysroot ops disc.pkgRoot envRemedy
+  let lakeSearchPath := System.SearchPath.parse (← lakePrintEnv ops "LEAN_PATH" disc.pkgRoot envRemedy)
+  let lakeSrcPath := System.SearchPath.parse (← lakePrintEnv ops "LEAN_SRC_PATH" disc.pkgRoot envRemedy)
   let sysrootLib := sysroot / "lib" / "lean"
 
   -- Collect every non-sysroot .olean directory (target buildDir + workspace/dependency packages).
@@ -1398,7 +1441,7 @@ def loadRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     production safety, source-command allowlist, `TestDoctrine`, `ModuleRoleAllowlist`,
     `ReachabilityAndLedger`, and Concept docstring extraction without re-importing
     `loaded.disc.checkedModules`. -/
-def inspectLoadedLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
     (loaded : LoadedRepoEnv) : ExceptT Refusal IO CheckOutcome := do
   let oleanRemedy := NonEmptyText.ofLiteral "run `lake build` to compile up-to-date .olean artifacts with strict options"
   let envRemedy := NonEmptyText.ofLiteral "run `lake build` and ensure Lean toolchain matches lean-toolchain"
@@ -1421,7 +1464,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let alreadyChecked : Std.HashSet String := disc.checkedModules.foldl (fun s m => s.insert m.raw) {}
   let extraTransitive := allLocalMods.filter fun m => !alreadyChecked.contains m.raw
   if !extraTransitive.isEmpty then
-    verifyModulesFreshAndOptions ops repoRoot irDir oleanDir nonSysrootOleanDirs extraTransitive
+    verifyModulesFreshAndOptions ops disc.pkgRoot irDir oleanDir nonSysrootOleanDirs extraTransitive
       " on transitive module(s)" oleanRemedy
 
   -- Every non-sysroot declaration (declared, transitive local, `Batteries.*`, and all `[[require]]`
@@ -1475,7 +1518,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let metaOnlySourceMods := bg.metaModules.filter fun m => !prodSourceModSet.contains m.raw
   let scanSourceWithRole (role : AspergillusV2.SourceDoctrine.ModuleSourceRole) (modNE : NonEmptyText) :
       DoctrineM (List ViolationKind) := do
-    let (fullPath, labelPath) ← resolveModuleSourcePath repoRoot disc lakeSrcPath modNE.raw envRemedy
+    let (fullPath, labelPath) ← resolveModuleSourcePath disc.pkgRoot disc lakeSrcPath modNE.raw envRemedy
     let src ← tryIO "lean-parse: " envRemedy (IO.FS.readFile fullPath)
     let inputCtx := Lean.Parser.mkInputContext src labelPath
     let (_, initSt, _) ← tryIO "lean-parse: " envRemedy (Lean.Parser.parseHeader inputCtx)
@@ -1523,7 +1566,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
       presentTestSeeds := presentTestSeeds.reverse
       let seedsToInspect : List NonEmptyText ←
         if testDoctrineExplicit then
-          verifyModulesFreshAndOptions ops repoRoot irDir oleanDir [oleanDir] declaredTestSeeds
+          verifyModulesFreshAndOptions ops disc.pkgRoot irDir oleanDir [oleanDir] declaredTestSeeds
             " on test target(s)" oleanRemedy
           pure declaredTestSeeds
         else
@@ -1594,9 +1637,18 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let localShellMods := bg.shellLibs.flatMap (·.modules)
   let localExeMods := bg.prodExes.flatMap (·.modules)
   let prodLedgerMods := dedupNonEmpty (bg.pureModules ++ localShellMods ++ localExeMods ++ bg.metaModules)
-  let invariantsMdPath := repoRoot / "docs" / "invariants.md"
+  let pkgInvariantsMdPath := disc.pkgRoot / "docs" / "invariants.md"
+  let (invariantsMdPath, invProbe) ← do
+    match ← probePathM "ledger: " envRemedy pkgInvariantsMdPath with
+    | .absent =>
+      if disc.pkgRoot != disc.repoRoot then
+        let repoInvariantsMdPath := disc.repoRoot / "docs" / "invariants.md"
+        pure (repoInvariantsMdPath, ← probePathM "ledger: " envRemedy repoInvariantsMdPath)
+      else
+        pure (pkgInvariantsMdPath, .absent)
+    | p => pure (pkgInvariantsMdPath, p)
   let (ledgerViols, ledgerAnchoredDecls) ← do
-    match ← probePathM "ledger: " envRemedy invariantsMdPath with
+    match invProbe with
     | .regularFile =>
       let rawMd ← tryIO "ledger: " envRemedy (IO.FS.readFile invariantsMdPath)
       match NonEmptyText.parse rawMd with
@@ -1646,9 +1698,10 @@ def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
 /-- Discover `lakefile.toml` in `repoRoot` and run `inspectLeanEnvWith` (returning an empty clean
     summary when `repoRoot` has no Lean project). Designed for two-phase callers (e.g. `exophial5`)
     that run `checkBuildGraphWith` in an earlier effect step. -/
-def inspectRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
+def inspectRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+    (pkgScope : PackageScope := .repoRoot) :
     ExceptT Refusal IO CheckOutcome := do
-  match ← discoverBuildGraphWith ops repoRoot with
+  match ← discoverBuildGraphWith ops repoRoot pkgScope with
   | none => return .clean (CleanSummary.empty .unnamed)
   | some disc =>
     if disc.checkedModules.isEmpty then
@@ -1657,9 +1710,10 @@ def inspectRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
 
 /-- Run the complete single-shot doctrine check (build-graph check + `.olean` freshness +
     kernel replay + `TypeDoctrine` + `ProofQuality`) parameterized by `ops`. -/
-def runDoctrineCheckWith (ops : DoctrineOps) (repoRoot : System.FilePath) :
+def runDoctrineCheckWith (ops : DoctrineOps) (repoRoot : System.FilePath)
+    (pkgScope : PackageScope := .repoRoot) :
     ExceptT Refusal IO CheckOutcome := do
-  match ← checkBuildGraphWith ops repoRoot with
+  match ← checkBuildGraphWith ops repoRoot pkgScope with
   | .noLeanProject pkgName => return .clean (CleanSummary.empty pkgName)
   | .violations items =>
     return .violations items
