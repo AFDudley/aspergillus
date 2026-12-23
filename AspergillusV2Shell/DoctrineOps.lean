@@ -18,6 +18,7 @@ import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
 import AspergillusV2.ShellSupport
 import AspergillusV2.WorkspaceLayout
+import AspergillusV2.Temper.CacheKey
 
 /-!
   Parameterized Lake build-graph + `Lean.Environment` loader and `AspergillusV2.TypeDoctrine` /
@@ -88,16 +89,18 @@ inductive BuildGraphCheckOutcome where
 
 /-- Single-pass loaded repository `Lean.Environment` together with its verified build graph,
     canonical sysroot library path, scrubbed search path, Lake source search path, and
-    non-sysroot `.olean` directories. Produced once by `loadRepoLeanEnvWith` so callers can
-    pass the loaded environment to `inspectLoadedLeanEnvWith` and reuse `env` without
-    re-importing `disc.checkedModules`. -/
+    partitioned local vs. pinned-external `.olean` directories. Produced once by
+    `loadRepoLeanEnvWith` so callers can pass the loaded environment to
+    `inspectLoadedLeanEnvWith` and reuse `env` without re-importing `disc.checkedModules`. -/
 structure LoadedRepoEnv where
-  disc                : DiscoveredBuildGraph
-  env                 : Lean.Environment
-  canonSysrootLib     : System.FilePath
-  searchPath          : List System.FilePath
-  lakeSrcPath         : List System.FilePath
-  nonSysrootOleanDirs : List System.FilePath
+  disc                    : DiscoveredBuildGraph
+  env                     : Lean.Environment
+  canonSysrootLib         : System.FilePath
+  searchPath              : List System.FilePath
+  lakeSrcPath             : List System.FilePath
+  localOleanDirs          : List System.FilePath
+  pinnedExternalOleanDirs : List System.FilePath
+  nonSysrootOleanDirs     : List System.FilePath
 
 private abbrev DoctrineM := ExceptT Refusal IO
 
@@ -1471,6 +1474,64 @@ private def computeSysrootModules (env : Lean.Environment) (canonSysrootLib : Sy
         sysMods := sysMods.insert mn
   return sysMods
 
+/-- Compute the exact set of pinned read-only external modules from resolved `.olean` provenance:
+    a non-sysroot module in `env.header.moduleNames` is pinned external **iff** its `.olean`
+    exists as a regular file inside `pinnedExternalOleanDirs` AND is NOT shadowed by any `.olean`
+    entry in `localOleanDirs`. -/
+private def computePinnedExternalModules (env : Lean.Environment)
+    (sysrootModules : Std.HashSet Lean.Name)
+    (localOleanDirs pinnedExternalOleanDirs : List System.FilePath)
+    (remedy : NonEmptyText) :
+    DoctrineM (Std.HashSet Lean.Name × List (Lean.Name × System.FilePath)) := do
+  if pinnedExternalOleanDirs.isEmpty then
+    return ({}, [])
+  let mut pinnedMods : Std.HashSet Lean.Name := {}
+  let mut pinnedEntries : List (Lean.Name × System.FilePath) := []
+  for mn in env.header.moduleNames do
+    if sysrootModules.contains mn || pinnedMods.contains mn then
+      continue
+    let modStr := mn.toString
+    let mut foundDir? : Option System.FilePath := none
+    for dir in pinnedExternalOleanDirs do
+      if (← probePathM "lean-env: " remedy (moduleArtifactPath dir modStr ".olean")) == .regularFile then
+        foundDir? := some dir
+        break
+    if let some pDir := foundDir? then
+      let mut shadowed := false
+      for lDir in localOleanDirs do
+        if (← probePathM "lean-env: " remedy (moduleArtifactPath lDir modStr ".olean")) != .absent then
+          shadowed := true
+          break
+      if !shadowed then
+        pinnedMods := pinnedMods.insert mn
+        pinnedEntries := (mn, pDir) :: pinnedEntries
+  return (pinnedMods, pinnedEntries.reverse)
+
+/-- Verify every pinned external `.olean` exists as a regular file and, when its Lake `.trace`
+    exists, verify `outputs.o` content hashes fail-closed (never requiring `.setup.json`). -/
+private def verifyPinnedExternalOleands (pinnedEntries : List (Lean.Name × System.FilePath))
+    (remedy : NonEmptyText) : DoctrineM Unit := do
+  let mut errs : List String := []
+  for (mn, oleanDir) in pinnedEntries do
+    let modStr := mn.toString
+    let oleanPath := moduleArtifactPath oleanDir modStr ".olean"
+    match ← probePathM "olean: " remedy oleanPath with
+    | .regularFile =>
+      let tracePath := moduleArtifactPath oleanDir modStr ".trace"
+      match ← probePathM "olean: " remedy tracePath with
+      | .absent => pure ()
+      | .regularFile =>
+        if let some err ← verifyTraceAndOutputs oleanDir modStr false then
+          errs := err :: errs
+      | probe =>
+        errs := s!"{modStr}: pinned external Lake trace metadata {tracePath} is {probe.describe} (expected regular file)" :: errs
+    | probe =>
+      errs := s!"{modStr}: pinned external .olean {oleanPath} is {probe.describe} (expected regular file)" :: errs
+  if !errs.isEmpty then
+    throw (mkRefusal "olean: "
+      s!"pinned external .olean verification failed: {String.intercalate "; " errs.reverse}"
+      remedy)
+
 /-- Locate the `.lean` source file for a production module across the target repo's discovered
     map, declared `srcDir`s, and Lake's scrubbed `LEAN_SRC_PATH` (for `[[require]]` deps). -/
 private def resolveModuleSourcePath (root : System.FilePath) (disc : DiscoveredBuildGraph)
@@ -1523,15 +1584,27 @@ def loadRepoLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
   let lakeSrcPath := System.SearchPath.parse (← lakePrintEnv ops "LEAN_SRC_PATH" disc.pkgRoot envRemedy)
   let sysrootLib := sysroot / "lib" / "lean"
 
-  -- Collect every non-sysroot .olean directory (target buildDir + workspace/dependency packages).
-  let mut nonSysrootOleanDirs : List System.FilePath := [oleanDir]
+  -- Partition every non-sysroot .olean directory into local workspace vs. pinned external dirs.
+  let pinnedDirKeys : List String ← (disc.pinnedExternalPkgDirs.mapM realPathKey : IO (List String))
+  let mut localOleanDirs : List System.FilePath := [oleanDir]
+  let mut pinnedExternalOleanDirs : List System.FilePath := []
   for d in lakeSearchPath do
     if d != oleanDir && d != sysrootLib then
-      let keep ← match ← (IO.FS.realPath d).toBaseIO with
-        | .ok cd => pure (cd != canonSysrootLib)
-        | .error _ => pure true
-      if keep && !nonSysrootOleanDirs.contains d then
-        nonSysrootOleanDirs := nonSysrootOleanDirs ++ [d]
+      let canonKey? ← match ← (IO.FS.realPath d).toBaseIO with
+        | .ok cd =>
+          if cd == canonSysrootLib then pure none
+          else pure (some cd.toString)
+        | .error _ => pure (some d.toString)
+      if let some cdKey := canonKey? then
+        let isPinned := pinnedDirKeys.any fun p =>
+          cdKey == p || cdKey.startsWith (p ++ "/")
+        if isPinned then
+          if !pinnedExternalOleanDirs.contains d then
+            pinnedExternalOleanDirs := pinnedExternalOleanDirs ++ [d]
+        else
+          if !localOleanDirs.contains d then
+            localOleanDirs := localOleanDirs ++ [d]
+  let nonSysrootOleanDirs := localOleanDirs ++ pinnedExternalOleanDirs
 
   -- The ambient `LEAN_PATH` is never consulted: `initSearchPath` would read it, so the search
   -- path is set directly from the build directory, Lake's scrubbed view, and the sysroot.
@@ -1546,22 +1619,25 @@ def loadRepoLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
       return .error s!"Lean.importModules failed during TypeDoctrine inspection: {e}")
 
   return {
-    disc                := disc
-    env                 := env
-    canonSysrootLib     := canonSysrootLib
-    searchPath          := searchPath
-    lakeSrcPath         := lakeSrcPath
-    nonSysrootOleanDirs := nonSysrootOleanDirs
+    disc                    := disc
+    env                     := env
+    canonSysrootLib         := canonSysrootLib
+    searchPath              := searchPath
+    lakeSrcPath             := lakeSrcPath
+    localOleanDirs          := localOleanDirs
+    pinnedExternalOleanDirs := pinnedExternalOleanDirs
+    nonSysrootOleanDirs     := nonSysrootOleanDirs
   }
 
 /-- Phase 2b (doctrine inspection over an already-loaded `LoadedRepoEnv`): verify transitive
-    non-sysroot modules, replay every non-sysroot declaration through
-    `Lean.Kernel.Environment.replay`, and run `TypeDoctrine`, `ProofQuality`, shell confinement,
-    production safety, source-command allowlist, `TestDoctrine`, `ModuleRoleAllowlist`,
-    `ReachabilityAndLedger`, and Concept docstring extraction without re-importing
-    `loaded.disc.checkedModules`. -/
+    local modules and pinned external `.olean` artifacts, replay local workspace declarations
+    (and optionally cached pinned external declarations) through `Lean.Kernel.Environment.replay`,
+    and run `TypeDoctrine`, `ProofQuality`, shell confinement, production safety, source-command
+    allowlist, `TestDoctrine`, `ModuleRoleAllowlist`, `ReachabilityAndLedger`, and Concept
+    docstring extraction without re-importing `loaded.disc.checkedModules`. -/
 def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
-    (loaded : LoadedRepoEnv) : ExceptT Refusal IO CheckOutcome := do
+    (loaded : LoadedRepoEnv) (replayExternal : ExternalReplayPolicy := .localOnly) :
+    ExceptT Refusal IO CheckOutcome := do
   let oleanRemedy := NonEmptyText.ofLiteral "run `lake build` to compile up-to-date .olean artifacts with strict options"
   let envRemedy := NonEmptyText.ofLiteral "run `lake build` and ensure Lean toolchain matches lean-toolchain"
   let disc := loaded.disc
@@ -1569,38 +1645,82 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
   let canonSysrootLib := loaded.canonSysrootLib
   let searchPath := loaded.searchPath
   let lakeSrcPath := loaded.lakeSrcPath
+  let localOleanDirs := loaded.localOleanDirs
+  let pinnedExternalOleanDirs := loaded.pinnedExternalOleanDirs
   let nonSysrootOleanDirs := loaded.nonSysrootOleanDirs
   let irDir := disc.buildDir / "ir"
   let oleanDir := disc.buildDir / "lib" / "lean"
 
-  -- Derive trusted stdlib membership strictly from canonical sysroot `.olean` provenance.
+  -- Derive trusted stdlib membership strictly from canonical sysroot `.olean` provenance,
+  -- and pinned read-only external modules strictly from `pinnedExternalOleanDirs`.
   let sysrootModules ← computeSysrootModules env canonSysrootLib nonSysrootOleanDirs envRemedy
+  let (pinnedExternalModules, pinnedEntries) ←
+    computePinnedExternalModules env sysrootModules localOleanDirs pinnedExternalOleanDirs envRemedy
+  verifyPinnedExternalOleands pinnedEntries oleanRemedy
+  let trustedBaseModules : Std.HashSet Lean.Name :=
+    pinnedExternalModules.fold (fun s mn => s.insert mn) sysrootModules
 
-  -- Compute the full build-graph transitive closure FIRST so undeclared transitively imported
-  -- local/dependency modules are verified for freshness/.setup.json/.trace and kernel-replayed.
-  let bg := analyzeBuildGraphFromEnv disc.snapshot env sysrootModules
+  -- Compute the local workspace build-graph transitive closure FIRST so undeclared transitively
+  -- imported local/path-dep modules are verified for freshness/.setup.json/.trace and replayed.
+  let bg := analyzeBuildGraphFromEnv disc.snapshot env trustedBaseModules
   let allLocalMods := dedupNonEmpty (disc.checkedModules ++ bg.pureModules ++ bg.shellAndExeModules ++ bg.metaModules)
   let alreadyChecked : Std.HashSet String := disc.checkedModules.foldl (fun s m => s.insert m.raw) {}
   let extraTransitive := allLocalMods.filter fun m => !alreadyChecked.contains m.raw
   if !extraTransitive.isEmpty then
-    verifyModulesFreshAndOptions ops disc.pkgRoot irDir oleanDir nonSysrootOleanDirs extraTransitive
+    verifyModulesFreshAndOptions ops disc.pkgRoot irDir oleanDir localOleanDirs extraTransitive
       " on transitive module(s)" oleanRemedy
 
-  -- Every non-sysroot declaration (declared, transitive local, `Batteries.*`, and all `[[require]]`
-  -- deps) is re-checked by the kernel against a clean base environment holding strictly verified
-  -- sysroot imports, so no `.olean` built with `debug.skipKernelTC` can carry forged proofs.
-  let (localConsts, externalModules) := localReplayInputs env sysrootModules allLocalMods
-  let externalImports : Array Lean.Import :=
-    if externalModules.isEmpty then #[{ module := `Init }]
-    else externalModules.toArray.map fun m => { module := m }
-  liftIOExcept "kernel-replay: " envRemedy (do
-    try
-      Lean.searchPathRef.set searchPath
-      let baseEnv ← Lean.importModules externalImports {}
-      let _ ← Lean.Kernel.Environment.replay localConsts baseEnv.toKernelEnv
-      return .ok ()
-    catch e =>
-      return .error s!"kernel-replay: the Lean kernel rejected a local declaration of a built .olean: {e}")
+  let runKernelReplay (baseModules : Std.HashSet Lean.Name) (targetMods : List NonEmptyText)
+      (scopeLabel : String) : DoctrineM Unit := do
+    let (replayConsts, baseImportsList) := localReplayInputs env baseModules targetMods
+    let baseImports : Array Lean.Import :=
+      if baseImportsList.isEmpty then #[{ module := `Init }]
+      else baseImportsList.toArray.map fun m => { module := m }
+    liftIOExcept "kernel-replay: " envRemedy (do
+      try
+        Lean.searchPathRef.set searchPath
+        let baseEnv ← Lean.importModules baseImports {}
+        let _ ← Lean.Kernel.Environment.replay replayConsts baseEnv.toKernelEnv
+        return .ok ()
+      catch e =>
+        return .error s!"kernel-replay: the Lean kernel rejected a {scopeLabel} declaration of a built .olean: {e}")
+
+  -- Replay every local workspace declaration layered over `trustedBaseModules`
+  -- (`sysroot ∪ pinnedExternalModules`). Under `--replay-external`, also verify a content-addressed
+  -- stamp in XDG state cache, replaying pinned external + local modules against pure `sysrootModules`
+  -- on cache miss.
+  let mut replayedAgainstSysroot := false
+  if replayExternal == .replayCached && !pinnedEntries.isEmpty then
+    let sortedEntries := pinnedEntries.mergeSort fun (a, _) (b, _) => a.toString ≤ b.toString
+    let mut payload : String := s!"aspergillus-external-replay-v1\x00{Lean.versionString}\x00"
+    for (mn, pDir) in sortedEntries do
+      let oleanPath := moduleArtifactPath pDir mn.toString ".olean"
+      let h ← tryIO "kernel-replay: " envRemedy (Lake.computeBinFileHash oleanPath)
+      payload := payload ++ s!"{mn.toString}\x00{h}\x00"
+    let digest := AspergillusV2.Temper.CacheKey.sha256 payload.toUTF8
+    let cacheDir ← liftIOExcept "kernel-replay: "
+      (NonEmptyText.ofLiteral "set XDG_STATE_HOME or HOME to an absolute writable directory")
+      (ops.resolveXdgStateSubdir "external-replay-cache")
+    let stampPath := cacheDir / s!"{digest.raw}.ok"
+    match ← probePathM "kernel-replay: " envRemedy stampPath with
+    | .regularFile => pure ()
+    | .directory | .symlink | .other =>
+      throw (mkRefusal "kernel-replay: "
+        s!"external replay cache stamp '{stampPath}' is not a regular file" envRemedy)
+    | .absent =>
+      let pinnedModNEs ← liftPure "kernel-replay: " envRemedy
+        (parseNonEmptyList (sortedEntries.map (·.1.toString)).toArray)
+      runKernelReplay sysrootModules (dedupNonEmpty (pinnedModNEs ++ allLocalMods)) "local/external"
+      replayedAgainstSysroot := true
+      tryIO "kernel-replay: " envRemedy do
+        IO.FS.createDirAll cacheDir
+        let pid ← IO.Process.getPID
+        let ns ← IO.monoNanosNow
+        let tmp := cacheDir / s!".{digest.raw}.ok.tmp.{pid}.{ns}"
+        IO.FS.writeFile tmp (digest.raw ++ "\n")
+        IO.FS.rename tmp stampPath
+  if !replayedAgainstSysroot then
+    runKernelReplay trustedBaseModules allLocalMods "local"
 
   let rep := checkEnvironment env sysrootModules bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
   let shellAndMetaMods := dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules)
@@ -1713,12 +1833,17 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
           catch e =>
             return .error s!"Lean.importModules failed during TestDoctrine inspection: {e}")
         let testSysrootMods ← computeSysrootModules testEnv canonSysrootLib nonSysrootOleanDirs envRemedy sysrootModules
+        let (testPinnedMods, testPinnedEntries) ←
+          computePinnedExternalModules testEnv testSysrootMods localOleanDirs pinnedExternalOleanDirs envRemedy
+        verifyPinnedExternalOleands testPinnedEntries oleanRemedy
+        let testTrustedBaseMods : Std.HashSet Lean.Name :=
+          testPinnedMods.fold (fun s mn => s.insert mn) (trustedBaseModules.fold (fun s mn => s.insert mn) testSysrootMods)
         let localLibModSet : Std.HashSet String :=
           localLibMods.foldl (fun s m => s.insert m.raw) {}
         let mut discoveredTestMods : List NonEmptyText := seedsToInspect
         for mn in testEnv.header.moduleNames do
           let ms := mn.toString
-          if !testSysrootMods.contains mn && !localLibModSet.contains ms then
+          if !testTrustedBaseMods.contains mn && !localLibModSet.contains ms then
             if (← probePathM "olean: " oleanRemedy (moduleArtifactPath oleanDir ms ".olean")) == .regularFile then
               if let .ok ne := NonEmptyText.parse ms then
                 discoveredTestMods := ne :: discoveredTestMods
@@ -1810,33 +1935,34 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
 /-- Phase 2 (environment inspection): load the repository's `Lean.Environment` once via
     `loadRepoLeanEnvWith` and run `inspectLoadedLeanEnvWith`. -/
 def inspectLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
-    (disc : DiscoveredBuildGraph) : ExceptT Refusal IO CheckOutcome := do
+    (disc : DiscoveredBuildGraph) (replayExternal : ExternalReplayPolicy := .localOnly) :
+    ExceptT Refusal IO CheckOutcome := do
   let loaded ← loadRepoLeanEnvWith ops repoRoot disc
-  inspectLoadedLeanEnvWith ops repoRoot loaded
+  inspectLoadedLeanEnvWith ops repoRoot loaded replayExternal
 
 /-- Discover `lakefile.toml` in `repoRoot` and run `inspectLeanEnvWith` (returning an empty clean
     summary when `repoRoot` has no Lean project). Designed for two-phase callers (e.g. `exophial5`)
     that run `checkBuildGraphWith` in an earlier effect step. -/
 def inspectRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
-    (pkgScope : PackageScope := .repoRoot) :
+    (pkgScope : PackageScope := .repoRoot) (replayExternal : ExternalReplayPolicy := .localOnly) :
     ExceptT Refusal IO CheckOutcome := do
   match ← discoverBuildGraphWith ops repoRoot pkgScope with
   | none => return .clean (CleanSummary.empty .unnamed)
   | some disc =>
     if disc.checkedModules.isEmpty then
       return .clean (CleanSummary.empty disc.snapshot.packageName)
-    inspectLeanEnvWith ops repoRoot disc
+    inspectLeanEnvWith ops repoRoot disc replayExternal
 
 /-- Run the complete single-shot doctrine check (build-graph check + `.olean` freshness +
     kernel replay + `TypeDoctrine` + `ProofQuality`) parameterized by `ops`. -/
 def runDoctrineCheckWith (ops : DoctrineOps) (repoRoot : System.FilePath)
-    (pkgScope : PackageScope := .repoRoot) :
+    (pkgScope : PackageScope := .repoRoot) (replayExternal : ExternalReplayPolicy := .localOnly) :
     ExceptT Refusal IO CheckOutcome := do
   match ← checkBuildGraphWith ops repoRoot pkgScope with
   | .noLeanProject pkgName => return .clean (CleanSummary.empty pkgName)
   | .violations items =>
     return .violations items
   | .readyForEnv disc =>
-    inspectLeanEnvWith ops repoRoot disc
+    inspectLeanEnvWith ops repoRoot disc replayExternal
 
 end AspergillusV2Shell.Doctrine
