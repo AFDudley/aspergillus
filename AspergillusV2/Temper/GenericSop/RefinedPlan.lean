@@ -28,18 +28,6 @@ open AspergillusV2.Temper.Local
 
 /-! ### Section 1: Closed Domain Types (Zero Raw Primitives) -/
 
-/-- Closed `@[simp]` attribute status derived from `Lean.Meta.simpExtension` or attribute syntax. -/
-inductive SimpAttrPresence where
-  | plain
-  | withSimp
-  deriving Repr, BEq, DecidableEq
-
-/-- Closed explicit/anonymous instance naming extracted from `Lean.Parser.Command.instance`. -/
-inductive InstanceNameSpec where
-  | unnamed
-  | named (instName : Name)
-  deriving Repr, BEq, DecidableEq
-
 /-- Kernel-verified refined wrapper description including kernel `Lean.Name`s and the
     predicate `Expr` (`fun raw : B => P raw`) extracted directly from `ConstructorVal.type`. -/
 structure RefinedWrapperKernel where
@@ -155,7 +143,7 @@ private def instanceDeclNameSpec (stx : Lean.Syntax) : InstanceNameSpec :=
     let declId ← stxNodeChild? opt `null 0
     let .ident _ _ nm _ ← stxNodeChild? declId ``Lean.Parser.Command.declId 0 | none
     some nm
-  match nm? with | some nm => .named nm | none => .unnamed
+  match nm? with | some nm => .named (NonEmptyText.ofOr "_" nm.toString) | none => .unnamed
 
 /-- Pure structural check whether a `Lean.Parser.Command.declaration` carries `@[simp]` in its
     `Lean.Parser.Term.attributes` modifier syntax. -/
@@ -489,61 +477,51 @@ def collectRefinedPpRequests
       | _ => (tys, vals)
   (predReqs, errTyReqs.reverse, errValReqs.reverse)
 
-private def refinedIsoDefName (w : RefinedWrapperInfo) : String :=
-  "rIso_" ++ sopLeafName w.wrapperName.raw
+private def refinedWrapperLeaf (w : RefinedWrapperInfo) : NonEmptyText :=
+  NonEmptyText.ofOr "Wrapper" (sopLeafName w.wrapperName.raw)
 
-private def localNameInNs (ns full : Name) : String :=
-  if ns.isAnonymous then full.toString else (full.replacePrefix ns .anonymous).toString
+private def localNameInNs (ns full : Name) : NonEmptyText :=
+  NonEmptyText.ofOr "_"
+    (if ns.isAnonymous then full.toString else (full.replacePrefix ns .anonymous).toString)
 
-private def cleanBinderIdent (nm : Name) (fallback : String) : String :=
+private def cleanBinderIdent (nm : Name) (fallback : NonEmptyText) : NonEmptyText :=
   if nm.isAnonymous || nm.hasMacroScopes then fallback
   else
-    let s := nm.toString
-    if s.isEmpty || s == "_" then fallback else s
+    match NonEmptyText.parse nm.toString with
+    | .ok s => if s.raw == "_" then fallback else s
+    | .error _ => fallback
 
-private def fmtQuantBinder (bi : BinderInfo) (v ty : String) : String :=
-  match bi with
-  | .implicit       => "{" ++ s!"{v} : {ty}" ++ "}"
-  | .strictImplicit => s!"⦃{v} : {ty}⦄"
-  | .instImplicit   => s!"[{v} : {ty}]"
-  | .default        => s!"({v} : {ty})"
+private def instanceVisibility (declConst : Name) : DeclVisibility :=
+  if isPrivateName declConst then .privateDecl else .standard
 
-private def visPrefixOf (env : Environment) (declConst : Name) : String :=
-  (if isPrivateName declConst then "private " else "") ++
-  (if isProtected env declConst then "protected " else "")
-
-private def simpPrefixOf : SimpAttrPresence → String
-  | .plain    => ""
-  | .withSimp => "@[simp] "
-
-private def instHeaderOf (declConst : Name) (spec : InstanceNameSpec) : String :=
-  let priv := if isPrivateName declConst then "private " else ""
-  match spec with
-  | .unnamed  => s!"{priv}instance :"
-  | .named nm => s!"{priv}instance {nm} :"
+private def declVisibility (env : Environment) (declConst : Name) : DeclVisibility :=
+  if isPrivateName declConst then .privateDecl
+  else if isProtected env declConst then .protectedDecl
+  else .standard
 
 private def renderClosedExpr? (ns : Name) (declConst : Name) (e : Expr)
-    (renderedMap : Std.HashMap Name NonEmptyText) : Option String :=
+    (renderedMap : Std.HashMap Name NonEmptyText) : Option NonEmptyText :=
   match renderedMap[declConst]? with
-  | some ne => some ne.raw
+  | some ne => some ne
   | none =>
     match peelMData e with
     | .const nm _ => some (localNameInNs ns nm)
-    | _ => renderTypeExpr? e
+    | _ => (renderTypeExpr? e).map (NonEmptyText.ofOr "_")
 
 private def mkRefinedIsoDefSrc (enclosingNs : Name) (w : RefinedWrapperKernel)
-    (predExpr? : Option String) : String :=
+    (predExpr? : Option NonEmptyText) : NonEmptyText :=
   let wLocal := localNameInNs enclosingNs w.wrapperConst
   let baseLocal := localNameInNs enclosingNs w.baseConst
   let ctorLocal := localNameInNs enclosingNs (userName w.ctorConst)
   let rawLeaf := sopLeafName w.info.rawFieldName.raw
   let predLeaf := sopLeafName w.info.predFieldName.raw
-  let isoNm := refinedIsoDefName w.info
-  match predExpr? with
-  | some p =>
-    s!"private def {isoNm} : SopRefinedEquiv {wLocal} {baseLocal} ({p}) := ⟨(·.{rawLeaf}), (·.{predLeaf}), {ctorLocal}, fun ⟨_,_⟩ => rfl, fun _ _ => rfl⟩"
-  | none =>
-    s!"private def {isoNm} : SopRefinedEquiv {wLocal} {baseLocal} := ⟨(·.{rawLeaf}), by rintro ⟨_,_⟩ ⟨_,_⟩ rfl; rfl⟩"
+  let isoNm := refinedIsoSymbol (refinedWrapperLeaf w.info)
+  NonEmptyText.prependLiteral "private def " <|
+    match predExpr? with
+    | some p =>
+      s!"{isoNm} : SopRefinedEquiv {wLocal} {baseLocal} ({p}) := ⟨(·.{rawLeaf}), (·.{predLeaf}), {ctorLocal}, fun ⟨_,_⟩ => rfl, fun _ _ => rfl⟩"
+    | none =>
+      s!"{isoNm} : SopRefinedEquiv {wLocal} {baseLocal} := ⟨(·.{rawLeaf}), by rintro ⟨_,_⟩ ⟨_,_⟩ rfl; rfl⟩"
 
 /-- Pure edit planner for Family 1 (`SopRefinedEquiv`). Consumes kernel-verified
     `RefinedTarget`s and `Meta.ppExpr`-rendered maps (`predTextMap`, `errTypeMap`, `errValMap`),
@@ -563,7 +541,7 @@ def planRefinedWrapperEdits
   else if moduleHasSopRefinedEquiv env modName then
     ([], wrappers.map fun w => .alreadyFactored w.info.wrapperName)
   else
-    let parseErrRendered : Std.HashMap Name String :=
+    let parseErrRendered : Std.HashMap Name NonEmptyText :=
       targets.foldl (init := {}) fun m t =>
         match t.kind with
         | .refinedParse _ _ errVal =>
@@ -574,17 +552,22 @@ def planRefinedWrapperEdits
     let rendered : List (RefinedTarget × SopCandidateEdit) :=
       targets.filterMap fun t =>
         let w := t.wrapper
-        let isoNm := refinedIsoDefName w.info
+        let leaf := refinedWrapperLeaf w.info
         let wLocal := localNameInNs t.enclosingNs w.wrapperConst
         let baseLocal := localNameInNs t.enclosingNs w.baseConst
-        let rawLeaf := sopLeafName w.info.rawFieldName.raw
-        let mkCand (rep : String) (needs : List RefinedHelperNeed) :
+        let declLocal := localNameInNs t.enclosingNs (userName t.declConst)
+        let rawField := NonEmptyText.ofOr "raw" (sopLeafName w.info.rawFieldName.raw)
+        let instHeader (spec : InstanceNameSpec) : InstanceHeader :=
+          { visibility := instanceVisibility t.declConst, nameSpec := spec }
+        let thmHeader (simpAttr : SimpAttrPresence) : TheoremHeader :=
+          { simpAttr, visibility := declVisibility env t.declConst, thmName := declLocal }
+        let mkCand (form : RefinedEditForm) (needs : List RefinedHelperNeed) :
             Option (RefinedTarget × SopCandidateEdit) :=
-          match SourceBytes.parse rep.toUTF8 with
-          | .ok sb =>
+          match SopRewriteEdit.ofForm (NonEmptyText.ofOr "<decl>" t.declConst.toString) t.span
+              .refinedWrapper .none form with
+          | .ok edit =>
             some (t, {
-              edit        := { declName := NonEmptyText.ofOr "<decl>" t.declConst.toString,
-                               span := t.span, replacement := sb, family := .refinedWrapper }
+              edit
               enclosingNs := NonEmptyText.ofOr "<root>" t.enclosingNs.toString
               needs       := needs
               wrapperName := w.info.wrapperName
@@ -593,40 +576,34 @@ def planRefinedWrapperEdits
           | .error _ => none
         match t.kind with
         | .hashableInst spec =>
-          mkCand s!"{instHeaderOf t.declConst spec} Hashable {wLocal} := rHash {isoNm}" [.hashable]
+          mkCand (.hashableInst leaf (instHeader spec) wLocal) [.hashable]
         | .lawfulHashableInst spec =>
-          mkCand s!"{instHeaderOf t.declConst spec} LawfulHashable {wLocal} := rLHash {isoNm}" [.hashable, .lawfulHashable]
+          mkCand (.lawfulHashableInst leaf (instHeader spec) wLocal) [.hashable, .lawfulHashable]
         | .ordInst spec =>
-          mkCand s!"{instHeaderOf t.declConst spec} Ord {wLocal} := rOrd {isoNm}" [.ord]
+          mkCand (.ordInst leaf (instHeader spec) wLocal) [.ord]
         | .byteArrayDecEqInst spec =>
-          mkCand s!"{instHeaderOf t.declConst spec} DecidableEq {wLocal} := rBaDecEq {isoNm}" [.byteArrayDecEq]
+          mkCand (.byteArrayDecEqInst leaf (instHeader spec) wLocal) [.byteArrayDecEq]
         | .refinedParse paramNm errTy _ =>
           match renderClosedExpr? t.enclosingNs t.declConst errTy errTypeMap, parseErrRendered[t.declConst]? with
-          | some errTyStr, some errValStr =>
-            let fnLocal := localNameInNs t.enclosingNs (userName t.declConst)
-            let pStr := cleanBinderIdent paramNm "b"
-            mkCand s!"{visPrefixOf env t.declConst}def {fnLocal} ({pStr} : {baseLocal}) : Except {sopParenTy errTyStr} {wLocal} := rParse {isoNm} {sopParenTy errValStr} {pStr}" [.parseCombinator]
+          | some errTyText, some errVal =>
+            mkCand (.refinedParse leaf (declVisibility env t.declConst) declLocal
+              (cleanBinderIdent paramNm (NonEmptyText.ofLiteral "b")) baseLocal errTyText wLocal errVal)
+              [.parseCombinator]
           | _, _ => none
         | .parseSelfThm parseFn paramNm biX simpAttr =>
-          match parseErrRendered[parseFn]? with
-          | some errValStr =>
-            let thmLocal := localNameInNs t.enclosingNs (userName t.declConst)
-            let fnLocal := localNameInNs t.enclosingNs (userName parseFn)
-            let pStr := cleanBinderIdent paramNm "x"
-            mkCand s!"{simpPrefixOf simpAttr}{visPrefixOf env t.declConst}theorem {thmLocal} {fmtQuantBinder biX pStr wLocal} : {fnLocal} {pStr}.{rawLeaf} = .ok {pStr} := rParse_self {isoNm} {sopParenTy errValStr} {pStr}" [.parseCombinator]
-          | none => none
+          parseErrRendered[parseFn]?.bind fun errVal =>
+            let x := cleanBinderIdent paramNm (NonEmptyText.ofLiteral "x")
+            mkCand (.parseSelfThm leaf (thmHeader simpAttr) ⟨biX, x, wLocal⟩
+              (localNameInNs t.enclosingNs (userName parseFn)) rawField errVal) [.parseCombinator]
         | .parseOkValThm parseFn bNm biB xNm biX hNm simpAttr =>
-          match parseErrRendered[parseFn]? with
-          | some errValStr =>
-            let thmLocal := localNameInNs t.enclosingNs (userName t.declConst)
-            let fnLocal := localNameInNs t.enclosingNs (userName parseFn)
-            let bStr := cleanBinderIdent bNm "b"
-            let xRaw := cleanBinderIdent xNm "x"
-            let xStr := if xRaw == bStr then "x" else xRaw
-            let hRaw := cleanBinderIdent hNm "h"
-            let hStr := if hRaw == bStr || hRaw == xStr then "h" else hRaw
-            mkCand s!"{simpPrefixOf simpAttr}{visPrefixOf env t.declConst}theorem {thmLocal} {fmtQuantBinder biB bStr baseLocal} {fmtQuantBinder biX xStr wLocal} ({hStr} : {fnLocal} {bStr} = .ok {xStr}) : {xStr}.{rawLeaf} = {bStr} := rParse_ok {isoNm} {sopParenTy errValStr} {hStr}" [.parseCombinator]
-          | none => none
+          parseErrRendered[parseFn]?.bind fun errVal =>
+            let b := cleanBinderIdent bNm (NonEmptyText.ofLiteral "b")
+            let xRaw := cleanBinderIdent xNm (NonEmptyText.ofLiteral "x")
+            let x := if xRaw == b then NonEmptyText.ofLiteral "x" else xRaw
+            let hRaw := cleanBinderIdent hNm (NonEmptyText.ofLiteral "h")
+            let h := if hRaw == b || hRaw == x then NonEmptyText.ofLiteral "h" else hRaw
+            mkCand (.parseOkValThm leaf (thmHeader simpAttr) ⟨biB, b, baseLocal⟩ ⟨biX, x, wLocal⟩ h
+              (localNameInNs t.enclosingNs (userName parseFn)) rawField errVal) [.parseCombinator]
     let enforceCoupling (xs : List (RefinedTarget × SopCandidateEdit)) :
         List (RefinedTarget × SopCandidateEdit) :=
       let (hashWrappers, parseFns) :=
@@ -642,12 +619,12 @@ def planRefinedWrapperEdits
         | _ => true
     let prune (xs : List (RefinedTarget × SopCandidateEdit)) :=
       let curNeeds := (xs.flatMap fun (_, x) => x.needs).eraseDups
-      let curLibSz := (refinedHelperLibSrc curNeeds).source.raw.utf8ByteSize
+      let curLibSz := (refinedHelperLibSrc curNeeds).raw.utf8ByteSize
       enforceCoupling <| xs.filter fun (_, c) =>
         c.needs.all fun n =>
           let ns := xs.filter fun (_, x) => x.needs.contains n
           let remNeeds := ((xs.filter fun (_, x) => !x.needs.contains n).flatMap fun (_, x) => x.needs).eraseDups
-          let marginalCost := curLibSz - (refinedHelperLibSrc remNeeds).source.raw.utf8ByteSize
+          let marginalCost := curLibSz - (refinedHelperLibSrc remNeeds).raw.utf8ByteSize
           ns.foldl (fun a (_, x) => a + x.edit.span.len) 0 >
             ns.foldl (fun a (_, x) => a + x.edit.replacement.size) marginalCost
     let evalMode (useParse : Bool) (xs : List (RefinedTarget × SopCandidateEdit)) :
@@ -656,25 +633,25 @@ def planRefinedWrapperEdits
         match xs.filter fun (t, _) => t.wrapper.wrapperConst == w.wrapperConst with
         | [] => []
         | (firstT, firstC) :: rest =>
-          let isoSrc? : Option String :=
+          let isoSrc? : Option NonEmptyText :=
             if useParse then
-              (predTextMap[w.wrapperConst]?).map fun p => mkRefinedIsoDefSrc firstT.enclosingNs w (some p.raw)
+              (predTextMap[w.wrapperConst]?).map fun p => mkRefinedIsoDefSrc firstT.enclosingNs w (some p)
             else
               some (mkRefinedIsoDefSrc firstT.enclosingNs w none)
           match isoSrc? with
           | none => []
           | some isoSrc =>
-            let firstRepStr := match String.fromUTF8? firstC.edit.replacement.raw with | some s => s | none => ""
-            match SourceBytes.parse (isoSrc ++ "\n\n" ++ firstRepStr).toUTF8 with
-            | .ok sb =>
-              let ws' := { firstC with edit := { firstC.edit with replacement := sb } } :: rest.map Prod.snd
+            match SopRewriteEdit.ofForm firstC.edit.declName firstC.edit.span firstC.edit.family
+                (.prepend isoSrc) firstC.edit.form with
+            | .ok edit =>
+              let ws' := { firstC with edit } :: rest.map Prod.snd
               if ws'.foldl (fun a c => a + c.edit.span.len) 0 >
                  ws'.foldl (fun a c => a + c.edit.replacement.size) 0 then ws'
               else []
             | .error _ => []
       let rem := kept.foldl (fun a c => a + c.edit.span.len) 0
       let ins := kept.foldl (fun a c => a + c.edit.replacement.size)
-        (refinedHelperLibSrc ((kept.flatMap (·.needs)).eraseDups)).source.raw.utf8ByteSize
+        (refinedHelperLibSrc ((kept.flatMap (·.needs)).eraseDups)).raw.utf8ByteSize
       if (kept.map (·.wrapperName.raw)).eraseDups.length ≥ 2 && rem > ins then (kept, rem - ins)
       else ([], 0)
     let selectMode (useParse : Bool) : List SopCandidateEdit :=

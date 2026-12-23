@@ -40,12 +40,6 @@ structure SopInductiveCode where
   indexStatus : InductiveIndexStatus
   deriving Repr, BEq, DecidableEq
 
-/-- Non-empty emitted generic SOP library declaration (empty templates unrepresentable). -/
-structure SopLibraryDecl where
-  symbolName : NonEmptyText
-  source     : NonEmptyText
-  deriving Repr, BEq, DecidableEq
-
 /-- Extract the trailing dotted component of a qualified Lean name string. -/
 def sopLeafName (s : String) : String :=
   match (s.splitOn ".").reverse with | last :: _ => last | [] => s
