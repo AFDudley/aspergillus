@@ -1704,7 +1704,8 @@ def analyzeDedupe
     (minExactDefNodes : Nat := defaultMinExactDefNodes)
     (minProofBloatNodes : Nat := defaultMinProofBloatNodes)
     (maxProofBloatHotspots : Nat := defaultMaxProofBloatHotspots)
-    (maxNearMissClusters : Nat := AntiUnify.defaultMaxClusters) : DedupeReport :=
+    (maxNearMissClusters : Nat := AntiUnify.defaultMaxClusters)
+    (includeAdvisory : Bool := true) : DedupeReport :=
   let constMap := envConstMap env
   let modSet : Std.HashSet String := targetModules.foldl (fun s m => s.insert m.raw) {}
   let matcherMap := collectMatcherInfoMap env modSet
@@ -1781,51 +1782,55 @@ def analyzeDedupe
                       (db.insert combinedHash ((mem, bodyIR, cliquePairs) :: prev), pcClique)
                     else (db, pc2)
                   -- Lower stripped `parametricIR` body for Engine 2 near-miss anti-unification.
-                  let strippedBody := stripLams body
-                  let (paramIR, pc4) :=
-                    lowerExpr constMap matcherMap .compDef .parametric false selfRecMap pc3 strippedBody
-                  let mainAu : AntiUnifyTarget := {
-                    member     := mem
-                    targetKind := .compDef
-                    ir         := paramIR
-                    selfRec    := irHasSelfRec paramIR
-                    topInduct  := topMatchedInductiveOf constMap matcherMap strippedBody
-                  }
-                  -- Also extract any inline `WellFounded.fix` step lambdas as `.localRecLoop`.
-                  let wfLoops := collectInlineWfLoops strippedBody []
                   let (aut', pcEnd) :=
-                    wfLoops.zipIdx.foldl (init := (mainAu :: aut, pc4)) fun (ts, curPc) (lp, k) =>
-                      let lpBody := stripLams lp
-                      let (lpIR, curPc') :=
-                        lowerExpr constMap matcherMap .compDef .parametric false {} curPc lpBody
-                      let lpMem : CloneMember := {
-                        declName   := mem.declName.prepend s!"#loop{k}"
-                        moduleName := modNE
+                    if !includeAdvisory then (aut, pc3)
+                    else
+                      let strippedBody := stripLams body
+                      let (paramIR, pc4) :=
+                        lowerExpr constMap matcherMap .compDef .parametric false selfRecMap pc3 strippedBody
+                      let mainAu : AntiUnifyTarget := {
+                        member     := mem
+                        targetKind := .compDef
+                        ir         := paramIR
+                        selfRec    := irHasSelfRec paramIR
+                        topInduct  := topMatchedInductiveOf constMap matcherMap strippedBody
                       }
-                      let lpTarget : AntiUnifyTarget := {
-                        member     := lpMem
-                        targetKind := .localRecLoop
-                        ir         := lpIR
-                        selfRec    := .selfRecursive
-                        topInduct  := topMatchedInductiveOf constMap matcherMap lpBody
-                      }
-                      (lpTarget :: ts, curPc')
+                      -- Also extract any inline `WellFounded.fix` step lambdas as `.localRecLoop`.
+                      let wfLoops := collectInlineWfLoops strippedBody []
+                      wfLoops.zipIdx.foldl (init := (mainAu :: aut, pc4)) fun (ts, curPc) (lp, k) =>
+                        let lpBody := stripLams lp
+                        let (lpIR, curPc') :=
+                          lowerExpr constMap matcherMap .compDef .parametric false {} curPc lpBody
+                        let lpMem : CloneMember := {
+                          declName   := mem.declName.prepend s!"#loop{k}"
+                          moduleName := modNE
+                        }
+                        let lpTarget : AntiUnifyTarget := {
+                          member     := lpMem
+                          targetKind := .localRecLoop
+                          ir         := lpIR
+                          selfRec    := .selfRecursive
+                          topInduct  := topMatchedInductiveOf constMap matcherMap lpBody
+                        }
+                        (lpTarget :: ts, curPc')
                   (dc + 1, tc, db', tb, bl, aut', pcEnd)
               | some (.thmInfo tv) =>
                 let u := userName nm
-                let valDag := exprDagNodeCount tv.value
-                let tyDag := exprDagNodeCount tv.type
                 let bl' :=
-                  if minProofBloatNodes ≤ valDag then
-                    let hotspot : ProofBloatHotspot := {
-                      declName     := NonEmptyText.ofOr "<thm>" u.toString
-                      moduleName   := modNE
-                      dagNodes     := PosNat.ofProof valDag (exprDagNodeCount_pos tv.value)
-                      typeDagNodes := PosNat.ofProof tyDag (exprDagNodeCount_pos tv.type)
-                      topConstants := topConstAttributions tv.value 5
-                    }
-                    hotspot :: bl
-                  else bl
+                  if !includeAdvisory then bl
+                  else
+                    let valDag := exprDagNodeCount tv.value
+                    let tyDag := exprDagNodeCount tv.type
+                    if minProofBloatNodes ≤ valDag then
+                      let hotspot : ProofBloatHotspot := {
+                        declName     := NonEmptyText.ofOr "<thm>" u.toString
+                        moduleName   := modNE
+                        dagNodes     := PosNat.ofProof valDag (exprDagNodeCount_pos tv.value)
+                        typeDagNodes := PosNat.ofProof tyDag (exprDagNodeCount_pos tv.type)
+                        topConstants := topConstAttributions tv.value 5
+                      }
+                      hotspot :: bl
+                    else bl
                 if subsumedReexportTheorems.contains nm then
                   (dc, tc + 1, db, tb, bl', aut, pc)
                 else
@@ -1839,7 +1844,7 @@ def analyzeDedupe
                   let tb' := tb.insert h ((mem, specIR) :: prev)
                   -- Channel B sibling monomorphic theorems fed to Engine 2 anti-unification.
                   let (aut', pcEnd) :=
-                    if tv.levelParams.isEmpty && !hasTypeBinderForall tv.type then
+                    if includeAdvisory && tv.levelParams.isEmpty && !hasTypeBinderForall tv.type then
                       let (paramSpecIR, pc2) :=
                         lowerExpr constMap matcherMap .theoremSpec .parametric true {} pc1 tv.type
                       let thmTarget : AntiUnifyTarget := {
@@ -1873,24 +1878,25 @@ def analyzeDedupe
           (mem, specIR, renderCanonicalIR specIR)
         (partitionExactBucket keyed).map fun (h, sz, members) =>
           { merkleHash := FiniteCount.ofUInt64 h, irNodes := sz, members := members }).mergeSort exactThmGroupLe
-  -- Engine 2: near-miss algorithm & sibling theorem clusters (Stitch MDL ranked).
-  let auReport := AntiUnify.analyzeNearMissClones auTargets maxNearMissClusters
-  -- Engine 3: bounded Stitch top-down branch-and-bound MDL search over Channel A `parametricIR`
-  -- with virtual corpus masking between rounds.
-  let stitchItems : List (CloneMember × DedupeIR) :=
-    auTargets.filterMap fun t =>
-      match t.targetKind with
-      | .compDef => some (t.member, t.ir)
-      | _        => none
-  let stitchReport := Stitch.analyzeStitchAbstractions stitchItems
-  -- Channel C1: isolated proof-bloat hotspots.
-  let hotspots := (bloatList.mergeSort proofBloatLe).take maxProofBloatHotspots
+  -- Engine 2 & Engine 3 + Channel C1 (skipped in blocking-only `checkDedupe` mode).
+  let (nearMissClusters, stitchAbstractions, hotspots) :=
+    if !includeAdvisory then ([], [], [])
+    else
+      let auReport := AntiUnify.analyzeNearMissClones auTargets maxNearMissClusters
+      let stitchItems : List (CloneMember × DedupeIR) :=
+        auTargets.filterMap fun t =>
+          match t.targetKind with
+          | .compDef => some (t.member, t.ir)
+          | _        => none
+      let stitchReport := Stitch.analyzeStitchAbstractions stitchItems
+      let hs := (bloatList.mergeSort proofBloatLe).take maxProofBloatHotspots
+      (auReport.clusters, stitchReport.abstractions, hs)
   { scannedCompDefs    := FiniteCount.saturate defCount
     scannedTheorems    := FiniteCount.saturate thmCount
     exactDefClones     := defGroups
     exactTheoremClones := thmGroups
-    nearMissClusters   := auReport.clusters
-    stitchAbstractions := stitchReport.abstractions
+    nearMissClusters   := nearMissClusters
+    stitchAbstractions := stitchAbstractions
     proofBloatHotspots      := hotspots
     proofBloatHotspotsTotal := FiniteCount.saturate bloatList.length }
 
@@ -1944,7 +1950,7 @@ def checkDedupe
     (targetModules : List NonEmptyText)
     (proofQualityViols : List ViolationKind := []) : List ViolationKind :=
   let subsumed := collectReexportSubsumedNames env targetModules proofQualityViols
-  reportToBlockingViolations (analyzeDedupe env targetModules subsumed)
+  reportToBlockingViolations (analyzeDedupe env targetModules subsumed (includeAdvisory := false))
 
 /-! ### Section 10: Kernel Theorems (Standard Axioms Only, Zero `sorry`) -/
 

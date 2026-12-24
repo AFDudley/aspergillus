@@ -110,25 +110,59 @@ private def isSplitConst (nm : Name) : Bool :=
   nm == ``ite || nm == ``dite || nm == ``cond || nm == ``Decidable.byCases || nm == ``Classical.byCases ||
   nm == ``Or.elim || nm == ``Or.casesOn || nm == ``Or.rec
 
-private def countSplits : Expr → Nat
-  | .const nm _ => if isSplitConst nm then 1 else 0
-  | .app f a => countSplits f + countSplits a
-  | .lam _ d b _ => countSplits d + countSplits b
-  | .forallE _ d b _ => countSplits d + countSplits b
-  | .letE _ t v b _ => countSplits t + countSplits v + countSplits b
-  | .mdata _ b => countSplits b
-  | .proj _ _ b => countSplits b
-  | _ => 0
+private def countSplitsGo (e : Expr) (memo : Std.HashMap Expr Nat) :
+    Nat × Std.HashMap Expr Nat :=
+  match memo[e]? with
+  | some c => (c, memo)
+  | none =>
+    let (c, m') :=
+      match e with
+      | .const nm _ => (if isSplitConst nm then 1 else 0, memo)
+      | .app f a =>
+        let (cf, m1) := countSplitsGo f memo
+        if cf ≥ 3 then (3, m1)
+        else
+          let (ca, m2) := countSplitsGo a m1
+          (Nat.min 3 (cf + ca), m2)
+      | .lam _ d b _ | .forallE _ d b _ =>
+        let (cd, m1) := countSplitsGo d memo
+        if cd ≥ 3 then (3, m1)
+        else
+          let (cb, m2) := countSplitsGo b m1
+          (Nat.min 3 (cd + cb), m2)
+      | .letE _ t v b _ =>
+        let (ct, m1) := countSplitsGo t memo
+        if ct ≥ 3 then (3, m1)
+        else
+          let (cv, m2) := countSplitsGo v m1
+          if ct + cv ≥ 3 then (3, m2)
+          else
+            let (cb, m3) := countSplitsGo b m2
+            (Nat.min 3 (ct + cv + cb), m3)
+      | .mdata _ b | .proj _ _ b => countSplitsGo b memo
+      | _ => (0, memo)
+    (c, m'.insert e c)
 
-/-- Every application node of `e` (partial applications included). -/
-private def appNodes : Expr → List Expr
-  | e@(.app f a) => e :: (appNodes f ++ appNodes a)
-  | .lam _ d b _ => appNodes d ++ appNodes b
-  | .forallE _ d b _ => appNodes d ++ appNodes b
-  | .letE _ t v b _ => appNodes t ++ appNodes v ++ appNodes b
-  | .mdata _ b => appNodes b
-  | .proj _ _ b => appNodes b
-  | _ => []
+private def countSplits (e : Expr) : Nat :=
+  (countSplitsGo e {}).1
+
+private def appNodesGo (e : Expr) (st : List Expr × Std.HashSet Expr) :
+    List Expr × Std.HashSet Expr :=
+  if st.2.contains e then st
+  else
+    let seen := st.2.insert e
+    match e with
+    | .app f a => appNodesGo a (appNodesGo f (e :: st.1, seen))
+    | .lam _ d b _ => appNodesGo b (appNodesGo d (st.1, seen))
+    | .forallE _ d b _ => appNodesGo b (appNodesGo d (st.1, seen))
+    | .letE _ t v b _ => appNodesGo b (appNodesGo v (appNodesGo t (st.1, seen)))
+    | .mdata _ b => appNodesGo b (st.1, seen)
+    | .proj _ _ b => appNodesGo b (st.1, seen)
+    | _ => (st.1, seen)
+
+/-- Every distinct application node of `e` (DAG-memoized, partial applications included). -/
+private def appNodes (e : Expr) : List Expr :=
+  (appNodesGo e ([], {})).1.reverse
 
 /-! ### Class 1: `reexportWrapperTheorem` (`docs/writing-proofs.md` §3.3) -/
 
@@ -396,11 +430,13 @@ private def bitBlastViolations (d : Candidate) : List ViolationKind :=
   match d.info with
   | .thmInfo tv =>
     let usesBitBlast := tv.value.getUsedConstants.any (bitBlastLemmas.contains ·)
-    let splits := countSplits tv.value
-    if usesBitBlast && splits ≥ 3 then
-      [mkViolation .manualBitBlastOrMissingSimpApi d.name
-        s!"manual bit-blasting via testBit/getLsbD extensionality with {splits} case splits (use arithmetic + omega/grind)"]
-    else []
+    if !usesBitBlast then []
+    else
+      let splits := countSplits tv.value
+      if splits ≥ 3 then
+        [mkViolation .manualBitBlastOrMissingSimpApi d.name
+          s!"manual bit-blasting via testBit/getLsbD extensionality with {splits} case splits (use arithmetic + omega/grind)"]
+      else []
   | _ => []
 
 /-- The theorem a simp entry registers; `@[simp] def` unfolding entries register none. -/
