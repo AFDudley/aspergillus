@@ -6206,6 +6206,9 @@ private def runTemperGenericSopBeqE2E (ops : HarnessOps) (bin tmpl scratch : Sys
   let trapBeq := "instance : BEq Trap where\n  beq\n  | .t0, .t0 => true\n" ++
     "  | .t1 _, .t1 _ => true\n  | .t0, .t1 _ => false\n  | .t1 _, .t0 => false"
   let idxDecl := "inductive IdxTag : Atom → Type\n  | z : IdxTag .a"
+  let decoyThm :=
+    "theorem MsgA.beq_symm (a b : MsgA) (h : (a == b) = true) : (b == a) = true := by\n" ++
+    "  cases MsgA.eq_of_beq h\n  exact h"
   let hasWild (s : String) := ((s.splitOn "|").drop 1).any fun a => match a.splitOn "=>" with
     | p :: _ :: _ => (p.splitOn ",").all (·.trimAscii.toString ∈ ["_", "(_)"]) | _ => false
   let measure := do
@@ -6224,7 +6227,8 @@ private def runTemperGenericSopBeqE2E (ops : HarnessOps) (bin tmpl scratch : Sys
     freshCopy tmpl dir
     applyEdit dir (.write f (s!"namespace {m}\ninductive Atom | a | b deriving DecidableEq\n" ++
       s!"{idxDecl}\ninductive Trap | t0 | t1 (x:Atom)\n{trapBeq}\n" ++ mkS "MsgA" "a" [0,1,2,3,1,2]
-      ++ mkS "MsgB" "b" [0,2,1,2,3,0] ++ mkS "MsgC" "c" [1,0,2,1,0,3] ++ s!"end {m}\n"))
+      ++ s!"{decoyThm}\n" ++ mkS "MsgB" "b" [0,2,1,2,3,0] ++ mkS "MsgC" "c" [1,0,2,1,0,3]
+      ++ s!"end {m}\n"))
     applyEdit dir (.prepend domainFile "import FixtureDomain.BeqSop\n")
     mustSucceed "beq-sop build0" (← runIn ops dir "lake" #["build"] lEnv)
     let (bCst, bDag, bBytes, _) ← measure
@@ -6237,7 +6241,8 @@ private def runTemperGenericSopBeqE2E (ops : HarnessOps) (bin tmpl scratch : Sys
       return .error (failureText "run1" r1)
     let after ← IO.FS.readFile (dir / f)
     if hasWild after || hasSub after "simp_all [BEq.beq]" || !["SopNP", "SopNS", "SopEquiv",
-        trapBeq, idxDecl].all (hasSub after) then return .error s!"bad rewrite:\n{after}"
+        trapBeq, idxDecl, decoyThm].all (hasSub after) then
+      return .error s!"bad rewrite:\n{after}"
     mustSucceed "beq-sop build1" (← runIn ops dir "lake" #["build"] lEnv)
     if let .error e := (← runCheck ops bin dir lEnv).bind expectClean then return .error e
     let (aCst, aDag, aBytes, pm) ← measure
