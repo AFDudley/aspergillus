@@ -7,6 +7,7 @@ import AspergillusV2.Dedupe
 import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
 import AspergillusV2.Certificate
+import AspergillusV2.CstBudget
 import AspergillusV2.Temper.Local
 
 /-!
@@ -975,19 +976,7 @@ def renderDelegationCall (hoistedName : NonEmptyText) (argTexts : List NonEmptyT
 
 /-! ### Section 6: CST Node Counting -/
 
-/-- Count total concrete CST syntax nodes inside `stx` (structural recursion, zero fuel). -/
-def countCstNodes (stx : Lean.Syntax) : Nat :=
-  match stx with
-  | .node _ _ args =>
-    1 + (args.attach.toList.map fun ⟨a, _⟩ => countCstNodes a).foldl (· + ·) 0
-  | .ident .. => 1
-  | .atom ..  => 1
-  | .missing  => 0
-termination_by sizeOf stx
-decreasing_by
-  have := Array.sizeOf_lt_of_mem ‹_›
-  simp_wf
-  omega
+export AspergillusV2.CstBudget (countCstNodes)
 
 /-! ### Section 6b: Common Compound CST Subexpression Finder (for Stitch-Only Clusters) -/
 
