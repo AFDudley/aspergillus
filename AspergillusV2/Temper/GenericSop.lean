@@ -547,4 +547,17 @@ def assemblePlansForFamily
         | .ok plan => (plan :: plans, skips)
         | .error reason => (plans, reason :: skips)
 
+/-- Exclude any candidate edit whose declaration name appears in `refused`. -/
+def filterRefusedSopCandidates (refused : Std.HashSet String)
+    (cands : List SopCandidateEdit) : List SopCandidateEdit :=
+  cands.filter fun c => !refused.contains c.edit.declName.raw
+
+/-- No candidate retained by `filterRefusedSopCandidates` has a declaration name in `refused`. -/
+theorem filterRefusedSopCandidates_excludes (refused : Std.HashSet String)
+    (cands : List SopCandidateEdit) (c : SopCandidateEdit)
+    (hMem : c ∈ filterRefusedSopCandidates refused cands) :
+    c.edit.declName.raw ∉ refused := by
+  simp only [filterRefusedSopCandidates, List.mem_filter, Bool.not_eq_true'] at hMem
+  exact fun hIn => Bool.false_ne_true (hMem.2 ▸ Std.HashSet.contains_iff_mem.mpr hIn)
+
 end AspergillusV2.Temper.GenericSop

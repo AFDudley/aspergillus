@@ -104,6 +104,12 @@ private def renderRefinedExprs (env : Environment) (reqs : List (Name × Name ×
     | .error _ => pure ()
   return out
 
+/-- Closed outcome of validating a candidate batch of `GenericSopPlan`s. -/
+private inductive TryPlansOutcome where
+  | accepted (candSrc : SourceBytes) (afterCst : Nat)
+  | tvRefused (refusedDecls : Std.HashSet String) (detail : NonEmptyText)
+  | rejected (detail : NonEmptyText)
+
 /-- Execute the constructive single-shot refined-wrapper (`SopRefinedEquiv`) factoring pass on `src`. -/
 def applyGenericSopPass
     (baseEnv preEnv : Environment)
@@ -136,12 +142,12 @@ def applyGenericSopPass
   let (refinedCands, planSkips) :=
     planRefinedWrapperEdits preEnv modName wrappersK refinedTargets predTextMap errTypeMap errValMap
   let refinedSkips := classifySkips ++ planSkips
-  let (refinedPlans, rPlanSkips) :=
-    assemblePlansForFamily .refinedWrapper src totalBeforeCst refinedCands fun group =>
-      let allNeeds := (group.flatMap (·.needs)).eraseDups
-      refinedHelperLibSrc allNeeds
+  let assembleRefined (cands : List SopCandidateEdit) :=
+    assemblePlansForFamily .refinedWrapper src totalBeforeCst cands fun group =>
+      refinedHelperLibSrc (group.flatMap (·.needs)).eraseDups
+  let (refinedPlans, rPlanSkips) := assembleRefined refinedCands
   let mkBeq := planBeqSop preEnv modName src totalBeforeCst flatCodes resolvedCmds defGuard
-  let (beqPlans, badRef) := (mkBeq {}, ← IO.mkRef ({} : Std.HashSet String))
+  let beqPlans := mkBeq {}
   let allSkips := idxSkips ++ wrapSkips ++ refinedSkips ++ rPlanSkips
   let allPlans := refinedPlans.reverse ++ beqPlans.reverse
   if allPlans.isEmpty then
@@ -151,38 +157,49 @@ def applyGenericSopPass
   -- (`DecidableEq` on `private inductive`) match `preEnv`'s `_private.<mod>.*` prefix identically.
   let elabBaseEnv := baseEnv.setMainModule (parseDottedName modName)
   -- Single-shot validation (1 elaboration per module).
-  let tryPlans (ps : List GenericSopPlan) : IO (Except NonEmptyText (SourceBytes × Nat)) := do
+  let tryPlans (ps : List GenericSopPlan) : IO TryPlansOutcome := do
     match disjointPatchesOfPlans ps with
-    | .error err => return .error (NonEmptyText.ofOr "patch overlap" err)
+    | .error err => return .rejected (NonEmptyText.ofOr "patch overlap" err)
     | .ok dp =>
       match applyDisjointPatchesSourceChecked src dp with
-      | .error err => return .error (NonEmptyText.ofOr "splice error" err)
+      | .error err => return .rejected (NonEmptyText.ofOr "splice error" err)
       | .ok candSrc =>
         if candSrc.size ≥ src.size then
-          return .error (NonEmptyText.ofLiteral "candidate did not strictly shrink byte size")
+          return .rejected (NonEmptyText.ofLiteral "candidate did not strictly shrink byte size")
         match ← validateCandidateSource elabBaseEnv fileName candSrc baseConsts protectedNames with
-        | .error detail => return .error detail
+        | .error detail => return .rejected detail
         | .ok elabRes =>
+          let mut refusedDecls : Std.HashSet String := {}
           for ed in ps.flatMap (·.edits) do
             let nm := parseDottedName ed.declName.raw
             if let some (.defnInfo _) := preEnv.find? nm then
-              if let .refused d := ← verifyExtensionalEquiv preEnv elabRes.postEnv nm nm then
-                let _ := d; badRef.modify (·.insert ed.declName.raw)
-          if !(← badRef.get).isEmpty then return .error (NonEmptyText.ofLiteral "tv refused")
+              if let .refused _ := ← verifyExtensionalEquiv preEnv elabRes.postEnv nm nm then
+                refusedDecls := refusedDecls.insert ed.declName.raw
+          if !refusedDecls.isEmpty then
+            return .tvRefused refusedDecls (NonEmptyText.ofLiteral "tv refused")
           match ← countSourceCstNodes elabBaseEnv fileName candSrc with
-          | .error pe => return .error (NonEmptyText.ofOr "post-parse error" pe)
+          | .error pe => return .rejected (NonEmptyText.ofOr "post-parse error" pe)
           | .ok afterCst =>
             if afterCst ≥ totalBeforeCst then
-              return .error (NonEmptyText.ofLiteral "candidate did not strictly shrink CST nodes")
-            return .ok (candSrc, afterCst)
-  match ← tryPlans allPlans with
-  | .ok (finalSrc, afterCst) =>
-    return .ok (finalSrc, mkGenericSopReport allPlans allSkips src.size finalSrc.size totalBeforeCst afterCst)
-  | .error batchErr =>
-    let bad ← badRef.get; badRef.set {}; let ps2 := refinedPlans.reverse ++ (mkBeq bad).reverse
-    if !bad.isEmpty && !beqPlans.isEmpty && !ps2.isEmpty then if let .ok (s2, c2) := ← tryPlans ps2
-      then return .ok (s2, mkGenericSopReport ps2 allSkips src.size s2.size totalBeforeCst c2)
-    return .ok (src, mkGenericSopReport [] (allSkips ++ [.elabRejected batchErr])
-      src.size src.size totalBeforeCst totalBeforeCst)
+              let msg := NonEmptyText.ofLiteral "candidate did not strictly shrink CST nodes"
+              return .rejected msg
+            return .accepted candSrc afterCst
+  let batchErr ← match ← tryPlans allPlans with
+    | .accepted finalSrc afterCst =>
+      return .ok (finalSrc,
+        mkGenericSopReport allPlans allSkips src.size finalSrc.size totalBeforeCst afterCst)
+    | .tvRefused refusedDecls err =>
+      let filteredCands := filterRefusedSopCandidates refusedDecls refinedCands
+      let retryPlans := (assembleRefined filteredCands).1.reverse ++ (mkBeq refusedDecls).reverse
+      if !retryPlans.isEmpty then
+        match ← tryPlans retryPlans with
+        | .accepted retrySrc retryCst =>
+          return .ok (retrySrc,
+            mkGenericSopReport retryPlans allSkips src.size retrySrc.size totalBeforeCst retryCst)
+        | .tvRefused _ _ | .rejected _ => pure ()
+      pure err
+    | .rejected err => pure err
+  return .ok (src, mkGenericSopReport [] (allSkips ++ [.elabRejected batchErr])
+    src.size src.size totalBeforeCst totalBeforeCst)
 
 end AspergillusV2Shell.TemperGenericSopOps
