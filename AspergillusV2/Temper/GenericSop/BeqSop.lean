@@ -12,15 +12,28 @@ def planBeqSop (env : Environment) (m : String) (src : SourceBytes) (cst : Nat) 
     "e.el (fun s=>e.el (s==·) b) a⟩\nprivate theorem sEq{T S:Type}[BEq S][LawfulBEq S](e:" ++
     "SopEquiv T S){a b:T}(h:(sBeq e).beq a b=true):a=b:=(e.law a).1▸(e.law b).1▸congrArg e.of " ++
     "(eq_of_beq (((e.law b).2 _).symm.trans (((e.law a).2 _).symm.trans h)))\n\n"
-  let (ne, pm, isI, ic) := (NonEmptyText.ofOr "x", peelMData, isInstanceDeclSyntax, ",".intercalate)
-  let isTy t e := (pm e).constName?.any (·.toString==t); let rep n s := String.join (.replicate n s)
-  let (ok, sp) := (fun (n:Name) => !pr.contains s!"{n}" && !ex.contains s!"{n}", " ".intercalate)
-  let v n := if isPrivateName n then "private " else if isProtected env n then "protected " else ""
+  let ne := NonEmptyText.ofOr "x"
+  let ic := ",".intercalate
+  let sp := " ".intercalate
+  let isTy (t : String) (e : Expr) : Bool := (peelMData e).constName?.any (·.toString == t)
+  let rep (n : Nat) (s : String) : String := String.join (.replicate n s)
+  let isEligible (n : Name) : Bool := !pr.contains s!"{n}" && !ex.contains s!"{n}"
+  let visOf (n : Name) : DeclVisibility :=
+    if isPrivateName n then .privateDecl
+    else if isProtected env n then .protectedDecl else .standard
   let sn p s := match s.dropPrefix? p with | some t => t.toString | none => s
-  let per := cs.filterMap fun c => let t := c.typeName.raw; if c.ctors.length < 2 then none else do
-    let (bc, ns, bn, _) ← res.find? fun (cm, _, nm, ci) => let e := pm ci.type; isI cm.stx && ok nm
-      && ci matches .defnInfo _ && e.isAppOfArity ``BEq 1 && e.getAppArgs[0]?.any (isTy t)
-    let (p, ds) := (s!"{ns}.", c.ctors); let (lf, ty, k) := (ne (sopLeafName t), sn p t, ds.length)
+  let per := cs.filterMap fun c =>
+    let t := c.typeName.raw
+    if c.ctors.length < 2 then none else do
+    let (bc, ns, bn, _) ← res.find? fun (cm, _, nm, ci) =>
+      let e := peelMData ci.type
+      isInstanceDeclSyntax cm.stx && isEligible nm && ci matches .defnInfo _ &&
+        e.isAppOfArity ``BEq 1 && e.getAppArgs[0]?.any (isTy t)
+    let p := s!"{ns}."
+    let ds := c.ctors
+    let lf := ne (sopLeafName t)
+    let ty := sn p t
+    let k := ds.length
     let ls := "; ".intercalate <| (List.range (k - 1)).map fun i => s!"let f{i+1}:=f{i}∘.inr"
     let xss := ic <| ds.map fun d => s!"[{ic (d.fields.reverse.map (sn p ·.fieldTypeName.raw))}]"
     let toA := sp <| ds.zipIdx.map fun (d, i) => let w b := if i+1==k then b else s!"(.inl {b})";
@@ -31,14 +44,22 @@ def planBeqSop (env : Environment) (m : String) (src : SourceBytes) (cst : Nat) 
       ).reverse with | [] => "PEmpty.elim" | b::bs => bs.foldl (fun a x => s!"Sum.elim {x}<|{a}") b
     let iso := ne (s!"private def {refinedIsoSymbol lf}:SopEquiv {ty} (SopNS [{xss}]):=" ++
       s!"⟨fun f0 x=>{ls};{ty}.casesOn x {toA},{ofA},fun x=>by cases x<;>exact ⟨rfl,fun _=>rfl⟩⟩")
-    let mkC (nm : Name) sp ih sig a := (SopRewriteEdit.ofForm (ne nm.toString) sp .beqSop ih
-      (.beqSop lf (ne sig) a)).toOption.map (⟨·, ne ns.toString, [], c.typeName, c.indexStatus⟩)
-    let be ← mkC bn bc.anchor.span (.prepend iso) s!"{v bn}instance : BEq {ty}" .unnamed
+    let mkCand (nm : Name) (span : ByteSpan) (ih : IsoHeaderSlot) (form : RefinedEditForm) :=
+      (SopRewriteEdit.ofForm (ne nm.toString) span .beqSop ih form).toOption.map
+        (⟨·, ne ns.toString, [], c.typeName, c.indexStatus⟩)
+    let tyText := ne ty
+    let be ← mkCand bn bc.anchor.span (.prepend iso) (.beqSopInst lf (visOf bn) tyText)
     some <| be :: res.filterMap fun (cm, tns, tn, ci) => do
-      let .forallE _ aT (.forallE _ bT (.forallE _ hT _ .default) bB) bA := pm ci.type | none
-      guard (ci matches .thmInfo _ && tns == ns && !isI cm.stx && ok tn && [aT, bT].all (isTy t)
-        && isTy "Eq" (pm hT).getAppFn && hT.getUsedConstants.contains ``BEq.beq)
-      let q b x := if b == .implicit then "{"++x++":"++ty++"}" else "("++x++":"++ty++")"
-      mkC tn cm.anchor.span .none (s!"{v tn}theorem {sn p (userName tn).toString} " ++ q bA "a" ++
-        " " ++ q bB "b" ++ " (h:(a==b)=true):a=b") (.named (ne "h"))
+      let .forallE _ aT (.forallE _ bT (.forallE _ hT ret .default) bB) bA := peelMData ci.type
+        | none
+      let retApp := peelMData ret
+      let #[eqTy, eqLhs, eqRhs] := retApp.getAppArgs | none
+      guard (ci matches .thmInfo _ && tns == ns && !isInstanceDeclSyntax cm.stx && isEligible tn
+        && [aT, bT].all (isTy t) && isTy "Eq" (peelMData hT).getAppFn
+        && hT.getUsedConstants.contains ``BEq.beq && retApp.isAppOfArity ``Eq 3
+        && isTy t eqTy && peelMData eqLhs == .bvar 2 && peelMData eqRhs == .bvar 1)
+      let hd : TheoremHeader := ⟨.plain, visOf tn, ne (sn p (userName tn).toString)⟩
+      let lhs : QuantBinder := ⟨bA, .ofLiteral "a", tyText⟩
+      let rhs : QuantBinder := ⟨bB, .ofLiteral "b", tyText⟩
+      mkCand tn cm.anchor.span .none (.beqSopEqOfBeqThm lf hd lhs rhs (.ofLiteral "h"))
   if per.length ≥ 2 then (assemblePlansForFamily .beqSop src cst per.flatten fun _ => lib).1 else []
