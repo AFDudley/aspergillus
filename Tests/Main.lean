@@ -6547,7 +6547,9 @@ private def runGuardedSubtreeDepE2E (ops : HarnessOps) (bin template scratch : S
     (b) a dead proof island (`def deadHelper` + `/-- Enforces: INV-DEAD-01 -/ theorem deadHelper_ok`
         and type-only `inductive DeadMode` + `/-- Enforces: INV-DEAD-02 -/ theorem deadMode_ok`)
         not reachable from `Main.main` or `@[export]` → FAIL;
-    (c) a parallel surface table referenced ONLY from `Tests/Main.lean` → FAIL. -/
+    (c) a parallel surface table referenced ONLY from `Tests/Main.lean` → FAIL;
+    (d) a `private def measureSize : Nat → Nat` used ONLY inside a theorem about a live
+        runtime-reachable public function → PASS. -/
 private def runDeadProofIslandAndExportRootE2E (ops : HarnessOps) (bin scratch : System.FilePath)
     (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
   let buildAndCheck (dirName label : String) (files : List (String × String)) :
@@ -6645,6 +6647,37 @@ private def runDeadProofIslandAndExportRootE2E (ops : HarnessOps) (bin scratch :
       hasSub v.raw "SurfMode.emit" && hasSub v.raw "surface table"
     if !okC then
       return .error s!"(c) test-only parallel surface was not rejected as expected\n{v.raw}"
+  let resD ← buildAndCheck "proof-helper-anchor-pos" "proof helper anchor positive" [
+    ("lakefile.toml", mkExeOnlyLake "anchorapp" "AnchorCore" "anchor_app" "anchor_tests"),
+    ("docs/invariants.md",
+      "# Invariants\n\n" ++
+      "- **INV-ANCHOR-01** (`machine-clause`, rung: `Proof`): anchored proof helper.\n"),
+    ("AnchorCore.lean",
+      "namespace AnchorCore\n\n" ++
+      "def liveStep (n : Nat) : Nat := n + 1\n\n" ++
+      "private def measureSize : Nat → Nat\n" ++
+      "  | 0 => 0\n" ++
+      "  | k + 1 => measureSize k + 1\n\n" ++
+      "private theorem measureSize_id (n : Nat) : measureSize n = n := by\n" ++
+      "  induction n with\n" ++
+      "  | zero => rfl\n" ++
+      "  | succ k ih => simp [measureSize, ih]\n\n" ++
+      "/-- Enforces: INV-ANCHOR-01 -/\n" ++
+      "theorem liveStep_ok (n : Nat) : liveStep n = n + 1 := by\n" ++
+      "  calc\n" ++
+      "    liveStep n = measureSize (liveStep n) := (measureSize_id (liveStep n)).symm\n" ++
+      "    _ = measureSize n + 1 := rfl\n" ++
+      "    _ = n + 1 := congrArg (· + 1) (measureSize_id n)\n\n" ++
+      "end AnchorCore\n"),
+    ("Main.lean",
+      "import AnchorCore\n\ndef main : IO UInt32 := do\n" ++
+      "  let _ := AnchorCore.liveStep 1\n  pure 0\n"),
+    ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")]
+  match resD with
+  | .error e => return .error s!"(d) anchored proof helper: {e}"
+  | .ok v =>
+    if let .error m := expectClean v then
+      return .error s!"(d) anchored proof helper expected clean: {m}"
   return .ok ()
 
 /-- E2E check for per-module Merkle local kernel-replay caching (`local-replay-cache`). -/
