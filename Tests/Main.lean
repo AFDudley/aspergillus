@@ -34,6 +34,11 @@ import AspergillusV2Shell.TemperCacheOps
 import AspergillusV2Shell.CertificateOps
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.TestHarness
+import Tests.E2eSupport
+import Tests.TemperSopE2E
+import Tests.TemperCodecE2E
+import Tests.TemperTvE2E
+import Tests.DoctrineE2E
 
 /-!
   Real-surface end-to-end test suite for `aspergillus` v2 (`Tests.Main`).
@@ -6280,8 +6285,9 @@ private def runCounterexampleGenContracts (scratch : System.FilePath) : IO (Exce
       envOnlyCount := envOnlyCount + 1
       if !p.edits.isEmpty then
         return .error s!"environmentOnly counterexample plan for {p.tag.code} must have empty edits"
-  if binaryCount != 36 || envOnlyCount != 2 then
-    return .error s!"expected 36 binary and 2 environmentOnly plans, got {binaryCount} binary and {envOnlyCount} environmentOnly"
+  if binaryCount + envOnlyCount != ViolationTag.all.length || envOnlyCount != 2 then
+    return .error (s!"expected {ViolationTag.all.length - 2} binary and 2 environmentOnly plans, " ++
+      s!"got {binaryCount} binary and {envOnlyCount} environmentOnly")
   -- Fail-closed check: appending or prepending to a missing target file must return `.error`.
   match plans with
   | [] => return .error "expected non-empty plans"
@@ -6984,7 +6990,15 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
       runCounterexampleGenContracts scratch)]
   let maxWorkers ← resolveMaxWorkers
-  let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
+  let e2eCtx : Tests.E2eSupport.E2eCtx := {
+    ops, bin, template, scratch, searchPathMutex, lakeEnv
+  }
+  let modularJobs :=
+    Tests.TemperSopE2E.jobs e2eCtx ++
+    Tests.TemperCodecE2E.jobs e2eCtx ++
+    Tests.TemperTvE2E.jobs e2eCtx ++
+    Tests.DoctrineE2E.jobs e2eCtx
+  let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs ++ modularJobs
   let selectedJobs :=
     match filter? with
     | none => allJobs

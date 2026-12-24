@@ -34,16 +34,20 @@ def planBeqSop (env : Environment) (m : String) (src : SourceBytes) (cst : Nat) 
     let lf := ne (sopLeafName t)
     let ty := sn p t
     let k := ds.length
-    let ls := "; ".intercalate <| (List.range (k - 1)).map fun i => s!"let f{i+1}:=f{i}∘.inr"
+    let ls := "\n  ".intercalate <|
+      (List.range (k - 1)).map fun i => s!"let f{i+1} := f{i} ∘ .inr"
     let xss := ic <| ds.map fun d => s!"[{ic (d.fields.reverse.map (sn p ·.fieldTypeName.raw))}]"
-    let toA := sp <| ds.zipIdx.map fun (d, i) => let w b := if i+1==k then b else s!"(.inl {b})";
-      let vs := (List.range d.fields.length).map (s!"v{·}"); if vs.isEmpty then s!"(f{i} " ++ w "()"
-      ++ ")" else s!"(fun {sp vs}=>f{i} " ++ w ((vs.drop 1).foldl (s!"({·},{·})") "v0") ++ ")"
+    let toA := sp <| ds.zipIdx.map fun (d, i) =>
+      let w b := if i + 1 == k then b else s!"(.inl {b})"
+      let vs := (List.range d.fields.length).map (s!"v{·}")
+      if vs.isEmpty then s!"(f{i} " ++ w "()" ++ ")"
+      else s!"(fun {sp vs} => f{i} " ++ w ((vs.drop 1).foldl (s!"({·},{·})") "v0") ++ ")"
     let ofA := match (ds.map fun d => match sopLeafName d.ctorName.raw, d.fields.length with
       | l, 0 => s!"(fun _=>.{l})" | l, n+1 => rep n "(Function.uncurry " ++ s!".{l}" ++ rep n ")"
       ).reverse with | [] => "PEmpty.elim" | b::bs => bs.foldl (fun a x => s!"Sum.elim {x}<|{a}") b
-    let iso := ne (s!"private def {refinedIsoSymbol lf}:SopEquiv {ty} (SopNS [{xss}]):=" ++
-      s!"⟨fun f0 x=>{ls};{ty}.casesOn x {toA},{ofA},fun x=>by cases x<;>exact ⟨rfl,fun _=>rfl⟩⟩")
+    let iso := ne (s!"private def {refinedIsoSymbol lf} : SopEquiv {ty} (SopNS [{xss}]) :=\n" ++
+      s!"  ⟨fun f0 x =>\n  {ls}\n  {ty}.casesOn x {toA},\n  {ofA},\n" ++
+      "  fun x => by cases x <;> exact ⟨rfl, fun _ => rfl⟩⟩")
     let mkCand (nm : Name) (span : ByteSpan) (ih : IsoHeaderSlot) (form : RefinedEditForm) :=
       (SopRewriteEdit.ofForm (ne nm.toString) span .beqSop ih form).toOption.map
         (⟨·, ne ns.toString, [], c.typeName, c.indexStatus⟩)

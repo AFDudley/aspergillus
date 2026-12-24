@@ -13,6 +13,7 @@ warningAsError = true
 [exophial]
 inspectionLib = "AspergillusV2"
 shellLib = "AspergillusV2Shell"
+testLib = "Tests"
 testHarnessModule = "AspergillusV2Shell.TestHarness"
 canonicalCounterexampleDecl = "counterexample"
 
@@ -21,6 +22,10 @@ name = "AspergillusV2"
 
 [[lean_lib]]
 name = "AspergillusV2Shell"
+
+[[lean_lib]]
+name = "Tests"
+roots = ["Tests.E2eSupport", "Tests.TemperSopE2E", "Tests.TemperCodecE2E", "Tests.TemperTvE2E", "Tests.DoctrineE2E"]
 
 [[lean_exe]]
 name = "aspergillus"
