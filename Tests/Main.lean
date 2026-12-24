@@ -6159,6 +6159,71 @@ private def runTemperTvTrapE2E (ops : HarnessOps) (bin template scratch : System
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+open Lean AspergillusV2.KernelEnv AspergillusV2.Dedupe AspergillusV2Shell.TemperOps in
+private def runTemperGenericSopBeqE2E (ops : HarnessOps) (bin tmpl scratch : System.FilePath)
+    (mtx : Std.Mutex Unit) (lEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let (dir, f) := (scratch / s!"sop-beq-{← IO.monoNanosNow}", "FixtureDomain/BeqSop.lean")
+  let m := `FixtureDomain.BeqSop
+  let mkS (ty p : String) (ars : List Nat) :=
+    let g (k : Nat) (h : Nat → String) := String.join ((List.range k).map h)
+    let ds := "\n".intercalate <| ars.zipIdx.map fun (k, i) => s!"| {p}{i}{g k (s!" (a{·}:Atom)")}"
+    let arms := "\n".intercalate <| ars.zipIdx.flatMap fun (a, i) => ars.zipIdx.map fun (b, j) =>
+      if i != j then s!"  | .{p}{i}{g a fun _ => " _"}, .{p}{j}{g b fun _ => " _"} => false"
+      else let e := " && ".intercalate ((List.range a).map fun k => s!"x{k} == y{k}")
+        s!"  | .{p}{i}{g a (s!" x{·}")}, .{p}{j}{g b (s!" y{·}")} => {if a==0 then "true" else e}"
+    s!"inductive {ty}\n{ds}\ninstance : BEq {ty} where\n  beq\n{arms}\n" ++
+      s!"theorem {ty}.eq_of_beq \{a b : {ty}} (h : (a == b) = true) : a = b := by\n" ++
+      "  cases a <;> cases b <;> simp_all [BEq.beq]\n"
+  let trapBeq := "instance : BEq Trap where\n  beq\n  | .t0, .t0 => true\n" ++
+    "  | .t1 _, .t1 _ => true\n  | .t0, .t1 _ => false\n  | .t1 _, .t0 => false"
+  let idxDecl := "inductive IdxTag : Atom → Type\n  | z : IdxTag .a"
+  let hasWild (s : String) := ((s.splitOn "|").drop 1).any fun a => match a.splitOn "=>" with
+    | p :: _ :: _ => (p.splitOn ",").all (·.trimAscii.toString ∈ ["_", "(_)"]) | _ => false
+  let measure := do
+    let .ok sb := SourceBytes.parse (← IO.FS.readBinFile (dir / f)) | throw (.userError "src")
+    mtx.atomically do
+      let sp : SearchPath := [dir / ".lake/build/lib/lean", (← findSysroot) / "lib/lean"]
+      let .ok env ← preloadEnvWithParsers sp #[{ module := m }] | throw (.userError "env")
+      let .ok (_, cs) ← parseCommandsWithSpans env f sb | throw (.userError "bad CST")
+      let some md := env.getModuleIdx? m >>= (env.header.moduleData[·]?) | throw (.userError "m")
+      let (dag, mp) := (md.constNames.zip md.constants).foldl (init := (0, {}))
+        fun (a, (hm : Std.HashMap Name ConstantInfo)) (n, c) =>
+          let aux := isAuxRecursor env n || isNoConfusion env n || env.isProjectionFn n
+          (a + if aux then 0 else (c.value?.toList.map exprDagNodeCount).sum, hm.insert n c)
+      pure (cs.foldl (· + AspergillusV2.Temper.Hoist.countCstNodes ·.stx) 0, dag, sb.size, mp)
+  try
+    freshCopy tmpl dir
+    applyEdit dir (.write f (s!"namespace {m}\ninductive Atom | a | b deriving DecidableEq\n" ++
+      s!"{idxDecl}\ninductive Trap | t0 | t1 (x:Atom)\n{trapBeq}\n" ++ mkS "MsgA" "a" [0,1,2,3,1,2]
+      ++ mkS "MsgB" "b" [0,2,1,2,3,0] ++ mkS "MsgC" "c" [1,0,2,1,0,3] ++ s!"end {m}\n"))
+    applyEdit dir (.prepend domainFile "import FixtureDomain.BeqSop\n")
+    mustSucceed "beq-sop build0" (← runIn ops dir "lake" #["build"] lEnv)
+    let (bCst, bDag, bBytes, _) ← measure
+    let r1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lEnv
+    let idxD := s!"generic-sop-indexed: '{f}': refused indexed family '{m}.IdxTag'"
+    if r1.exitCode != 0 || !(Json.parse r1.stdout.trimAscii.toString).toOption.any (fun j =>
+        (j.getObjVal? "ok").toOption == some (.bool true) &&
+        (j.getObjVal? "certVerdict").toOption == some (.str "unchangedExact") &&
+        (j.getObjValAs? (Array String) "diagnostics").toOption.any (·.contains idxD)) then
+      return .error (failureText "run1" r1)
+    let after ← IO.FS.readFile (dir / f)
+    if hasWild after || hasSub after "simp_all [BEq.beq]" || !["SopNP", "SopNS", "SopEquiv",
+        trapBeq, idxDecl].all (hasSub after) then return .error s!"bad rewrite:\n{after}"
+    mustSucceed "beq-sop build1" (← runIn ops dir "lake" #["build"] lEnv)
+    if let .error e := (← runCheck ops bin dir lEnv).bind expectClean then return .error e
+    let (aCst, aDag, aBytes, pm) ← measure
+    if aCst ≥ bCst || aDag ≥ bDag || aBytes ≥ bBytes then return .error s!"no shrink {bCst}->{aCst}"
+    let reach n := (collectReachable pm (fun _ c => (c.type :: c.value?.toList).flatMap
+      (·.getUsedConstants.toList)) [n]).toList.map (lastNameComponent ∘ userName)
+    let reqs := ["MsgA", "MsgB", "MsgC"].flatMap fun t =>
+      [m ++ .mkStr1 s!"instBEq{t}", m ++ .mkStr2 t "eq_of_beq"]
+    if !reqs.all (fun d => ["SopNP", "SopNS", "SopEquiv"].all (reach d).contains) ||
+        (reach (m ++ `instBEqTrap)).contains "SopEquiv" then return .error "SOP reachability failed"
+    mustSucceed "beq-sop run2" (← ops.runCmd bin #["--json", "temper", dir.toString] "." lEnv)
+    return if (← IO.FS.readFile (dir / f)) == after then .ok () else .error "Run 2 not identical"
+  catch e => return .error s!"{e}"
+  finally let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runCounterexampleGenContracts (scratch : System.FilePath) : IO (Except String Unit) := do
   let plans := generateAllCounterexamplePlans fixtureSnapshot
   if plans.length != ViolationTag.all.length then
@@ -6585,6 +6650,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperGenericSopSemanticTrapsE2E ops bin template scratch lakeEnv),
     ("temper-tv-trap / Family 1 translation-validation trap (custom Hashable/Ord)",
       runTemperTvTrapE2E ops bin template scratch lakeEnv),
+    ("temper-generic-sop-beq / n-ary SopNP/SopNS/SopEquiv BEq/eq_of_beq factoring E2E",
+      runTemperGenericSopBeqE2E ops bin template scratch searchPathMutex lakeEnv),
     ("dead-proof-island / @[export] FFI root, dead proof island, and Tests.*-only surface",
       runDeadProofIslandAndExportRootE2E ops bin scratch lakeEnv),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
