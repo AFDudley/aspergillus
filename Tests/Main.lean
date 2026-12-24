@@ -6647,6 +6647,60 @@ private def runDeadProofIslandAndExportRootE2E (ops : HarnessOps) (bin scratch :
       return .error s!"(c) test-only parallel surface was not rejected as expected\n{v.raw}"
   return .ok ()
 
+/-- E2E check for per-module Merkle local kernel-replay caching (`local-replay-cache`). -/
+private def runLocalReplayCacheE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let (dir, stateHome) := (scratch / s!"local-replay-{nonce}", scratch / s!"replay-state-{nonce}")
+  let cacheDir := stateHome / "aspergillus" / "local-replay-cache"
+  let env := lakeEnv ++ #[("XDG_STATE_HOME", some stateHome.toString)]
+  let readStamps : IO (List String) := do
+    if !(← cacheDir.pathExists) then return []
+    let entries ← cacheDir.readDir
+    return (entries.toList.map (·.fileName) |>.filter (·.endsWith ".ok")).mergeSort (· ≤ ·)
+  try
+    IO.FS.createDirAll dir; IO.FS.createDirAll stateHome
+    let tc ← IO.FS.readFile (template / "lean-toolchain")
+    let toml := mkStrictLakefile "cachepkg" ["BaseMod", "leaf_app", "cache_tests"] "cache_tests"
+      [] ["BaseMod"] [("leaf_app", "LeafMod"), ("cache_tests", "Tests.Main")]
+    let leafSrc (k : Nat) :=
+      s!"import BaseMod\ndef main : IO UInt32 := do\n  let _ := BaseMod.baseVal + {k}\n  pure 0\n"
+    for (p, c) in [
+        (".gitignore", ".lake/\n"), ("lean-toolchain", tc), (lakefile, toml),
+        ("BaseMod.lean", "namespace BaseMod\ndef baseVal : Nat := 1\nend BaseMod\n"),
+        ("LeafMod.lean", leafSrc 1), ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")] do
+      applyEdit dir (.write p c)
+    initGitRepo ops dir "local-replay-cache" "init"
+    mustSucceed "cold lake build" (← runIn ops dir "lake" #["build"] env)
+    -- 1. Cold check: exits 0 and writes >= 2 `.ok` stamps under `local-replay-cache`.
+    match ← runCheck ops bin dir env with
+    | .error e => return .error s!"cold check: {e}"
+    | .ok v => if let .error m := expectClean v then return .error s!"cold check: {m}"
+    let stamps1 ← readStamps
+    if stamps1.length < 2 then
+      return .error s!"cold check wrote {stamps1.length} .ok stamps (< 2) under {cacheDir}"
+    -- 2. Warm check: exits 0 and leaves stamp set unchanged.
+    match ← runCheck ops bin dir env with
+    | .error e => return .error s!"warm check: {e}"
+    | .ok v => if let .error m := expectClean v then return .error s!"warm check: {m}"
+    let stamps2 ← readStamps
+    if stamps2 != stamps1 then
+      return .error s!"warm check changed stamps: {stamps1} -> {stamps2}"
+    -- 3. Edit only LeafMod + rebuild + check: exits 0, keeps BaseMod stamp, adds 1 new stamp.
+    applyEdit dir (.write "LeafMod.lean" (leafSrc 2))
+    mustSucceed "leaf rebuild" (← runIn ops dir "lake" #["build"] env)
+    match ← runCheck ops bin dir env with
+    | .error e => return .error s!"leaf-edit check: {e}"
+    | .ok v => if let .error m := expectClean v then return .error s!"leaf-edit check: {m}"
+    let stamps3 ← readStamps
+    if !stamps1.all (stamps3.contains ·) || stamps3.length != stamps1.length + 1 then
+      return .error s!"leaf edit expected +1 stamp keeping originals: {stamps1} -> {stamps3}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+    let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -6683,7 +6737,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("monorepo-pinned-ext / --package, subtrees.tsv, pinned external lakefile.lean, --replay-external cache, temper --check, orphan/dirty/tamper refusals",
       runNestedMonorepoAndPinnedExtE2E ops bin template scratch lakeEnv),
     ("monorepo-guarded-subtree / guarded subtrees.tsv path dep skips TypeDoctrine, preserves sorryAx check, direct --package inspects locally",
-      runGuardedSubtreeDepE2E ops bin template scratch lakeEnv)]
+      runGuardedSubtreeDepE2E ops bin template scratch lakeEnv),
+    ("cache / local-replay-cache cold write, warm hit, and leaf-only edit +1",
+      runLocalReplayCacheE2E ops bin template scratch lakeEnv)]
   let searchPathMutex ← Std.Mutex.new ()
   let corpusJobs : List (String × IO (Except String Unit)) := [
     ("negative control / legitimate pure idiom corpus (incl. theorem-only, ground decide, budget comment/string notes) builds and checks clean",
