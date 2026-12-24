@@ -2643,10 +2643,16 @@ private def cliTour (ops : HarnessOps) (failures : IO.Ref (Array String)) (bin :
   let run (args : Array String) : IO CmdResult :=
     ops.runCmd bin args "." #[]
   let help ← run #["--help"]
-  report failures "aspergillus --help: exit 0, mentions check, temper, --check, --module, --package, --replay-external, and --json"
+  let helpLabel :=
+    "aspergillus --help: exit 0, mentions check, temper, budget, --check, --module, " ++
+    "--package, --replay-external, --base-dir, --target-dir, --cap, and --json"
+  report failures helpLabel
     (if help.exitCode == 0 && hasSub help.stdout "check" && hasSub help.stdout "temper" &&
-        hasSub help.stdout "--check" && hasSub help.stdout "--module" && hasSub help.stdout "--package" &&
-        hasSub help.stdout "--replay-external" && hasSub help.stdout "--json" then .ok ()
+        hasSub help.stdout "budget" && hasSub help.stdout "--check" &&
+        hasSub help.stdout "--module" && hasSub help.stdout "--package" &&
+        hasSub help.stdout "--replay-external" && hasSub help.stdout "--base-dir" &&
+        hasSub help.stdout "--target-dir" && hasSub help.stdout "--cap" &&
+        hasSub help.stdout "--json" then .ok ()
      else .error (failureText "help" help))
   let badPkg ← run #["check", "--package", "../escape"]
   report failures "aspergillus check --package ../escape: exit 2"
@@ -6853,6 +6859,196 @@ private def runCompressedGolfSyntaxE2E (ops : HarnessOps) (bin template scratch 
       let _ ← (IO.FS.removeDirAll dir).toBaseIO
   return if errs.isEmpty then .ok () else .error ("\n".intercalate errs)
 
+/-- Real-binary E2E check for `aspergillus [--json] budget`:
+    (a) formatting, comments, docstring prose edits, and identifier renames cost 0 CST nodes,
+    (b) small edits inside a large `def` charge only the added CST nodes (multiset diff),
+    (c) > 2,300 added CST nodes (default cap) exits 1 with per-file breakdown,
+    (d) malformed Lean syntax fails closed with exit 1, and bad CLI flags exit 2. -/
+private def runCstBudgetCliE2E (ops : HarnessOps) (bin scratch : System.FilePath) :
+    IO (Except String Unit) := do
+  let root := scratch / "cst-budget-e2e"
+  let baseDir := root / "base"
+  let targetDir := root / "target"
+  let parseBudgetJson (label : String) (res : CmdResult) :
+      Except String (Bool × Nat × Nat × List (String × Nat) × String) := do
+    let j ← match Json.parse res.stdout.trimAscii.toString with
+      | .ok v => pure v
+      | .error e => throw s!"{label}: invalid JSON ({e})\n{failureText label res}"
+    let ok ← match j.getObjValAs? Bool "ok" with
+      | .ok b => pure b
+      | .error e => throw s!"{label}: missing 'ok' ({e})\n{res.stdout}"
+    let cmd ← match j.getObjValAs? String "command" with
+      | .ok s => pure s
+      | .error e => throw s!"{label}: missing 'command' ({e})\n{res.stdout}"
+    if cmd != "budget" then
+      throw s!"{label}: expected command='budget', got '{cmd}'"
+    let total ← match j.getObjValAs? Nat "totalAddedCstNodes" with
+      | .ok n => pure n
+      | .error e => throw s!"{label}: missing 'totalAddedCstNodes' ({e})\n{res.stdout}"
+    let cap ← match j.getObjValAs? Nat "cap" with
+      | .ok n => pure n
+      | .error e => throw s!"{label}: missing 'cap' ({e})\n{res.stdout}"
+    let filesJson ← match j.getObjVal? "files" with
+      | .ok (.arr arr) => pure arr
+      | _ => throw s!"{label}: missing 'files' array\n{res.stdout}"
+    let files ← filesJson.toList.mapM fun item => do
+      let p ← match item.getObjValAs? String "path" with
+        | .ok s => pure s
+        | .error e => throw s!"{label}: file entry missing 'path' ({e})"
+      let n ← match item.getObjValAs? Nat "addedCstNodes" with
+        | .ok k => pure k
+        | .error e => throw s!"{label}: file entry missing 'addedCstNodes' ({e})"
+      pure (p, n)
+    let errMsg := match j.getObjValAs? String "error" with | .ok s => s | .error _ => ""
+    pure (ok, total, cap, files, errMsg)
+  try
+    IO.FS.createDirAll (baseDir / "Pkg")
+    IO.FS.createDirAll (targetDir / "Pkg")
+    -- (a) Formatting, comments, docstring prose edits, and identifier renames cost 0 CST nodes.
+    let baseFormattingSrc :=
+      "import Init\n\n" ++
+      "/-! Old module overview text. -/\n\n" ++
+      "/-- Old docstring prose. -/\n" ++
+      "def f (x y : Nat) : Nat :=\n" ++
+      "  let a := x + y\n" ++
+      "  a + 1\n"
+    let headFormattingSrc :=
+      "import Init\n\n" ++
+      "/-! Expanded, deeply detailed module overview prose across\n" ++
+      "    multiple lines explaining every design invariant. -/\n\n" ++
+      "-- Leading line comment\n" ++
+      "/- Nested /- block -/ comment -/\n" ++
+      "/-- Completely rewritten multi-line docstring explaining\n" ++
+      "    every parameter in full sentences. -/\n" ++
+      "def descriptiveComputationName\n" ++
+      "    (firstInputValue secondInputValue : Nat) : Nat :=\n" ++
+      "  -- Inline comment explaining intermediate sum\n" ++
+      "  let intermediateSum :=\n" ++
+      "    firstInputValue\n" ++
+      "      + secondInputValue\n" ++
+      "  intermediateSum + 1\n"
+    IO.FS.writeFile (baseDir / "Pkg" / "Format.lean") baseFormattingSrc
+    IO.FS.writeFile (targetDir / "Pkg" / "Format.lean") headFormattingSrc
+    let resA ← ops.runCmd bin #[
+      "--json", "budget", "--base-dir", baseDir.toString, "--target-dir", targetDir.toString,
+      "--cap", "0"] "." #[]
+    if resA.exitCode != 0 then
+      return .error (failureText "budget case (a) formatting/comment/rename exited non-zero" resA)
+    match parseBudgetJson "budget case (a)" resA with
+    | .error e => return .error e
+    | .ok (ok, total, cap, files, _) =>
+      if !ok || total != 0 || cap != 0 || !files.isEmpty then
+        return .error s!"case (a): expected ok=true, total=0, cap=0, files=[], got {resA.stdout}"
+
+    -- (b) Small 2-line edit inside a large ~120-line `def` charges only the small added delta.
+    let largeSteps := String.intercalate "\n" <|
+      (List.range 110).map fun i => s!"  let s{i} := acc + {i + 1}\n  let acc := s{i}"
+    let largeBase :=
+      "import Init\n\n" ++
+      "def bigPipeline (n : Nat) : Nat :=\n" ++
+      "  let acc := n\n" ++
+      largeSteps ++ "\n" ++
+      "  acc\n"
+    let largeTarget :=
+      "import Init\n\n" ++
+      "def bigPipeline (n : Nat) : Nat :=\n" ++
+      "  let acc := n\n" ++
+      largeSteps ++ "\n" ++
+      "  let extra := acc + 42\n" ++
+      "  extra + 1\n"
+    IO.FS.writeFile (baseDir / "Pkg" / "Large.lean") largeBase
+    IO.FS.writeFile (targetDir / "Pkg" / "Large.lean") largeTarget
+    let resB ← ops.runCmd bin #[
+      "--json", "budget", "--base-dir", baseDir.toString,
+      "--target-dir", targetDir.toString] "." #[]
+    if resB.exitCode != 0 then
+      return .error (failureText "budget case (b) small edit in large def exited non-zero" resB)
+    match parseBudgetJson "budget case (b)" resB with
+    | .error e => return .error e
+    | .ok (ok, total, cap, files, _) =>
+      if !ok || cap != 2300 || total == 0 || total ≥ 120 then
+        return .error (
+          s!"case (b): expected 0 < total < 120 with cap=2300, got total={total} cap={cap}\n" ++
+          resB.stdout)
+      if files != [("Pkg/Large.lean", total)] then
+        return .error s!"case (b): expected files=[(\"Pkg/Large.lean\", {total})], got {repr files}"
+    let resBText ← ops.runCmd bin #[
+      "budget", "--base-dir", baseDir.toString, "--target-dir", targetDir.toString] "." #[]
+    if resBText.exitCode != 0 || !hasSub resBText.stdout "/ 2300" ||
+        !hasSub resBText.stdout "Pkg/Large.lean:" then
+      let msg := "budget case (b) text output missing used/cap or file breakdown"
+      return .error (failureText msg resBText)
+
+    -- (c) Adding > 2,300 CST nodes (default cap) exits 1 with per-file breakdown.
+    let bigAddition :=
+      "import Init\n\n" ++
+      String.intercalate "\n" ((List.range 160).map fun i =>
+        s!"def generatedFn{i} (x y : Nat) : Nat :=\n" ++
+        s!"  let a := x + {i}\n" ++
+        s!"  let b := y + a\n" ++
+        s!"  a + b + {i}\n")
+    IO.FS.writeFile (targetDir / "Pkg" / "OverCap.lean") bigAddition
+    let resC ← ops.runCmd bin #[
+      "--json", "budget", "--base-dir", baseDir.toString,
+      "--target-dir", targetDir.toString] "." #[]
+    if resC.exitCode != 1 then
+      return .error (failureText "budget case (c) >2300 nodes did not exit 1" resC)
+    match parseBudgetJson "budget case (c)" resC with
+    | .error e => return .error e
+    | .ok (ok, total, cap, files, errMsg) =>
+      if ok || cap != 2300 || total ≤ 2300 then
+        return .error s!"case (c): expected ok=false, cap=2300, total>2300, got {resC.stdout}"
+      if !(files.any fun (p, n) => p == "Pkg/OverCap.lean" && n > 2300) then
+        return .error s!"case (c): missing Pkg/OverCap.lean breakdown in {repr files}"
+      if errMsg.isEmpty then
+        return .error s!"case (c): expected non-empty error description\n{resC.stdout}"
+
+    -- (d) Malformed Lean syntax fails closed with exit 1.
+    let badTargetDir := root / "bad-target"
+    IO.FS.createDirAll (badTargetDir / "Pkg")
+    IO.FS.writeFile (badTargetDir / "Pkg" / "Broken.lean") "def broken (x : Nat := \n"
+    let resD ← ops.runCmd bin #[
+      "--json", "budget", "--base-dir", baseDir.toString,
+      "--target-dir", badTargetDir.toString] "." #[]
+    if resD.exitCode != 1 then
+      return .error (failureText "budget case (d) malformed Lean file did not exit 1" resD)
+    match Json.parse resD.stdout.trimAscii.toString with
+    | .error e => return .error s!"case (d): invalid JSON ({e})\n{resD.stdout}"
+    | .ok j =>
+      match j.getObjValAs? Bool "ok" with
+      | .ok false => pure ()
+      | _ => return .error s!"case (d): expected ok=false\n{resD.stdout}"
+
+    -- (e) Symlinked `.lean` file in targetDir fails closed with exit 1.
+    let symTargetDir := root / "sym-target"
+    IO.FS.createDirAll (symTargetDir / "Pkg")
+    let _ ← ops.runCmd "ln" #["-s", (targetDir / "Pkg" / "OverCap.lean").toString,
+      (symTargetDir / "Pkg" / "Linked.lean").toString] "." #[]
+    let resSym ← ops.runCmd bin #[
+      "--json", "budget", "--base-dir", baseDir.toString,
+      "--target-dir", symTargetDir.toString] "." #[]
+    if resSym.exitCode != 1 then
+      return .error (failureText "budget case (e) symlinked file did not exit 1" resSym)
+
+    -- (f) CLI parse refusals (missing flag, invalid cap, duplicate cap) exit 2.
+    let resMissingTarget ← ops.runCmd bin #["budget", "--base-dir", baseDir.toString] "." #[]
+    if resMissingTarget.exitCode != 2 then
+      return .error (failureText "budget missing --target-dir did not exit 2" resMissingTarget)
+    let resBadCap ← ops.runCmd bin #[
+      "budget", "--base-dir", baseDir.toString, "--target-dir", targetDir.toString,
+      "--cap", "notanumber"] "." #[]
+    if resBadCap.exitCode != 2 then
+      return .error (failureText "budget invalid --cap did not exit 2" resBadCap)
+    let resDupCap ← ops.runCmd bin #[
+      "budget", "--base-dir", baseDir.toString, "--target-dir", targetDir.toString,
+      "--cap", "10", "--cap", "20"] "." #[]
+    if resDupCap.exitCode != 2 then
+      return .error (failureText "budget duplicate --cap did not exit 2" resDupCap)
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll root).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) (filter? : Option String := none) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -6987,6 +7183,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runDeadProofIslandAndExportRootE2E ops bin scratch lakeEnv),
     ("compressed-golf-syntax / same-line semicolon let and literal-tuple let refused",
       runCompressedGolfSyntaxE2E ops bin template scratch lakeEnv),
+    ("cst-budget-cli / budget 0-cost format/rename, multiset diff, >2300 cap exit 1, fail-closed",
+      runCstBudgetCliE2E ops bin scratch),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
       runCounterexampleGenContracts scratch)]
   let maxWorkers ← resolveMaxWorkers

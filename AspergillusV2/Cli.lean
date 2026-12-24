@@ -1,5 +1,7 @@
 import AspergillusV2.Types.NonEmpty
 import AspergillusV2.Types.Values
+import AspergillusV2.Types.Values.Count
+import AspergillusV2.CstBudget
 import AspergillusV2.WorkspaceLayout
 
 /-!
@@ -16,6 +18,7 @@ namespace AspergillusV2.Cli
 
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
+open AspergillusV2.CstBudget
 open AspergillusV2.WorkspaceLayout
 
 /-- Closed output rendering mode. -/
@@ -28,6 +31,7 @@ inductive OutputMode where
 inductive CliSubcommand where
   | check
   | temper
+  | budget
   deriving Repr, BEq, DecidableEq
 
 /-- Backward-compatible alias for `CliSubcommand`. -/
@@ -52,6 +56,13 @@ inductive TemperFlag where
   | check
   | module
   | noRebuild
+  deriving Repr, BEq, DecidableEq
+
+/-- Closed subcommand flags accepted by `budget`. -/
+inductive BudgetFlag where
+  | baseDir
+  | targetDir
+  | cap
   deriving Repr, BEq, DecidableEq
 
 /-- Closed execution mode for `temper`. -/
@@ -87,10 +98,12 @@ namespace CliSubcommand
 def token : CliSubcommand → String
   | .check  => "check"
   | .temper => "temper"
+  | .budget => "budget"
 
 def summary : CliSubcommand → String
   | .check  => "Run TypeDoctrine over a repository (default: current directory)"
   | .temper => "Audit or deterministically temper a repository (use --check for read-only audit)"
+  | .budget => "Measure added Lean CST nodes between --base-dir and --target-dir against a cap"
 
 end CliSubcommand
 
@@ -136,7 +149,21 @@ def description : TemperFlag → String
 
 end TemperFlag
 
-def allSubcommands : List CliSubcommand := [.check, .temper]
+namespace BudgetFlag
+
+def token : BudgetFlag → String
+  | .baseDir   => "--base-dir"
+  | .targetDir => "--target-dir"
+  | .cap       => "--cap"
+
+def description : BudgetFlag → String
+  | .baseDir   => "Base directory containing baseline .lean files (required)"
+  | .targetDir => "Target directory containing modified .lean files (required)"
+  | .cap       => s!"Maximum added CST nodes allowed (default: {defaultMaxAddedCstNodes})"
+
+end BudgetFlag
+
+def allSubcommands : List CliSubcommand := [.check, .temper, .budget]
 
 @[simp] theorem mem_allSubcommands (c : CliSubcommand) : c ∈ allSubcommands := by
   cases c <;> simp [allSubcommands]
@@ -163,6 +190,13 @@ def allTemperFlags : List TemperFlag := [.check, .module, .noRebuild]
   cases f <;> simp [allTemperFlags]
 
 theorem allTemperFlags_nodup : allTemperFlags.Nodup := by decide
+
+def allBudgetFlags : List BudgetFlag := [.baseDir, .targetDir, .cap]
+
+@[simp] theorem mem_allBudgetFlags (f : BudgetFlag) : f ∈ allBudgetFlags := by
+  cases f <;> simp [allBudgetFlags]
+
+theorem allBudgetFlags_nodup : allBudgetFlags.Nodup := by decide
 
 /-- Every token that may begin an invocation, derived from the two closed tables. -/
 def allKnownLeadingTokens : List String :=
@@ -194,8 +228,12 @@ theorem lookupToken_eq_none {α : Type} {tokenOf : α → String} {table : List 
     lookupToken TemperFlag.token allTemperFlags f.token = some f := by
   cases f <;> decide
 
+@[simp] theorem lookupToken_budgetFlag (f : BudgetFlag) :
+    lookupToken BudgetFlag.token allBudgetFlags f.token = some f := by
+  cases f <;> decide
+
 /-- `--help` text, derived directly from `allSubcommands`, `allGlobalFlags`, `allCheckFlags`,
-    and `allTemperFlags`. -/
+    `allTemperFlags`, and `allBudgetFlags`. -/
 def helpText : String :=
   String.intercalate "\n" (
     [ "aspergillus v2 — pure Lean 4.35.0 doctrine checker & deterministic temperer"
@@ -203,6 +241,9 @@ def helpText : String :=
     , "Usage:"
     , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.check.token} [{CheckFlag.package.token} SUBDIR] [{CheckFlag.replayExternal.token}] [REPO_PATH]"
     , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.temper.token} [{TemperFlag.check.token}] [{TemperFlag.module.token} MODULE] [{TemperFlag.noRebuild.token}] [{CheckFlag.package.token} SUBDIR] [REPO_PATH]"
+    , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.budget.token} " ++
+      s!"{BudgetFlag.baseDir.token} DIR {BudgetFlag.targetDir.token} DIR " ++
+      s!"[{BudgetFlag.cap.token} N]"
     , s!"  aspergillus {GlobalFlag.helpLong.token}"
     , ""
     , "Commands:" ]
@@ -212,7 +253,9 @@ def helpText : String :=
     ++ ["", "Check flags:"]
     ++ allCheckFlags.map (fun f => s!"  {f.token}  {f.description}")
     ++ ["", "Temper flags:"]
-    ++ allTemperFlags.map (fun f => s!"  {f.token}  {f.description}"))
+    ++ allTemperFlags.map (fun f => s!"  {f.token}  {f.description}")
+    ++ ["", "Budget flags:"]
+    ++ allBudgetFlags.map (fun f => s!"  {f.token}  {f.description}"))
 
 /-- One raw command-line argument; the empty argument is a closed case, not a raw `String`. -/
 inductive CliArg where
@@ -257,6 +300,7 @@ inductive CliCommand where
   | check  (pkgScope : PackageScope) (replayExternal : ExternalReplayPolicy) (repo : RepoSelection)
   | temper (temperMode : TemperMode) (modSel : ModuleSelection) (rebuild : RebuildPolicy)
       (pkgScope : PackageScope) (repo : RepoSelection)
+  | budget (baseDir : NonEmptyText) (targetDir : NonEmptyText) (cap : FiniteCount)
   deriving Repr, BEq, DecidableEq
 
 structure CliInvocation where
@@ -272,6 +316,11 @@ inductive CliParseError where
   | missingModuleName
   | missingPackageSubDir
   | invalidPackageSubDir (detail : NonEmptyText)
+  | missingBaseDir
+  | missingTargetDir
+  | missingCapValue
+  | invalidCapValue (raw : NonEmptyText)
+  | duplicateFlag (flag : NonEmptyText)
   | emptyToken
   deriving Repr, BEq, DecidableEq
 
@@ -284,6 +333,12 @@ def render : CliParseError → String
   | .missingModuleName       => "flag '--module' requires a non-empty module name or comma-separated batch"
   | .missingPackageSubDir    => "flag '--package' requires a relative subdirectory path"
   | .invalidPackageSubDir d  => s!"invalid '--package' subdirectory: {d.raw}"
+  | .missingBaseDir          => "flag '--base-dir' requires a non-empty directory path"
+  | .missingTargetDir        => "flag '--target-dir' requires a non-empty directory path"
+  | .missingCapValue         => "flag '--cap' requires a non-negative integer value"
+  | .invalidCapValue raw     =>
+    s!"invalid '--cap' value '{raw.raw}' (expected uint64 non-negative integer)"
+  | .duplicateFlag flag      => s!"duplicate flag '{flag.raw}'"
   | .emptyToken              => "empty argument"
 
 end CliParseError
@@ -375,6 +430,63 @@ def parseTemperTail (mode : OutputMode) (tMode : TemperMode)
           | .ok p    => parseTemperTail mode tMode modSel rebuild pkgScope (.explicit p) rest
           | .error _ => .error .emptyRepoPath
 
+/-- Parse a `--cap` value strictly into a validated `FiniteCount`. -/
+def parseCapArg (raw : String) : Except CliParseError FiniteCount :=
+  if raw.isEmpty then .error .missingCapValue
+  else
+    match raw.toNat? with
+    | none => .error (refuseWith .invalidCapValue raw)
+    | some n =>
+      match FiniteCount.parse n with
+      | .ok c    => .ok c
+      | .error _ => .error (refuseWith .invalidCapValue raw)
+
+/-- Arguments after `budget`: required `--base-dir <DIR>` and `--target-dir <DIR>`, optional
+    `--cap <N>` (default `defaultMaxAddedCstNodes`), and `--json` anywhere; duplicate value
+    flags are refused fail-closed. -/
+def parseBudgetTail (mode : OutputMode) (baseDir? targetDir? : Option NonEmptyText)
+    (cap? : Option FiniteCount) : List String → Except CliParseError CliInvocation
+  | [] =>
+    match baseDir?, targetDir? with
+    | none, _       => .error .missingBaseDir
+    | some _, none  => .error .missingTargetDir
+    | some b, some t =>
+      let effCap := match cap? with | some c => c | none => defaultMaxAddedCstNodesCount
+      .ok ⟨mode, .budget b t effCap⟩
+  | a :: rest =>
+    if a = GlobalFlag.json.token then
+      parseBudgetTail .json baseDir? targetDir? cap? rest
+    else
+      match lookupToken BudgetFlag.token allBudgetFlags a with
+      | some .baseDir =>
+        if baseDir?.isSome then .error (.duplicateFlag (NonEmptyText.ofLiteral "--base-dir"))
+        else
+          match rest with
+          | []         => .error .missingBaseDir
+          | p :: rest' =>
+            match NonEmptyText.parse p with
+            | .ok ne   => parseBudgetTail mode (some ne) targetDir? cap? rest'
+            | .error _ => .error .missingBaseDir
+      | some .targetDir =>
+        if targetDir?.isSome then .error (.duplicateFlag (NonEmptyText.ofLiteral "--target-dir"))
+        else
+          match rest with
+          | []         => .error .missingTargetDir
+          | p :: rest' =>
+            match NonEmptyText.parse p with
+            | .ok ne   => parseBudgetTail mode baseDir? (some ne) cap? rest'
+            | .error _ => .error .missingTargetDir
+      | some .cap =>
+        if cap?.isSome then .error (.duplicateFlag (NonEmptyText.ofLiteral "--cap"))
+        else
+          match rest with
+          | []         => .error .missingCapValue
+          | v :: rest' =>
+            match parseCapArg v with
+            | .ok c    => parseBudgetTail mode baseDir? targetDir? (some c) rest'
+            | .error e => .error e
+      | none => .error (refuseWith .unknownToken a)
+
 /-- Dispatch on the leading token via the closed tables. -/
 def parseFrom (mode : OutputMode) : List String → Except CliParseError CliInvocation
   | []         => .ok ⟨mode, .help⟩
@@ -388,11 +500,13 @@ def parseFrom (mode : OutputMode) : List String → Except CliParseError CliInvo
       match lookupToken CliSubcommand.token allSubcommands tok with
       | some .check  => parseCheckTail mode .repoRoot .localOnly .currentDir rest
       | some .temper => parseTemperTail mode .apply .allModules .rebuildAndVerify .repoRoot .currentDir rest
+      | some .budget => parseBudgetTail mode none none none rest
       | none         => .error (refuseWith .unknownToken tok)
 
 /-- Total pure parser: `[]`, `-h`, `--help`, `help`,
     `[--json] check [--package SUBDIR] [--replay-external] [REPO_PATH]`,
-    `[--json] temper [--check] [--module MODULE] [--no-rebuild] [--package SUBDIR] [REPO_PATH]`.
+    `[--json] temper [--check] [--module MODULE] [--no-rebuild] [--package SUBDIR] [REPO_PATH]`,
+    `[--json] budget --base-dir DIR --target-dir DIR [--cap N]`.
     Enforces: INV-CONTRACT-01 -/
 def parseArgs (args : List String) : Except CliParseError CliInvocation :=
   parseFrom .text args

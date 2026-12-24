@@ -1,5 +1,6 @@
 import AspergillusV2.Cli
 import AspergillusV2.Certificate
+import AspergillusV2.CstBudget
 import AspergillusV2.KernelEnv
 import AspergillusV2.TypeDoctrine
 import AspergillusV2.Types.NonEmpty
@@ -23,6 +24,7 @@ namespace AspergillusV2.Machine.Slice0
 
 open AspergillusV2.Cli
 open AspergillusV2.Certificate
+open AspergillusV2.CstBudget
 open AspergillusV2.TypeDoctrine
 open AspergillusV2.Types
 open AspergillusV2.Types.Values
@@ -55,11 +57,12 @@ inductive EffectTag where
   | resolveRepoPath
   | runDoctrineCheck
   | runTemperCheck
+  | runCstBudget
   deriving Repr, DecidableEq
 
 namespace EffectTag
 
-def all : List EffectTag := [.resolveRepoPath, .runDoctrineCheck, .runTemperCheck]
+def all : List EffectTag := [.resolveRepoPath, .runDoctrineCheck, .runTemperCheck, .runCstBudget]
 
 @[simp] theorem mem_all (t : EffectTag) : t ∈ all := by
   cases t <;> simp [all]
@@ -73,6 +76,7 @@ inductive Effect where
   | resolveRepoPath  (selection : RepoSelection) (pkgScope : PackageScope) (replayExternal : ExternalReplayPolicy)
   | runDoctrineCheck (repo : TargetRepo)
   | runTemperCheck   (temperMode : TemperMode) (modSel : ModuleSelection) (rebuild : RebuildPolicy) (repo : TargetRepo)
+  | runCstBudget     (baseDir : NonEmptyText) (targetDir : NonEmptyText) (cap : FiniteCount)
   deriving Repr, BEq, DecidableEq
 
 namespace Effect
@@ -81,6 +85,7 @@ def tag : Effect → EffectTag
   | .resolveRepoPath _ _ _  => .resolveRepoPath
   | .runDoctrineCheck _     => .runDoctrineCheck
   | .runTemperCheck _ _ _ _ => .runTemperCheck
+  | .runCstBudget _ _ _     => .runCstBudget
 
 end Effect
 
@@ -359,7 +364,8 @@ def findDeadPrivateNamesInConsts (env : Lean.Environment)
           acc.insert u.toString
         | _ => acc
 
-/-- Closed terminal outcome; `checkViolations` and `temperFindings` are non-empty by construction. -/
+/-- Closed terminal outcome; `checkViolations`, `temperFindings`, and `budgetExceeded` are
+    non-empty by construction. -/
 inductive TerminalOutcome where
   | help
   | parseError      (err : CliParseError)
@@ -367,6 +373,8 @@ inductive TerminalOutcome where
   | checkViolations (items : NonEmpty ViolationKind)
   | temperClean     (summary : TemperSummary)
   | temperFindings  (summary : TemperSummary) (items : NonEmpty TemperFinding)
+  | budgetClean     (summary : CstBudgetWithin)
+  | budgetExceeded  (violation : CstBudgetViolation)
   | refused         (refusal : Refusal)
   deriving Repr
 
@@ -377,13 +385,16 @@ inductive OutcomeTag where
   | checkViolations
   | temperClean
   | temperFindings
+  | budgetClean
+  | budgetExceeded
   | refused
   deriving Repr, DecidableEq
 
 namespace OutcomeTag
 
 def all : List OutcomeTag :=
-  [.help, .parseError, .checkClean, .checkViolations, .temperClean, .temperFindings, .refused]
+  [.help, .parseError, .checkClean, .checkViolations, .temperClean, .temperFindings,
+   .budgetClean, .budgetExceeded, .refused]
 
 @[simp] theorem mem_all (t : OutcomeTag) : t ∈ all := by
   cases t <;> simp [all]
@@ -401,6 +412,8 @@ def tag : TerminalOutcome → OutcomeTag
   | .checkViolations _  => .checkViolations
   | .temperClean _      => .temperClean
   | .temperFindings _ _ => .temperFindings
+  | .budgetClean _      => .budgetClean
+  | .budgetExceeded _   => .budgetExceeded
   | .refused _          => .refused
 
 def exitCode : TerminalOutcome → ExitCode
@@ -410,6 +423,8 @@ def exitCode : TerminalOutcome → ExitCode
   | .checkViolations _  => .refusal
   | .temperClean _      => .ok
   | .temperFindings _ _ => .refusal
+  | .budgetClean _      => .ok
+  | .budgetExceeded _   => .refusal
   | .refused _          => .refusal
 
 end TerminalOutcome
@@ -419,6 +434,7 @@ inductive State where
   | awaitingRepoPath (mode : OutputMode) (action : PendingAction)
   | awaitingDoctrine (mode : OutputMode) (repo : TargetRepo)
   | awaitingTemper   (mode : OutputMode) (repo : TargetRepo)
+  | awaitingBudget   (mode : OutputMode)
   | done             (mode : OutputMode) (outcome : TerminalOutcome)
   deriving Repr
 
@@ -434,6 +450,9 @@ inductive Event where
   | temperClean        (summary : TemperSummary)
   | temperFindings     (summary : TemperSummary) (items : NonEmpty TemperFinding)
   | temperRefused      (refusal : Refusal)
+  | budgetWithin       (summary : CstBudgetWithin)
+  | budgetExceeded     (violation : CstBudgetViolation)
+  | budgetRefused      (refusal : Refusal)
   deriving Repr
 
 /-- Result of one transition: request one effect, or halt with a terminal outcome.
@@ -467,6 +486,7 @@ def rank : State → Nat
   | .awaitingRepoPath _ _ => 2
   | .awaitingDoctrine _ _ => 1
   | .awaitingTemper _ _   => 1
+  | .awaitingBudget _     => 1
   | .done _ _             => 0
 
 end State
@@ -476,7 +496,7 @@ def protocolFault : Refusal where
   reason := NonEmptyText.ofLiteral "machine received an event that is inadmissible in its current state"
   remedy := NonEmptyText.ofLiteral "report this as an aspergillus bug"
 
-/-- Route the parse result: refuse, show help, or request repository resolution. -/
+/-- Route the parse result: refuse, show help, or request repository/budget execution. -/
 def startFrom : Except CliParseError CliInvocation → StepResult
   | .error e                                  => .halt .text (.parseError e)
   | .ok ⟨mode, .help⟩                         => .halt mode .help
@@ -484,6 +504,8 @@ def startFrom : Except CliParseError CliInvocation → StepResult
     .emit (.awaitingRepoPath mode .check) (.resolveRepoPath sel pkgScope replay)
   | .ok ⟨mode, .temper tm ms rb pkgScope sel⟩ =>
     .emit (.awaitingRepoPath mode (.temper tm ms rb)) (.resolveRepoPath sel pkgScope .localOnly)
+  | .ok ⟨mode, .budget baseDir targetDir cap⟩ =>
+    .emit (.awaitingBudget mode) (.runCstBudget baseDir targetDir cap)
 
 /-- Total transition function (zero catch-all arms).
     Enforces: INV-CORE-01 -/
@@ -497,7 +519,10 @@ def step : State → Event → StepResult
   | .awaitingArgs, .doctrineRefused _
   | .awaitingArgs, .temperClean _
   | .awaitingArgs, .temperFindings _ _
-  | .awaitingArgs, .temperRefused _ =>
+  | .awaitingArgs, .temperRefused _
+  | .awaitingArgs, .budgetWithin _
+  | .awaitingArgs, .budgetExceeded _
+  | .awaitingArgs, .budgetRefused _ =>
     .halt .text (.refused protocolFault)
   | .awaitingRepoPath mode .check, .repoPathResolved repo =>
     .emit (.awaitingDoctrine mode repo) (.runDoctrineCheck repo)
@@ -511,7 +536,10 @@ def step : State → Event → StepResult
   | .awaitingRepoPath mode _, .doctrineRefused _
   | .awaitingRepoPath mode _, .temperClean _
   | .awaitingRepoPath mode _, .temperFindings _ _
-  | .awaitingRepoPath mode _, .temperRefused _ =>
+  | .awaitingRepoPath mode _, .temperRefused _
+  | .awaitingRepoPath mode _, .budgetWithin _
+  | .awaitingRepoPath mode _, .budgetExceeded _
+  | .awaitingRepoPath mode _, .budgetRefused _ =>
     .halt mode (.refused protocolFault)
   | .awaitingDoctrine mode _, .doctrineClean report =>
     .halt mode (.checkClean report)
@@ -524,7 +552,10 @@ def step : State → Event → StepResult
   | .awaitingDoctrine mode _, .repoPathRefused _
   | .awaitingDoctrine mode _, .temperClean _
   | .awaitingDoctrine mode _, .temperFindings _ _
-  | .awaitingDoctrine mode _, .temperRefused _ =>
+  | .awaitingDoctrine mode _, .temperRefused _
+  | .awaitingDoctrine mode _, .budgetWithin _
+  | .awaitingDoctrine mode _, .budgetExceeded _
+  | .awaitingDoctrine mode _, .budgetRefused _ =>
     .halt mode (.refused protocolFault)
   | .awaitingTemper mode _, .temperClean summary =>
     .halt mode (.temperClean summary)
@@ -537,7 +568,26 @@ def step : State → Event → StepResult
   | .awaitingTemper mode _, .repoPathRefused _
   | .awaitingTemper mode _, .doctrineClean _
   | .awaitingTemper mode _, .doctrineViolations _
-  | .awaitingTemper mode _, .doctrineRefused _ =>
+  | .awaitingTemper mode _, .doctrineRefused _
+  | .awaitingTemper mode _, .budgetWithin _
+  | .awaitingTemper mode _, .budgetExceeded _
+  | .awaitingTemper mode _, .budgetRefused _ =>
+    .halt mode (.refused protocolFault)
+  | .awaitingBudget mode, .budgetWithin summary =>
+    .halt mode (.budgetClean summary)
+  | .awaitingBudget mode, .budgetExceeded violation =>
+    .halt mode (.budgetExceeded violation)
+  | .awaitingBudget mode, .budgetRefused r =>
+    .halt mode (.refused r)
+  | .awaitingBudget mode, .argsReceived _
+  | .awaitingBudget mode, .repoPathResolved _
+  | .awaitingBudget mode, .repoPathRefused _
+  | .awaitingBudget mode, .doctrineClean _
+  | .awaitingBudget mode, .doctrineViolations _
+  | .awaitingBudget mode, .doctrineRefused _
+  | .awaitingBudget mode, .temperClean _
+  | .awaitingBudget mode, .temperFindings _ _
+  | .awaitingBudget mode, .temperRefused _ =>
     .halt mode (.refused protocolFault)
   | .done mode out, .argsReceived _
   | .done mode out, .repoPathResolved _
@@ -547,7 +597,10 @@ def step : State → Event → StepResult
   | .done mode out, .doctrineRefused _
   | .done mode out, .temperClean _
   | .done mode out, .temperFindings _ _
-  | .done mode out, .temperRefused _ =>
+  | .done mode out, .temperRefused _
+  | .done mode out, .budgetWithin _
+  | .done mode out, .budgetExceeded _
+  | .done mode out, .budgetRefused _ =>
     .halt mode out
 
 def runEvents (s : State) : List Event → State
@@ -566,6 +619,7 @@ theorem startFrom_rank_lt (r : Except CliParseError CliInvocation) :
   | .ok ⟨_, .help⟩             => simp [startFrom, StepResult.nextState, State.rank]
   | .ok ⟨_, .check _ _ _⟩      => simp [startFrom, StepResult.nextState, State.rank]
   | .ok ⟨_, .temper _ _ _ _ _⟩ => simp [startFrom, StepResult.nextState, State.rank]
+  | .ok ⟨_, .budget _ _ _⟩     => simp [startFrom, StepResult.nextState, State.rank]
 
 /-- Strict termination (`INV-TEMP-02`): every transition out of a
     non-terminal state strictly decreases `rank`.
@@ -583,6 +637,8 @@ theorem step_rank_lt (s : State) (ev : Event) (h : 0 < s.rank) :
   | awaitingDoctrine mode repo =>
     cases ev <;> simp [step, State.rank, StepResult.nextState]
   | awaitingTemper mode repo =>
+    cases ev <;> simp [step, State.rank, StepResult.nextState]
+  | awaitingBudget mode =>
     cases ev <;> simp [step, State.rank, StepResult.nextState]
   | done mode out =>
     simp [State.rank] at h
@@ -603,6 +659,9 @@ theorem step_emit_rank_lt {s : State} {ev : Event} {next : State} {eff : Effect}
   | awaitingTemper mode repo =>
     simpa [h, StepResult.nextState] using
       step_rank_lt (.awaitingTemper mode repo) ev (by simp [State.rank])
+  | awaitingBudget mode =>
+    simpa [h, StepResult.nextState] using
+      step_rank_lt (.awaitingBudget mode) ev (by simp [State.rank])
 
 /-- Once `done`, no event sequence changes the outcome, so admissibility is preserved (`INV-TEMP-01`). -/
 theorem step_done_absorbing (mode : OutputMode) (out : TerminalOutcome) (evs : List Event) :
@@ -621,10 +680,13 @@ theorem step_refusal_terminates (mode : OutputMode) (r : Refusal) (evs : List Ev
     (∀ repo, runEvents (.awaitingDoctrine mode repo) (.doctrineRefused r :: evs) =
       .done mode (.refused r)) ∧
     (∀ repo, runEvents (.awaitingTemper mode repo) (.temperRefused r :: evs) =
+      .done mode (.refused r)) ∧
+    (runEvents (.awaitingBudget mode) (.budgetRefused r :: evs) =
       .done mode (.refused r)) :=
   ⟨fun action => by cases action <;> simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs,
    fun _ => by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs,
-   fun _ => by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs⟩
+   fun _ => by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs,
+   by simpa [step, StepResult.nextState] using step_done_absorbing mode (.refused r) evs⟩
 
 /-- Safety (`INV-TEMP-01`): reported violations end as `.checkViolations`, never `.checkClean`.
     Enforces: INV-TEMP-01 -/
@@ -651,6 +713,19 @@ theorem step_temper_findings_never_clean (mode : OutputMode) (repo : TargetRepo)
     simpa [step, StepResult.nextState] using
       step_done_absorbing mode (.temperFindings summary items) evs
   exact ⟨h, fun s2 => by simp [h]⟩
+
+/-- Safety: reported `budget` cap violations end as `.budgetExceeded`, never `.budgetClean`. -/
+theorem step_budget_exceeded_never_clean (mode : OutputMode) (v : CstBudgetViolation)
+    (evs : List Event) :
+    runEvents (.awaitingBudget mode) (.budgetExceeded v :: evs) =
+      .done mode (.budgetExceeded v) ∧
+    ∀ s, runEvents (.awaitingBudget mode) (.budgetExceeded v :: evs) ≠
+      .done mode (.budgetClean s) := by
+  have h : runEvents (.awaitingBudget mode) (.budgetExceeded v :: evs) =
+      .done mode (.budgetExceeded v) := by
+    simpa [step, StepResult.nextState] using
+      step_done_absorbing mode (.budgetExceeded v) evs
+  exact ⟨h, fun s => by simp [h]⟩
 
 private def sampleRepo : TargetRepo := { path := NonEmptyText.ofLiteral "/repo" }
 
@@ -679,6 +754,18 @@ private def sampleTemperSummary : TemperSummary :=
 private def sampleTemperFindings : NonEmpty TemperFinding :=
   .singleton ⟨.duplicateDef, NonEmptyText.ofLiteral "d", NonEmptyText.ofLiteral "dup"⟩
 
+private def sampleBudgetWithin : CstBudgetWithin :=
+  { totalAddedNodes := FiniteCount.zero
+    cap             := defaultMaxAddedCstNodesCount
+    files           := []
+    withinCap       := by decide }
+
+private def sampleBudgetViolation : CstBudgetViolation :=
+  { totalAddedNodes := PosNat.ofLiteral 2301
+    cap             := defaultMaxAddedCstNodesCount
+    files           := .singleton ⟨NonEmptyText.ofLiteral "Big.lean", PosNat.ofLiteral 2301⟩
+    exceededCap     := by decide }
+
 private def argsOf (xs : List String) : Event := .argsReceived (xs.map CliArg.ofString)
 
 /-- Liveness (`INV-TEMP-03`): every `State` constructor is reachable from `.awaitingArgs`.
@@ -688,11 +775,13 @@ theorem all_states_reachable :
     (∃ mode action evs, runEvents .awaitingArgs evs = .awaitingRepoPath mode action) ∧
     (∃ mode repo evs, runEvents .awaitingArgs evs = .awaitingDoctrine mode repo) ∧
     (∃ mode repo evs, runEvents .awaitingArgs evs = .awaitingTemper mode repo) ∧
+    (∃ mode evs, runEvents .awaitingArgs evs = .awaitingBudget mode) ∧
     (∃ mode out evs, runEvents .awaitingArgs evs = .done mode out) :=
   ⟨⟨[], rfl⟩,
    ⟨.text, .check, [argsOf ["check"]], rfl⟩,
    ⟨.text, sampleRepo, [argsOf ["check"], .repoPathResolved sampleRepo], rfl⟩,
    ⟨.text, sampleRepo, [argsOf ["temper", "--check"], .repoPathResolved sampleRepo], rfl⟩,
+   ⟨.text, [argsOf ["budget", "--base-dir", "/base", "--target-dir", "/target"]], rfl⟩,
    ⟨.text, .help, [argsOf ["--help"]], rfl⟩⟩
 
 /-- Event sequences of the computed transition tour. -/
@@ -706,7 +795,13 @@ def tourPaths : List (List Event) :=
   , [argsOf ["temper", "--check"], .repoPathResolved sampleRepo, .temperClean sampleTemperSummary]
   , [argsOf ["--json", "temper", "--check"], .repoPathResolved sampleRepo,
      .temperFindings sampleTemperSummary sampleTemperFindings]
-  , [argsOf ["temper", "--check"], .repoPathResolved sampleRepo, .temperRefused sampleRefusal] ]
+  , [argsOf ["temper", "--check"], .repoPathResolved sampleRepo, .temperRefused sampleRefusal]
+  , [argsOf ["budget", "--base-dir", "/base", "--target-dir", "/target"],
+     .budgetWithin sampleBudgetWithin]
+  , [argsOf ["--json", "budget", "--base-dir", "/base", "--target-dir", "/target"],
+     .budgetExceeded sampleBudgetViolation]
+  , [argsOf ["budget", "--base-dir", "/base", "--target-dir", "/target"],
+     .budgetRefused sampleRefusal] ]
 
 /-- Step results observed along an event sequence. -/
 def trace : State → List Event → List StepResult

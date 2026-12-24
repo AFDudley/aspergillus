@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import AspergillusV2.Cli
 import AspergillusV2.Certificate
+import AspergillusV2.CstBudget
 import AspergillusV2.Dedupe
 import AspergillusV2.Machine.Slice0
 import AspergillusV2.ReachabilityAndLedger
@@ -19,6 +20,7 @@ import AspergillusV2Shell.Store
 import AspergillusV2Shell.Doctrine
 import AspergillusV2Shell.ExternalTool
 import AspergillusV2Shell.ContractionOps
+import AspergillusV2Shell.CstBudgetOps
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperLocalHoistOps
 import AspergillusV2Shell.TemperBundleShrinkOps
@@ -40,6 +42,7 @@ namespace AspergillusV2Shell.Trampoline
 open Lean (Json)
 open AspergillusV2.Cli
 open AspergillusV2.Certificate
+open AspergillusV2.CstBudget
 open AspergillusV2.Dedupe
 open AspergillusV2.Machine.Slice0
 open AspergillusV2.ReachabilityAndLedger
@@ -1161,10 +1164,29 @@ private def runTemperAudit (tMode : TemperMode) (modSel : ModuleSelection)
         let certVerdict := verifyProtectedClosure loaded.env loaded.env closure
         buildTemperAuditEvent loaded targetMods roots.length certVerdict enforcesDiags
 
+private def runCstBudget (baseDir targetDir : NonEmptyText) (cap : FiniteCount) : IO Event := do
+  let remedy := NonEmptyText.ofLiteral
+    "verify --base-dir and --target-dir are readable directories with valid Lean 4 syntax"
+  let sysroot ←
+    match ← AspergillusV2Shell.ExternalTool.resolveLeanParserSysroot with
+    | .ok sr   => pure sr
+    | .error e => return .budgetRefused (mkRefusal "budget: " e remedy)
+  let parserEnv ←
+    match ← AspergillusV2Shell.TemperOps.preloadEnvWithParsers
+        [sysroot / "lib" / "lean"] #[{ module := `Lean }] with
+    | .ok env  => pure env
+    | .error e => return .budgetRefused (mkRefusal "budget: " e remedy)
+  match ← AspergillusV2Shell.CstBudgetOps.measureCstBudgetDirs
+      parserEnv (System.FilePath.mk baseDir.raw) (System.FilePath.mk targetDir.raw) cap with
+  | .error e                  => pure (.budgetRefused (mkRefusal "budget: " e remedy))
+  | .ok (.withinCap summary)  => pure (.budgetWithin summary)
+  | .ok (.exceeded violation) => pure (.budgetExceeded violation)
+
 private def executeEffect : Effect → IO Event
   | .resolveRepoPath selection pkgScope replayExternal => resolveRepoPath selection pkgScope replayExternal
   | .runDoctrineCheck repo                             => runDoctrine repo
   | .runTemperCheck tMode modSel rb repo               => runTemperAudit tMode modSel rb repo
+  | .runCstBudget baseDir targetDir cap                => runCstBudget baseDir targetDir cap
 
 /-- Drive the machine to a terminal outcome; terminates by `State.rank`. The executor is a
     parameter so the recursion's equation lemmas never reach the Lake-backed effect handlers. -/
@@ -1189,6 +1211,12 @@ private def temperFindingJson (f : TemperFinding) : Json :=
     ("kind", Json.str f.kind.code),
     ("target", Json.str f.target.raw),
     ("detail", Json.str f.detail.raw)
+  ]
+
+private def cstFileAddedJson (f : CstFileAddedNodes) : Json :=
+  Json.mkObj [
+    ("path", Json.str f.path.raw),
+    ("addedCstNodes", Json.num f.addedNodes.val)
   ]
 
 private def tagsJson (items : NonEmpty ViolationKind) : Json :=
@@ -1240,6 +1268,25 @@ private def outcomeJson : TerminalOutcome → Json
       temperSummaryFields summary ++
       [("violationTags", Json.arr #[]),
        ("findings", Json.arr (items.toList.map temperFindingJson).toArray)])
+  | .budgetClean summary =>
+    Json.mkObj [
+      ("ok", Json.bool true),
+      ("command", Json.str "budget"),
+      ("totalAddedCstNodes", Json.num summary.totalAddedNodes.val),
+      ("cap", Json.num summary.cap.val),
+      ("files", Json.arr (summary.files.map cstFileAddedJson).toArray),
+      ("violationTags", Json.arr #[])
+    ]
+  | .budgetExceeded violation =>
+    Json.mkObj [
+      ("ok", Json.bool false),
+      ("command", Json.str "budget"),
+      ("totalAddedCstNodes", Json.num violation.totalAddedNodes.val),
+      ("cap", Json.num violation.cap.val),
+      ("files", Json.arr (violation.files.toList.map cstFileAddedJson).toArray),
+      ("violationTags", Json.arr #[]),
+      ("error", Json.str violation.describe)
+    ]
   | .refused r =>
     Json.mkObj [
       ("ok", Json.bool false),
@@ -1267,6 +1314,8 @@ private def renderText : TerminalOutcome → IO Unit
       IO.eprintln s!"  - [{f.kind.code}] {f.target.raw}: {f.detail.raw}"
     for d in summary.diagnostics do
       IO.eprintln s!"  [diag] {d.raw}"
+  | .budgetClean summary => IO.println summary.describe
+  | .budgetExceeded violation => IO.eprintln violation.describe
   | .refused r => IO.eprintln r.render
 
 private def render (mode : OutputMode) (out : TerminalOutcome) : IO Unit :=

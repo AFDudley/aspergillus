@@ -362,6 +362,39 @@ def findLeanSrcPath (cwd : Option System.FilePath := none) : IO (Except String S
   | .error e => return .error s!"failed resolving LEAN_SRC_PATH via lake: {e}"
   | .ok (stdout, _) => return .ok (System.SearchPath.parse stdout.trimAscii.toString)
 
+/-- Resolve a Lean sysroot containing `lib/lean/Lean.olean` for in-process full-syntax parsing
+    (`aspergillus budget`), ignoring ambient `LEAN_SYSROOT`: first checks the prefix of the
+    resolved canonical `lake` binary (zero subprocesses for direct Nix/toolchain installs), then
+    falls back to env-scrubbed `findLeanSysroot none`, failing closed if `Lean.olean` is absent. -/
+def resolveLeanParserSysroot : IO (Except String System.FilePath) := do
+  let hasLeanOlean (sr : System.FilePath) : IO Bool := do
+    match ← probePath (sr / "lib" / "lean" / "Lean.olean") with
+    | .ok .regularFile => pure true
+    | .ok .symlink =>
+      match ← (sr / "lib" / "lean" / "Lean.olean").metadata.toBaseIO with
+      | .ok md => pure (md.type == .file)
+      | .error _ => pure false
+    | _ => pure false
+  match ← resolveToolPath .lake with
+  | .ok lakeStr =>
+    let canonLake := System.FilePath.mk lakeStr
+    match canonLake.fileName, canonLake.parent with
+    | some "lake", some binDir =>
+      if binDir.fileName == some "bin" then
+        if let some prefixDir := binDir.parent then
+          if ← hasLeanOlean prefixDir then
+            return .ok prefixDir
+    | _, _ => pure ()
+  | .error _ => pure ()
+  match ← findLeanSysroot none with
+  | .ok p =>
+    if ← hasLeanOlean p then
+      return .ok p
+    else
+      return .error s!"resolved Lean sysroot '{p}' is missing lib/lean/Lean.olean"
+  | .error e =>
+    return .error s!"cannot locate Lean sysroot with lib/lean/Lean.olean: {e}"
+
 /-- Enable Lean frontend initializer execution strictly for in-process `loadExts := true`
     elaboration (`AspergillusV2Shell.TemperOps`). Confined to `authorizedToolModules`
     (`INV-ARCH-05`) with zero other unsafe constants. -/
