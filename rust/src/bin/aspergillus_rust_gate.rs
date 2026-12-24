@@ -378,11 +378,20 @@ fn scan_workspace(
                 });
             }
         }
-        // ASP206 (mixed I/O + logic) fires in the imperative SHELL — a
-        // non-core, non-test-path file: a thin shell holds no logic, so a
-        // shell function mixing I/O with logic is the finding. An empty
-        // core (`core_paths = []`) makes every non-test file shell.
-        if !is_core && !is_test_path(relative) {
+        // ASP206 (mixed I/O + logic) fires in production imperative SHELL
+        // code — a non-core file outside `tests/`, Cargo `examples/`, and
+        // `build.rs`: a thin shell holds no logic, so a shell function
+        // mixing I/O with logic is the finding. Cargo `examples/`
+        // (self-contained walkthrough demos) and `build.rs` (Cargo build
+        // hooks) are structurally distinct from production shell code, while
+        // other rules (ASP301, ASP303, ASP204, etc.) still apply to them.
+        // All `src/` shell files remain gated; an empty core
+        // (`core_paths = []`) makes every non-exempt file shell.
+        if !is_core
+            && !is_test_path(relative)
+            && !is_example_path(relative)
+            && !is_build_script(relative)
+        {
             for (line, rule_id, blocking) in purity::mixed_io_logic_findings(&source) {
                 findings.push(Finding {
                     path: shown.clone(),
@@ -402,6 +411,14 @@ fn scan_workspace(
 /// test, not shell debt to lift into the core.
 fn is_test_path(relative: &Path) -> bool {
     relative.components().any(|c| c.as_os_str() == "tests")
+}
+
+/// Whether `relative` is a Cargo example source path: any file under an
+/// `examples/` directory (single-crate `examples/*.rs` or workspace
+/// `<member>/examples/*.rs`). ASP206 exempts these as self-contained
+/// walkthrough demos rather than production shell code.
+fn is_example_path(relative: &Path) -> bool {
+    relative.components().any(|c| c.as_os_str() == "examples")
 }
 
 /// Whether a clippy-backed finding is exempt test code, applying the same
@@ -426,7 +443,9 @@ fn is_clippy_test_exempt(workspace_dir: &Path, finding: &Finding) -> bool {
 }
 
 /// Whether `relative` is a crate's `build.rs` build script. A build script
-/// legitimately drives cargo, so ASP409 (shell-to-self) exempts it.
+/// legitimately drives cargo and acts as a Cargo build hook rather than
+/// production shell code, so ASP409 (shell-to-self) and ASP206 (mixed I/O
+/// + logic) exempt it.
 fn is_build_script(relative: &Path) -> bool {
     relative.file_name().is_some_and(|n| n == "build.rs")
 }
@@ -458,4 +477,67 @@ fn own_package_name(file_path: &Path, workspace_dir: &Path) -> Option<String> {
         dir = current.parent();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIXED_IO_AND_LOGIC: &str = "\
+pub fn summarize(raw: &str) -> i32 {
+    println!(\"{raw}\");
+    let length = raw.len();
+    let doubled = length * 2;
+    let shifted = doubled - 1;
+    let scaled = shifted * 3;
+    scaled as i32
+}
+";
+
+    #[test]
+    fn is_example_path_matches_examples_directories_only() {
+        assert!(is_example_path(Path::new("examples/foo.rs")));
+        assert!(is_example_path(Path::new("crates/a/examples/bar.rs")));
+        assert!(!is_example_path(Path::new("src/examples_helper.rs")));
+    }
+
+    #[test]
+    fn asp206_exempts_examples_and_build_scripts_but_gates_src_shell() {
+        let dir = std::env::temp_dir().join(format!(
+            "aspergillus-asp206-exemption-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = [
+            "examples/demo.rs",
+            "crates/a/examples/walkthrough.rs",
+            "build.rs",
+            "crates/a/build.rs",
+            "src/lib.rs",
+            "crates/a/src/shell.rs",
+        ];
+        for rel in files {
+            let full = dir.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, MIXED_IO_AND_LOGIC).unwrap();
+        }
+
+        let core_declaration = CoreDeclaration {
+            globset: globset::GlobSet::empty(),
+            source_path: dir.join("aspergillus.toml"),
+            path_count: 0,
+        };
+        let excludes = globset::GlobSet::empty();
+        let (findings, scanned) = scan_workspace(&[], &dir, &excludes, &core_declaration).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(scanned, files.len());
+        let mut asp206_paths: Vec<String> = findings
+            .into_iter()
+            .filter(|f| f.rule_id == "ASP206")
+            .map(|f| f.path)
+            .collect();
+        asp206_paths.sort();
+        assert_eq!(asp206_paths, vec!["crates/a/src/shell.rs", "src/lib.rs"]);
+    }
 }
