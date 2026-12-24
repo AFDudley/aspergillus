@@ -6153,6 +6153,12 @@ private def runTemperTvTrapE2E (ops : HarnessOps) (bin template scratch : System
       if !hasSub valA needle then return .error s!"missing trap '{needle}':\n{valA}"
     for bad in ["rHash rIso_Trap", "rOrd rIso_Trap"] do
       if hasSub valA bad then return .error s!"trap unsoundly rewritten ('{bad}'):\n{valA}"
+    let goodNeedles :=
+      ["Good1", "Good2", "Good3", "Good4", "Good5"].flatMap fun nm =>
+        [s!"rBaDecEq rIso_{nm}", s!"rHash rIso_{nm}", s!"rOrd rIso_{nm}"]
+    for needle in "private structure SopRefinedEquiv" :: goodNeedles do
+      if !hasSub valA needle then
+        return .error s!"missing rewritten sibling '{needle}':\n{valA}"
     let b1 ← runIn ops dir "lake" #["build"] lakeEnv
     if b1.exitCode != 0 then return .error (failureText "tv-trap post-temper build failed" b1)
     return (← runCheck ops bin dir lakeEnv).bind expectClean
