@@ -1781,27 +1781,72 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
           Lean.versionString mn.toString (toString oh) depDs).raw
     let localCacheDir ← liftIOExcept "kernel-replay: " envRemedy
       (ops.resolveXdgStateSubdir "local-replay-cache")
-    let mut replayBase := trustedBaseModules
-    let mut uncached : List (NonEmptyText × String) := []
-    for m in allLocalMods do
-      let mn := m.raw.toName
-      let some d := modDigests.get? mn
-        | throw (mkRefusal "kernel-replay: " s!"missing replay digest for '{m.raw}'" envRemedy)
-      let sp := localCacheDir / s!"{d}.ok"
-      match ← probePathM "kernel-replay: " envRemedy sp with
-      | .regularFile => replayBase := replayBase.insert mn
-      | .absent => uncached := (m, d) :: uncached
-      | .directory | .symlink | .other =>
-        throw (mkRefusal "kernel-replay: " s!"local replay stamp '{sp}' is not a file" envRemedy)
+    let locSet : Std.HashSet Lean.Name := allLocalMods.foldl (fun s m => s.insert m.raw.toName) {}
+    let mut okMods := trustedBaseModules
+    let mut baseImps : Array Lean.Import := #[]
+    let mut uncached : Array (Lean.Name × Lean.ModuleData × String) := #[]
+    for (mn, md) in env.header.moduleNames.zip env.header.moduleData do
+      if !trustedBaseModules.contains mn || locSet.contains mn then
+        for i in md.imports do
+          if trustedBaseModules.contains i.module then baseImps := baseImps.push i
+        let some d := modDigests.get? mn
+          | throw (mkRefusal "kernel-replay: " s!"missing replay digest for '{mn}'" envRemedy)
+        let sp := localCacheDir / s!"{d}.ok"
+        match ← probePathM "kernel-replay: " envRemedy sp with
+        | .regularFile =>
+          if md.imports.all (fun i => okMods.contains i.module) then okMods := okMods.insert mn
+          else uncached := uncached.push (mn, md, d)
+        | .absent => uncached := uncached.push (mn, md, d)
+        | .directory | .symlink | .other =>
+          throw (mkRefusal "kernel-replay: " s!"local stamp '{sp}' is not a file" envRemedy)
     if !uncached.isEmpty then
-      runKernelReplay replayBase (uncached.reverse.map Prod.fst) "local"
+      let (_, sBase) ← tryIO "kernel-replay: " envRemedy do
+        Lean.searchPathRef.set searchPath
+        (Lean.importModulesCore (if uncached.size > 1 then baseImps else #[])).run
+      let nextIdx ← Std.Mutex.new (0 : Nat)
+      let resMut ← Std.Mutex.new <| Array.replicate uncached.size
+        (Except.error "kernel-replay: missing worker result" : Except String Unit)
+      let worker : IO Unit :=
+        let rec loop : Nat → IO Unit
+          | 0 => pure ()
+          | rem + 1 => do
+            let idx ← nextIdx.atomically (modifyGet fun i => (i, i + 1))
+            if h : idx < uncached.size then
+              let (mn, md, _) := uncached[idx]
+              let r : Except String Unit ← try
+                let (_, sM) ← (Lean.importModulesCore md.imports).run sBase
+                let baseEnv ← Lean.finalizeImport sM md.imports {} 0 false false
+                let consts : Std.HashMap Lean.Name Lean.ConstantInfo :=
+                  (md.constNames.zip md.constants).foldl (fun m (n, c) => m.insert n c) {}
+                let _ ← Lean.Kernel.Environment.replay consts baseEnv.toKernelEnv
+                pure (.ok ())
+              catch e =>
+                pure (.error s!"kernel-replay: rejected local declaration of '{mn}': {e}")
+              resMut.atomically (modify (·.setIfInBounds idx r))
+              loop rem
+        loop uncached.size
+      let tasks ← (List.range (Nat.min 4 uncached.size)).mapM fun _ =>
+        IO.asTask (prio := .dedicated) worker
+      let mut firstErr : Option String := none
+      for t in tasks do
+        if let .error e := ← IO.wait t then
+          if firstErr.isNone then firstErr := some s!"kernel-replay: worker failed: {e}"
+      let mut toStamp : Array String := #[]
+      for ((mn, md, d), res) in uncached.zip (← resMut.atomically get) do
+        if let .error e := res then
+          if firstErr.isNone then firstErr := some e
+        else if md.imports.all (fun i => okMods.contains i.module) then
+          okMods := okMods.insert mn
+          toStamp := toStamp.push d
       tryIO "kernel-replay: " envRemedy do
-        IO.FS.createDirAll localCacheDir
+        if !toStamp.isEmpty then IO.FS.createDirAll localCacheDir
         let pid ← IO.Process.getPID
-        for (_, d) in uncached do
+        for d in toStamp do
           let tmp := localCacheDir / s!".{d}.ok.tmp.{pid}.{← IO.monoNanosNow}"
           IO.FS.writeFile tmp (d ++ "\n")
           IO.FS.rename tmp (localCacheDir / s!"{d}.ok")
+      if let some err := firstErr then
+        throw (mkRefusal "kernel-replay: " err envRemedy)
 
   let rep := checkEnvironment env sysrootModules bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
   let shellAndMetaMods := dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules)
