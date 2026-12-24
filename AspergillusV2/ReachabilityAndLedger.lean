@@ -90,6 +90,7 @@ inductive LedgerFindingKind where
   | missingEnforcer
   | nonProofEnforcerForProofClause
   | unknownInvariantBinding
+  | unreachableEnforcerTheorem
   deriving Repr, BEq, DecidableEq
 
 namespace LedgerFindingKind
@@ -99,6 +100,7 @@ def code : LedgerFindingKind → NonEmptyText
   | .missingEnforcer                => NonEmptyText.ofLiteral "missingEnforcer"
   | .nonProofEnforcerForProofClause => NonEmptyText.ofLiteral "nonProofEnforcerForProofClause"
   | .unknownInvariantBinding        => NonEmptyText.ofLiteral "unknownInvariantBinding"
+  | .unreachableEnforcerTheorem     => NonEmptyText.ofLiteral "unreachableEnforcerTheorem"
 
 end LedgerFindingKind
 
@@ -188,30 +190,41 @@ private def collectMainEntrySeeds (env : Environment) (bg : BuildGraphReport) : 
           else a
       else acc
 
+/-- Collect every local production constant carrying Lean's `@[export ...]` attribute from
+    `.olean` module entries (`Lean.exportAttr.ext.getModuleEntries`, `loadExts := false`-safe,
+    zero `getState`, zero name-suffix heuristics). Never seeds from `Tests.*`. -/
+private def collectExportEntrySeeds
+    (env : Environment)
+    (prodMods : Std.HashSet String) : List Name :=
+  env.header.moduleNames.toList.zipIdx.foldl (init := ([] : List Name)) fun acc (mn, idx) =>
+    if !prodMods.contains mn.toString then acc
+    else
+      (Lean.exportAttr.ext.getModuleEntries env idx).foldl (init := acc) fun a (declNm, _) =>
+        if isInModuleSet env prodMods declNm then declNm :: a else a
+
+/-- Collect all runtime entrypoint seeds across local production modules: production executable
+    `main` entrypoints from `bg.prodExes` plus every local production constant carrying
+    `@[export ...]`. Never seeds from `Tests.*`. -/
+def collectRuntimeEntrySeeds
+    (env : Environment)
+    (bg : BuildGraphReport) : List Name :=
+  let prodMods := prodModuleSet bg
+  collectMainEntrySeeds env bg ++ collectExportEntrySeeds env prodMods
+
 /-- Compute the transitive runtime-reachable constant closure starting strictly from `bg.prodExes`
-    `main` entrypoints and descending ONLY through non-`.thmInfo` constants in local production
-    modules (never following bare module imports, never seeding from `Tests.*`). -/
+    `main` entrypoints and local `@[export]` FFI entrypoints, descending ONLY through
+    non-`.thmInfo` constants in local production modules (never following bare module imports,
+    never seeding from `Tests.*`). -/
 def computeRuntimeReachable
     (env : Environment)
     (bg : BuildGraphReport) : Std.HashSet Name :=
   let constMap := envConstMap env
   let prodMods := prodModuleSet bg
-  let seeds := collectMainEntrySeeds env bg
+  let seeds := collectRuntimeEntrySeeds env bg
   collectReachableClique constMap (fun cur ci =>
     match ci with
     | .thmInfo _ => false
     | _          => isInModuleSet env prodMods cur) seeds
-
-/-- Compute the transitive proof-anchored constant closure starting from `ledgerAnchoredDecls`
-    in local production modules (kept strictly separate from `computeRuntimeReachable`). -/
-def computeProofReachable
-    (env : Environment)
-    (bg : BuildGraphReport)
-    (ledgerAnchoredDecls : List Name) : Std.HashSet Name :=
-  let constMap := envConstMap env
-  let prodMods := prodModuleSet bg
-  let seeds := ledgerAnchoredDecls.filter (isInModuleSet env prodMods)
-  collectReachableClique constMap (fun cur _ => isInModuleSet env prodMods cur) seeds
 
 private def collectLibPublicSeeds (env : Environment) (lib : LibTargetSnapshot) : List Name :=
   let libModSet : Std.HashSet String := lib.modules.foldl (fun s m => s.insert m.raw) {}
@@ -236,32 +249,32 @@ private def dedupReachabilityFindings (xs : List ReachabilityFinding) : List Rea
       else (seen.insert key, f :: out)
   acc.reverse
 
-/-- Enforce transitive `Main.main` reachability (`INV-ARCH-17`) across every production library
-    in `bg.domainPureLibs ++ bg.inspectionPureLibs ++ bg.shellLibs`:
+/-- Enforce transitive `Main.main` and `@[export]` reachability (`INV-ARCH-17`) across every
+    production library in `bg.domainPureLibs ++ bg.inspectionPureLibs ++ bg.shellLibs`:
     - For libraries NOT in `snap.defaultTargets` (`.exeOnly`): every non-`Prop`, non-type-former,
       non-compiler-aux, non-instance `.defnInfo` must be transitively reachable from `bg.prodExes`
-      `main` via `runtimeReachable` (never satisfied merely by `proofReachable` or `Tests.*`).
+      `main` or local `@[export]` entrypoints via `runtimeReachable` (never satisfied merely by
+      theorems or `Tests.*`).
     - For libraries IN `snap.defaultTargets` (`.exportedLibrary`): every `private` non-`Prop`,
       non-type-former, non-compiler-aux, non-instance `.defnInfo` must be transitively reachable
-      from `bg.prodExes` `main` or from at least one non-private declaration of that library.
+      from `bg.prodExes` `main`, local `@[export]` entrypoints, or a non-private non-theorem
+      declaration of that library (never rescued by a `.thmInfo`).
     Returns deterministically sorted, deduplicated `ReachabilityFinding`s. -/
 def checkMainReachability
     (env : Environment)
     (snap : BuildGraphSnapshot)
-    (bg : BuildGraphReport)
-    (ledgerAnchoredDecls : List Name := []) : List ReachabilityFinding :=
-  let _proofReachable := computeProofReachable env bg ledgerAnchoredDecls
+    (bg : BuildGraphReport) : List ReachabilityFinding :=
   let checkedLibs := bg.domainPureLibs ++ bg.inspectionPureLibs ++ bg.shellLibs
   if checkedLibs.isEmpty then []
   else
     let constMap := envConstMap env
     let prodMods := prodModuleSet bg
-    let mainSeeds := collectMainEntrySeeds env bg
-    let runtimeReachable :=
-      collectReachableClique constMap (fun cur ci =>
-        match ci with
-        | .thmInfo _ => false
-        | _          => isInModuleSet env prodMods cur) mainSeeds
+    let runtimeSeeds := collectRuntimeEntrySeeds env bg
+    let expandRuntime (cur : Name) (ci : ConstantInfo) : Bool :=
+      match ci with
+      | .thmInfo _ => false
+      | _          => isInModuleSet env prodMods cur
+    let runtimeReachable := collectReachableClique constMap expandRuntime runtimeSeeds
     let defaultTargetSet : Std.HashSet String :=
       snap.defaultTargets.foldl (fun s t => s.insert t.raw) {}
     let instSet := collectInstanceSet env prodMods
@@ -276,8 +289,8 @@ def checkMainReachability
           match scope with
           | .exeOnly => runtimeReachable
           | .exportedLibrary =>
-            let libSeeds := mainSeeds ++ collectLibPublicSeeds env lib
-            collectReachableClique constMap (fun cur _ => isInModuleSet env prodMods cur) libSeeds
+            let libSeeds := runtimeSeeds ++ collectLibPublicSeeds env lib
+            collectReachableClique constMap expandRuntime libSeeds
         lib.modules.foldl (init := acc) fun a modName =>
           match modDataMap[modName.raw]? with
           | none => a
@@ -293,21 +306,28 @@ def checkMainReachability
                   | .exeOnly =>
                     if runtimeReachable.contains nm then b
                     else
+                      let msg :=
+                        s!"runtime declaration '{uStr}' in non-exported library " ++
+                        s!"'{lib.name.raw}' (module '{modName.raw}') is not transitively " ++
+                        "reachable from any production executable `main` or `@[export]`"
                       let finding : ReachabilityFinding := {
                         declName   := NonEmptyText.ofOr "<decl>:" uStr
                         moduleName := modName
-                        detail     := NonEmptyText.ofOr "unreachable runtime declaration: "
-                          s!"runtime declaration '{uStr}' in non-exported library '{lib.name.raw}' (module '{modName.raw}') is not transitively reachable from any production executable `main`"
+                        detail     := NonEmptyText.ofOr "unreachable runtime declaration: " msg
                       }
                       finding :: b
                   | .exportedLibrary =>
                     if !isPrivateName nm || exportedReachable.contains nm then b
                     else
+                      let msg :=
+                        s!"private runtime declaration '{uStr}' in exported library " ++
+                        s!"'{lib.name.raw}' (module '{modName.raw}') is not transitively " ++
+                        s!"reachable from `main`, `@[export]`, or any public declaration of " ++
+                        s!"'{lib.name.raw}'"
                       let finding : ReachabilityFinding := {
                         declName   := NonEmptyText.ofOr "<decl>:" uStr
                         moduleName := modName
-                        detail     := NonEmptyText.ofOr "unreachable private declaration: "
-                          s!"private runtime declaration '{uStr}' in exported library '{lib.name.raw}' (module '{modName.raw}') is not transitively reachable from `main` or any public declaration of '{lib.name.raw}'"
+                        detail     := NonEmptyText.ofOr "unreachable private declaration: " msg
                       }
                       finding :: b
               | _ => b
@@ -450,7 +470,7 @@ def extractEnforcesBindings
   (extractEnforcesEntries env prodModules).map (·.1)
 
 /-- Extract the exact kernel `Name`s of all declarations in `prodModules` carrying an
-    `/-- Enforces: ... -/` binding (suitable for feeding directly into `checkMainReachability`). -/
+    `/-- Enforces: ... -/` binding (e.g. for `Certificate` protected roots). -/
 def extractEnforcesDeclNames
     (env : Environment)
     (prodModules : List NonEmptyText) : List Name :=
@@ -477,10 +497,84 @@ private def ledgerFindingLe (a b : LedgerFinding) : Bool :=
     (a.kind.code.raw < b.kind.code.raw ||
       (a.kind.code.raw == b.kind.code.raw && a.detail.raw ≤ b.detail.raw)))
 
+private def exeOnlyLibModuleSet
+    (defaultTargetSet : Std.HashSet String)
+    (bg : BuildGraphReport) : Std.HashSet String :=
+  let checkedLibs := bg.domainPureLibs ++ bg.inspectionPureLibs ++ bg.shellLibs
+  checkedLibs.foldl (init := {}) fun s lib =>
+    if libReachabilityScope defaultTargetSet lib == .exeOnly then
+      lib.modules.foldl (fun s2 m => s2.insert m.raw) s
+    else s
+
+/-- Compute the local production declarations reachable from runtime entrypoints, closed over
+    local inductive/structure constructor field types of already-live local inductives (never
+    adding dead runtime `def`s and never including sysroot primitives like `Nat`/`Eq`). -/
+private def computeLiveLocalTargets
+    (env : Environment)
+    (constMap : Std.HashMap Name ConstantInfo)
+    (prodMods : Std.HashSet String)
+    (runtimeReachable : Std.HashSet Name) : Std.HashSet Name :=
+  let directLocal : List Name :=
+    runtimeReachable.fold (init := []) fun acc nm =>
+      if isInModuleSet env prodMods nm then nm :: acc else acc
+  let liveIndSeeds : List Name :=
+    directLocal.filter fun nm =>
+      match constMap[nm]? with
+      | some (.inductInfo _) => true
+      | _                    => false
+  let liveInds :=
+    collectReachable constMap (fun cur ci =>
+      if !isInModuleSet env prodMods cur then []
+      else
+        match ci with
+        | .inductInfo iv =>
+          iv.ctors.foldl (init := []) fun acc ctor =>
+            match constMap[ctor]? with
+            | some (ConstantInfo.ctorInfo cv) =>
+              cv.type.getUsedConstants.foldl (init := acc) fun a c =>
+                match constMap[c]? with
+                | some (ConstantInfo.inductInfo _) =>
+                  if isInModuleSet env prodMods c then c :: a else a
+                | _ => a
+            | _ => acc
+        | _ => []) liveIndSeeds
+  liveInds.fold (fun s nm => s.insert nm)
+    (directLocal.foldl (fun s nm => s.insert nm) {})
+
+/-- True iff `ti.type` (unfolding local `Prop`/type-former helpers, never expanding dead
+    non-`Prop` runtime `def`s) references at least one local declaration in `liveLocalTargets`. -/
+private def theoremTypeReachesLiveLocal
+    (env : Environment)
+    (constMap : Std.HashMap Name ConstantInfo)
+    (prodMods : Std.HashSet String)
+    (liveLocalTargets : Std.HashSet Name)
+    (ti : TheoremVal) : Bool :=
+  let typeSeeds := ti.type.getUsedConstantsAsSet.toList
+  let reached :=
+    collectReachable constMap (fun cur ci =>
+      if !isInModuleSet env prodMods cur then []
+      else
+        match ci with
+        | .defnInfo dv =>
+          if isPropOrTypeFormer constMap dv.type then
+            dv.type.getUsedConstantsAsSet.toList ++ dv.value.getUsedConstantsAsSet.toList
+          else []
+        | .inductInfo iv =>
+          match peelMData (returnTypeOf iv.type) with
+          | .sort .zero => iv.type.getUsedConstantsAsSet.toList
+          | _           => []
+        | _ => []) typeSeeds
+  reached.fold (init := false) fun hit c => hit || liveLocalTargets.contains c
+
 private def checkLedgerCoverageEntries
+    (env : Environment)
     (constMap : Std.HashMap Name ConstantInfo)
     (declared : List DeclaredMachineClause)
-    (entries : List (EnforcerBinding × Name)) : List LedgerFinding :=
+    (entries : List (EnforcerBinding × Name))
+    (prodMods : Std.HashSet String)
+    (exeOnlyMods : Std.HashSet String)
+    (hasRuntimeRoots : Bool)
+    (liveLocalTargets : Std.HashSet Name) : List LedgerFinding :=
   let declaredSet : Std.HashSet String :=
     declared.foldl (fun s mc => s.insert mc.invCode.raw) {}
   let missingOrNonProof : List LedgerFinding :=
@@ -491,14 +585,17 @@ private def checkLedgerCoverageEntries
           kind    := .missingEnforcer
           invCode := mc.invCode
           detail  := NonEmptyText.ofOr "missing enforcer: "
-            s!"declared machine-clause '{mc.invCode.raw}' has no `/-- Enforces: {mc.invCode.raw} -/` binding in production modules"
+            (s!"declared machine-clause '{mc.invCode.raw}' has no " ++
+             s!"`/-- Enforces: {mc.invCode.raw} -/` binding in production modules")
         }
-      else if mc.rung == .proof && !matching.any (fun (_, nm) => isKernelTheoremConst constMap nm) then
+      else if mc.rung == .proof &&
+          !matching.any (fun (_, nm) => isKernelTheoremConst constMap nm) then
         some {
           kind    := .nonProofEnforcerForProofClause
           invCode := mc.invCode
           detail  := NonEmptyText.ofOr "non-proof enforcer: "
-            s!"proof-rung machine-clause '{mc.invCode.raw}' has no kernel theorem (`.thmInfo`) among its bound enforcers"
+            (s!"proof-rung machine-clause '{mc.invCode.raw}' has no kernel theorem " ++
+             "(`.thmInfo`) among its bound enforcers")
         }
       else
         none
@@ -510,9 +607,29 @@ private def checkLedgerCoverageEntries
           kind    := .unknownInvariantBinding
           invCode := b.invCode
           detail  := NonEmptyText.ofOr "unknown invariant binding: "
-            s!"declaration '{b.declName.raw}' in module '{b.moduleName.raw}' binds undeclared invariant '{b.invCode.raw}'"
+            (s!"declaration '{b.declName.raw}' in module '{b.moduleName.raw}' binds " ++
+             s!"undeclared invariant '{b.invCode.raw}'")
         }
-  (missingOrNonProof ++ unknownBindings).mergeSort ledgerFindingLe
+  let deadProofIslands : List LedgerFinding :=
+    if !hasRuntimeRoots then []
+    else
+      entries.filterMap fun (b, nm) =>
+        if !declaredSet.contains b.invCode.raw || !exeOnlyMods.contains b.moduleName.raw then none
+        else
+          match constMap[nm]? with
+          | some (.thmInfo ti) =>
+            if theoremTypeReachesLiveLocal env constMap prodMods liveLocalTargets ti then none
+            else
+              some {
+                kind    := .unreachableEnforcerTheorem
+                invCode := b.invCode
+                detail  := NonEmptyText.ofOr "unreachable enforcer theorem: "
+                  (s!"enforcer theorem '{b.declName.raw}' in non-exported library module " ++
+                   s!"'{b.moduleName.raw}' references no runtime-reachable local declaration " ++
+                   "in its theorem type (dead proof island)")
+              }
+          | _ => none
+  (missingOrNonProof ++ unknownBindings ++ deadProofIslands).mergeSort ledgerFindingLe
 
 /-- Enforce complete 1-to-1 invariant-ledger coverage (`INV-SPEC-04`):
     1. Every `machine-clause` in `invariantsMd` must have at least one `.olean`-anchored
@@ -520,16 +637,30 @@ private def checkLedgerCoverageEntries
     2. Every pure `Proof`-rung `machine-clause` must bind at least one kernel theorem (`.thmInfo`).
     3. Every `/-- Enforces: <INV-CODE> -/` binding in `prodModules` must refer to an invariant
        declared in `invariantsMd` (rejecting stale or typo bindings).
+    4. Every `/-- Enforces: <INV-CODE> -/` `.thmInfo` in an `.exeOnly` library (when runtime
+       `main` or `@[export]` roots exist) must reference at least one runtime-reachable local
+       declaration in its theorem type (rejecting dead proof islands).
     Returns deterministically sorted `LedgerFinding`s.
     Enforces: INV-TEST-04 -/
 def checkInvariantLedgerCoverage
     (env : Environment)
     (prodModules : List NonEmptyText)
-    (invariantsMd : NonEmptyText) : List LedgerFinding :=
+    (invariantsMd : NonEmptyText)
+    (runtimeReachable : Std.HashSet Name)
+    (defaultTargetSet : Std.HashSet String)
+    (bg : BuildGraphReport) : List LedgerFinding :=
   let constMap := envConstMap env
   let declared := parseInvariantsMdMachineClauses invariantsMd
   let entries := extractEnforcesEntries env prodModules
-  checkLedgerCoverageEntries constMap declared entries
+  let prodMods := prodModuleSet bg
+  let exeOnlyMods := exeOnlyLibModuleSet defaultTargetSet bg
+  let hasRuntimeRoots :=
+    !bg.prodExes.isEmpty || !(collectExportEntrySeeds env prodMods).isEmpty
+  let liveLocalTargets :=
+    if hasRuntimeRoots then computeLiveLocalTargets env constMap prodMods runtimeReachable
+    else {}
+  checkLedgerCoverageEntries env constMap declared entries prodMods exeOnlyMods
+    hasRuntimeRoots liveLocalTargets
 
 /-! ### Section 5: Kernel Theorems (Standard Axioms Only, Zero `sorry`) -/
 
@@ -548,9 +679,13 @@ theorem checkInvariantLedgerCoverage_empty_bindings_flags_declared
     (env : Environment)
     (prodModules : List NonEmptyText)
     (invariantsMd : NonEmptyText)
+    (runtimeReachable : Std.HashSet Name)
+    (defaultTargetSet : Std.HashSet String)
+    (bg : BuildGraphReport)
     (hDecl : parseInvariantsMdMachineClauses invariantsMd ≠ [])
     (hEmpty : extractEnforcesBindings env prodModules = []) :
-    checkInvariantLedgerCoverage env prodModules invariantsMd ≠ [] := by
+    checkInvariantLedgerCoverage env prodModules invariantsMd
+      runtimeReachable defaultTargetSet bg ≠ [] := by
   have hEntries : extractEnforcesEntries env prodModules = [] := by
     unfold extractEnforcesBindings at hEmpty
     exact List.map_eq_nil_iff.mp hEmpty

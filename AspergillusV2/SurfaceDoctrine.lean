@@ -25,7 +25,8 @@ import AspergillusV2.TypeDoctrine
        `domainPureModules` that map a local multi-constructor inductive sum type (`≥ 2`
        constructors) to `String` or `ByteArray` (directly or under `Except`/`Option`) while
        having zero references from any other non-auxiliary declaration (definition, theorem, or
-       entrypoint) anywhere in `allLocalModules ∪ entryAndProofModules`.
+       entrypoint) anywhere in production modules `(allLocalModules ∪ entryAndProofModules)`
+       excluding test modules (`excludedTestModules` and `Tests.*`).
 -/
 
 namespace AspergillusV2.SurfaceDoctrine
@@ -318,6 +319,9 @@ def checkUnanchoredEmitters
     fun astTy =>
       s!"surface emitter over recursive AST/IR type '{astTy}' has no anchoring kernel theorem in local modules (prove a property mentioning it or a wrapper, or declare its module in anchoredEmitterModules)"
 
+private def isTestNamespaceModule (m : String) : Bool :=
+  m == "Tests" || m.startsWith "Tests."
+
 /-- **Detector 2 (`deadParallelSurface`):**
     Flags any non-private, non-instance, non-auxiliary `defnInfo` declaration `d` in
     `domainPureModules` such that:
@@ -325,23 +329,30 @@ def checkUnanchoredEmitters
        (defined in `allLocalModules` with `≥ 2` constructors),
     2. The return type is `String` or `ByteArray` (directly or under `Except`/`Option`), and
     3. `d` has zero references from any other non-auxiliary declaration (definition, theorem,
-       or entrypoint) anywhere in `allLocalModules ∪ entryAndProofModules`. -/
+       or entrypoint) anywhere in production modules `(allLocalModules ∪ entryAndProofModules)`
+       strictly excluding `excludedTestModules` and `Tests.*`. -/
 def checkDeadParallelSurfaces
     (env : Lean.Environment)
     (domainPureModules : List NonEmptyText)
     (allLocalModules : List NonEmptyText)
-    (entryAndProofModules : List NonEmptyText) : List SurfaceFinding :=
+    (entryAndProofModules : List NonEmptyText)
+    (excludedTestModules : List NonEmptyText := []) : List SurfaceFinding :=
   if domainPureModules.isEmpty then []
   else
   let domainSet := moduleSetOf domainPureModules
   let localSet := unionModuleSets (moduleSetOf allLocalModules) domainSet
-  let scanSet := unionModuleSets localSet (moduleSetOf entryAndProofModules)
+  let testSet := moduleSetOf excludedTestModules
+  let rawScanSet := unionModuleSets localSet (moduleSetOf entryAndProofModules)
+  let scanSet := rawScanSet.fold (init := ({} : Std.HashSet String)) fun s m =>
+    if testSet.contains m || isTestNamespaceModule m then s else s.insert m
   let sumTypes : Std.HashSet Name :=
     (localTypeInductives env localSet).fold (init := {}) fun s nm iv =>
       if iv.ctors.length ≥ 2 then s.insert nm else s
   let referenced := externallyReferencedConstants env scanSet
-  collectSurfaceFindings env domainSet sumTypes referenced .deadParallelSurface "dead parallel surface: "
+  collectSurfaceFindings env domainSet sumTypes referenced .deadParallelSurface
+    "dead parallel surface: "
     fun sumTy =>
-      s!"surface table over multi-constructor inductive '{sumTy}' has zero callers or theorem references anywhere in local, shell, executable, or test modules"
+      s!"surface table over multi-constructor inductive '{sumTy}' has zero callers or theorem " ++
+      "references anywhere in local, shell, executable, or meta production modules"
 
 end AspergillusV2.SurfaceDoctrine

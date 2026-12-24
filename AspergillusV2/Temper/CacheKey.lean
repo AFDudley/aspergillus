@@ -867,40 +867,6 @@ private theorem fill_buildPaddedTail_abc :
   rw [fill_buildPaddedTail_short_eq "abc".toUTF8 (by decide), hw0, hw15]
   rfl
 
-private def wEmpty : Array UInt32 :=
-  #[2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2147483648, 0, 2117632, 0, 570427392, 0, 84448578, 2147483648, 1476919296, 4235264, 1451269, 1711282176, 3592562048, 337794312, 3594910044, 3374850048, 3287351444, 676112230, 109604294, 2742808854, 1904000662, 4274181962, 2813755136, 2165675682, 2561075048, 62000258, 1562224585, 2975250741, 3286092305, 614207615, 3297584367, 1575308336, 3741240933, 748767245, 1008022316, 30329261, 369937616, 195877528, 907775968, 3526495142, 43741191, 1967544444, 133517113, 4161330627, 3704256008, 1581412744, 1153231965, 996066459]
-
-private def wAbc : Array UInt32 :=
-  #[1633837952, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 1633837952, 983040, 2108187653, 1610613702, 1050508152, 25426944, 316456923, 3806512014, 3357629466, 3073800610, 3854317833, 845560923, 2636160359, 3968280267, 1881225380, 3552024379, 2482346367, 996719219, 2952069057, 4043988066, 176896406, 1924104970, 2483675966, 610538786, 2672279444, 4037431130, 1042573945, 657669027, 206005234, 2215296807, 2049510749, 106709978, 4215179723, 3430291419, 3118885940, 2845390439, 2226839261, 3256115900, 344409900, 2987358873, 4015503821, 3957764664, 2682456414, 2025622859, 2755645205, 1720397816, 4004225740, 313650667]
-
-private theorem sha256_expand_empty :
-    expandSchedule 48 16
-      #[2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] = wEmpty := by
-  rw [show (48 : Nat) = 16 + 32 by rfl, expand_add 16 32 16]
-  rw [show expandSchedule 16 16 _ =
-    #[2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2147483648, 0, 2117632, 0, 570427392, 0, 84448578, 2147483648, 1476919296, 4235264, 1451269, 1711282176, 3592562048, 337794312, 3594910044, 3374850048, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] by rfl]
-  rw [show (32 : Nat) = 16 + 16 by rfl, expand_add 16 16 32]
-  rw [show expandSchedule 16 32 _ =
-    #[2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2147483648, 0, 2117632, 0, 570427392, 0, 84448578, 2147483648, 1476919296, 4235264, 1451269, 1711282176, 3592562048, 337794312, 3594910044, 3374850048, 3287351444, 676112230, 109604294, 2742808854, 1904000662, 4274181962, 2813755136, 2165675682, 2561075048, 62000258, 1562224585, 2975250741, 3286092305, 614207615, 3297584367, 1575308336, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] by rfl]
-  rfl
-
-private theorem sha256_expand_abc :
-    expandSchedule 48 16
-      #[1633837952, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] = wAbc := by
-  rw [show (48 : Nat) = 16 + 32 by rfl, expand_add 16 32 16]
-  rw [show expandSchedule 16 16 _ =
-    #[1633837952, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 1633837952, 983040, 2108187653, 1610613702, 1050508152, 25426944, 316456923, 3806512014, 3357629466, 3073800610, 3854317833, 845560923, 2636160359, 3968280267, 1881225380, 3552024379, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] by rfl]
-  rw [show (32 : Nat) = 16 + 16 by rfl, expand_add 16 16 32]
-  rw [show expandSchedule 16 32 _ =
-    #[1633837952, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 1633837952, 983040, 2108187653, 1610613702, 1050508152, 25426944, 316456923, 3806512014, 3357629466, 3073800610, 3854317833, 845560923, 2636160359, 3968280267, 1881225380, 3552024379, 2482346367, 996719219, 2952069057, 4043988066, 176896406, 1924104970, 2483675966, 610538786, 2672279444, 4037431130, 1042573945, 657669027, 206005234, 2215296807, 2049510749, 106709978, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] by rfl]
-  rfl
-
 private theorem rounds_4_step (n idx : Nat) (w : Array UInt32)
     (s0 s1 s2 s3 s4 s5 s6 s7 : UInt32) :
     compressRounds (4 + n) idx w s0 s1 s2 s3 s4 s5 s6 s7 =
@@ -908,102 +874,377 @@ private theorem rounds_4_step (n idx : Nat) (w : Array UInt32)
       compressRounds n (idx + 4) w d0 d1 d2 d3 d4 d5 d6 d7 :=
   rounds_add 4 n idx w s0 s1 s2 s3 s4 s5 s6 s7
 
-private theorem sha256_empty_rounds :
-    compressRounds 64 0 wEmpty
-      0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 =
-      mkState 2040978907 3717492111 1586299222 4095722474 3600805733 3382061760 2232532848 477227836 := by
-  have h0 : compressRounds 4 0 wEmpty 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 = mkState 1277422283 3299628326 2632279248 2080933965 808968629 1876632314 536982102 415752866 := by unfold compressRounds; dsimp only; decide
-  have h1 : compressRounds 4 4 wEmpty 1277422283 3299628326 2632279248 2080933965 808968629 1876632314 536982102 415752866 = mkState 2060825014 4028650896 690895682 1130821424 1408847307 2196627567 1332035834 3889194014 := by unfold compressRounds; dsimp only; decide
-  have h2 : compressRounds 4 8 wEmpty 2060825014 4028650896 690895682 1130821424 1408847307 2196627567 1332035834 3889194014 = mkState 4114828352 361478433 4025007953 4113392549 3621813394 3795207118 1392976521 2058339864 := by unfold compressRounds; dsimp only; decide
-  have h3 : compressRounds 4 12 wEmpty 4114828352 361478433 4025007953 4113392549 3621813394 3795207118 1392976521 2058339864 = mkState 3019933109 3096116699 1170215847 553833165 1555621987 483372089 725774998 3455974994 := by unfold compressRounds; dsimp only; decide
-  have h4 : compressRounds 4 16 wEmpty 3019933109 3096116699 1170215847 553833165 1555621987 483372089 725774998 3455974994 = mkState 172493064 812095850 3717831211 1192056138 2416781228 3550010602 1619825619 1892956839 := by unfold compressRounds; dsimp only; decide
-  have h5 : compressRounds 4 20 wEmpty 172493064 812095850 3717831211 1192056138 2416781228 3550010602 1619825619 1892956839 = mkState 2556161365 1078820948 2577845017 1976037592 741081741 2976200464 3263666206 966081741 := by unfold compressRounds; dsimp only; decide
-  have h6 : compressRounds 4 24 wEmpty 2556161365 1078820948 2577845017 1976037592 741081741 2976200464 3263666206 966081741 = mkState 1837942423 747317945 3317175470 2062996621 1726829818 2677228163 3850028020 4116679717 := by unfold compressRounds; dsimp only; decide
-  have h7 : compressRounds 4 28 wEmpty 1837942423 747317945 3317175470 2062996621 1726829818 2677228163 3850028020 4116679717 = mkState 300352095 2696613087 1926471693 1690082844 3151463532 1447716390 2957685293 2506713973 := by unfold compressRounds; dsimp only; decide
-  have h8 : compressRounds 4 32 wEmpty 300352095 2696613087 1926471693 1690082844 3151463532 1447716390 2957685293 2506713973 = mkState 1679812728 1151435175 2705438357 3817927606 980442793 1769188034 197416927 3436338571 := by unfold compressRounds; dsimp only; decide
-  have h9 : compressRounds 4 36 wEmpty 1679812728 1151435175 2705438357 3817927606 980442793 1769188034 197416927 3436338571 = mkState 1234768305 2656625711 1457773646 2694206301 1902882853 2242319396 3892832895 4206914285 := by unfold compressRounds; dsimp only; decide
-  have h10 : compressRounds 4 40 wEmpty 1234768305 2656625711 1457773646 2694206301 1902882853 2242319396 3892832895 4206914285 = mkState 3907209042 3686090155 580450446 4270245939 692219050 3762306745 4123364073 2224585183 := by unfold compressRounds; dsimp only; decide
-  have h11 : compressRounds 4 44 wEmpty 3907209042 3686090155 580450446 4270245939 692219050 3762306745 4123364073 2224585183 = mkState 911881421 1419259244 855262251 2752082644 3417569515 2322236082 3531982457 2855016464 := by unfold compressRounds; dsimp only; decide
-  have h12 : compressRounds 4 48 wEmpty 911881421 1419259244 855262251 2752082644 3417569515 2322236082 3531982457 2855016464 = mkState 3579709122 3244542753 2543384045 1655188062 2710884687 906398686 3909789552 1286303114 := by unfold compressRounds; dsimp only; decide
-  have h13 : compressRounds 4 52 wEmpty 3579709122 3244542753 2543384045 1655188062 2710884687 906398686 3909789552 1286303114 = mkState 23298068 749689034 974034039 2981272720 2918796810 3850954136 4254700398 1134943992 := by unfold compressRounds; dsimp only; decide
-  have h14 : compressRounds 4 56 wEmpty 23298068 749689034 974034039 2981272720 2918796810 3850954136 4254700398 1134943992 = mkState 71572494 3911429062 3891021244 2126991890 2867830852 148956906 3802734300 2035393328 := by unfold compressRounds; dsimp only; decide
-  have h15 : compressRounds 4 60 wEmpty 71572494 3911429062 3891021244 2126991890 2867830852 148956906 3802734300 2035393328 = mkState 2040978907 3717492111 1586299222 4095722474 3600805733 3382061760 2232532848 477227836 := by unfold compressRounds; dsimp only; decide
-  rw [show (64 : Nat) = 4 + 60 by rfl, rounds_4_step 60 0 wEmpty, h0]; dsimp only
-  rw [show (60 : Nat) = 4 + 56 by rfl, rounds_4_step 56 4 wEmpty, h1]; dsimp only
-  rw [show (56 : Nat) = 4 + 52 by rfl, rounds_4_step 52 8 wEmpty, h2]; dsimp only
-  rw [show (52 : Nat) = 4 + 48 by rfl, rounds_4_step 48 12 wEmpty, h3]; dsimp only
-  rw [show (48 : Nat) = 4 + 44 by rfl, rounds_4_step 44 16 wEmpty, h4]; dsimp only
-  rw [show (44 : Nat) = 4 + 40 by rfl, rounds_4_step 40 20 wEmpty, h5]; dsimp only
-  rw [show (40 : Nat) = 4 + 36 by rfl, rounds_4_step 36 24 wEmpty, h6]; dsimp only
-  rw [show (36 : Nat) = 4 + 32 by rfl, rounds_4_step 32 28 wEmpty, h7]; dsimp only
-  rw [show (32 : Nat) = 4 + 28 by rfl, rounds_4_step 28 32 wEmpty, h8]; dsimp only
-  rw [show (28 : Nat) = 4 + 24 by rfl, rounds_4_step 24 36 wEmpty, h9]; dsimp only
-  rw [show (24 : Nat) = 4 + 20 by rfl, rounds_4_step 20 40 wEmpty, h10]; dsimp only
-  rw [show (20 : Nat) = 4 + 16 by rfl, rounds_4_step 16 44 wEmpty, h11]; dsimp only
-  rw [show (16 : Nat) = 4 + 12 by rfl, rounds_4_step 12 48 wEmpty, h12]; dsimp only
-  rw [show (12 : Nat) = 4 + 8 by rfl, rounds_4_step 8 52 wEmpty, h13]; dsimp only
-  rw [show (8 : Nat) = 4 + 4 by rfl, rounds_4_step 4 56 wEmpty, h14]; dsimp only
-  exact h15
-
-private theorem sha256_abc_rounds :
-    compressRounds 64 0 wAbc
-      0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 =
-      mkState 1349398616 3550093669 80891244 3093179625 1593118500 4212265488 2492278198 2518632596 := by
-  have h0 : compressRounds 4 0 wAbc 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 = mkState 3578852966 3368241063 1516951981 1567288269 618661968 4180228587 2026797449 4197074466 := by unfold compressRounds; dsimp only; decide
-  have h1 : compressRounds 4 4 wAbc 3578852966 3368241063 1516951981 1567288269 618661968 4180228587 2026797449 4197074466 = mkState 2241887071 3842179968 725748213 71342698 207977081 2603066369 1900175533 1135452741 := by unfold compressRounds; dsimp only; decide
-  have h2 : compressRounds 4 8 wAbc 2241887071 3842179968 725748213 71342698 207977081 2603066369 1900175533 1135452741 = mkState 4146054569 1201185780 2357671019 2382687417 2171590377 1131095016 482944406 852110732 := by unfold compressRounds; dsimp only; decide
-  have h3 : compressRounds 4 12 wAbc 4146054569 1201185780 2357671019 2382687417 2171590377 1131095016 482944406 852110732 = mkState 2969183118 3227803614 3643992854 2274437520 123276749 194179596 1952073950 509051416 := by unfold compressRounds; dsimp only; decide
-  have h4 : compressRounds 4 16 wAbc 2969183118 3227803614 3643992854 2274437520 123276749 194179596 1952073950 509051416 = mkState 3790736435 4269243327 3271285201 567974555 2959311225 3431569761 2221859924 2150900380 := by unfold compressRounds; dsimp only; decide
-  have h5 : compressRounds 4 20 wAbc 3790736435 4269243327 3271285201 567974555 2959311225 3431569761 2221859924 2150900380 = mkState 3319086477 2812502591 3261099373 2647034723 2856829767 1240797514 3777329520 2329577776 := by unfold compressRounds; dsimp only; decide
-  have h6 : compressRounds 4 24 wAbc 3319086477 2812502591 3261099373 2647034723 2856829767 1240797514 3777329520 2329577776 = mkState 2010346792 3056518332 3454534525 472655928 3992961016 3343672598 339230094 673443729 := by unfold compressRounds; dsimp only; decide
-  have h7 : compressRounds 4 28 wAbc 2010346792 3056518332 3454534525 472655928 3992961016 3343672598 339230094 673443729 = mkState 1941126133 3935906338 2684750640 909411017 3126399250 17410874 2917635127 1628611511 := by unfold compressRounds; dsimp only; decide
-  have h8 : compressRounds 4 32 wAbc 1941126133 3935906338 2684750640 909411017 3126399250 17410874 2917635127 1628611511 = mkState 1705037796 2846323596 4267724277 2564891911 4105175766 140458035 1495571923 2631529974 := by unfold compressRounds; dsimp only; decide
-  have h9 : compressRounds 4 36 wAbc 1705037796 2846323596 4267724277 2564891911 4105175766 140458035 1495571923 2631529974 = mkState 2045405306 1841658506 887035396 1101421745 519815328 4034403272 2768741693 124953195 := by unfold compressRounds; dsimp only; decide
-  have h10 : compressRounds 4 40 wAbc 2045405306 1841658506 887035396 1101421745 519815328 4034403272 2768741693 124953195 = mkState 2638983059 397020670 3745932591 3597076326 4255271982 3737995029 2206934801 641019235 := by unfold compressRounds; dsimp only; decide
-  have h11 : compressRounds 4 44 wAbc 2638983059 397020670 3745932591 3597076326 4255271982 3737995029 2206934801 641019235 = mkState 1098003085 2706117808 1923828625 643991573 4274981830 3581645993 3077922209 2819559920 := by unfold compressRounds; dsimp only; decide
-  have h12 : compressRounds 4 48 wAbc 1098003085 2706117808 1923828625 643991573 4274981830 3581645993 3077922209 2819559920 = mkState 2288941602 2047150241 4045142696 91585771 1227037726 1391578359 1851537676 3178315832 := by unfold compressRounds; dsimp only; decide
-  have h13 : compressRounds 4 52 wAbc 2288941602 2047150241 4045142696 91585771 1227037726 1391578359 1851537676 3178315832 = mkState 952932627 1053056219 4117770203 270520975 1422599787 3842906959 2672265155 1386118400 := by unfold compressRounds; dsimp only; decide
-  have h14 : compressRounds 4 56 wAbc 952932627 1053056219 4117770203 270520975 1422599787 3842906959 2672265155 1386118400 = mkState 3064893439 4290184306 3227702383 4241590395 2988158269 1837350854 2118385806 2606665836 := by unfold compressRounds; dsimp only; decide
-  have h15 : compressRounds 4 60 wAbc 3064893439 4290184306 3227702383 4241590395 2988158269 1837350854 2118385806 2606665836 = mkState 1349398616 3550093669 80891244 3093179625 1593118500 4212265488 2492278198 2518632596 := by unfold compressRounds; dsimp only; decide
-  rw [show (64 : Nat) = 4 + 60 by rfl, rounds_4_step 60 0 wAbc, h0]; dsimp only
-  rw [show (60 : Nat) = 4 + 56 by rfl, rounds_4_step 56 4 wAbc, h1]; dsimp only
-  rw [show (56 : Nat) = 4 + 52 by rfl, rounds_4_step 52 8 wAbc, h2]; dsimp only
-  rw [show (52 : Nat) = 4 + 48 by rfl, rounds_4_step 48 12 wAbc, h3]; dsimp only
-  rw [show (48 : Nat) = 4 + 44 by rfl, rounds_4_step 44 16 wAbc, h4]; dsimp only
-  rw [show (44 : Nat) = 4 + 40 by rfl, rounds_4_step 40 20 wAbc, h5]; dsimp only
-  rw [show (40 : Nat) = 4 + 36 by rfl, rounds_4_step 36 24 wAbc, h6]; dsimp only
-  rw [show (36 : Nat) = 4 + 32 by rfl, rounds_4_step 32 28 wAbc, h7]; dsimp only
-  rw [show (32 : Nat) = 4 + 28 by rfl, rounds_4_step 28 32 wAbc, h8]; dsimp only
-  rw [show (28 : Nat) = 4 + 24 by rfl, rounds_4_step 24 36 wAbc, h9]; dsimp only
-  rw [show (24 : Nat) = 4 + 20 by rfl, rounds_4_step 20 40 wAbc, h10]; dsimp only
-  rw [show (20 : Nat) = 4 + 16 by rfl, rounds_4_step 16 44 wAbc, h11]; dsimp only
-  rw [show (16 : Nat) = 4 + 12 by rfl, rounds_4_step 12 48 wAbc, h12]; dsimp only
-  rw [show (12 : Nat) = 4 + 8 by rfl, rounds_4_step 8 52 wAbc, h13]; dsimp only
-  rw [show (8 : Nat) = 4 + 4 by rfl, rounds_4_step 4 56 wAbc, h14]; dsimp only
-  exact h15
+private theorem compressRounds_4_eq (idx : Nat) (w : Array UInt32)
+    (a b c d e f g h : UInt32) :
+    compressRounds 4 idx w a b c d e f g h =
+      let t1 := h + bigSigma1 e + ch32 e f g + wordAt sha256K idx + wordAt w idx
+      let t2 := bigSigma0 a + maj32 a b c
+      let t1' := g + bigSigma1 (d + t1) + ch32 (d + t1) e f +
+        wordAt sha256K (idx + 1) + wordAt w (idx + 1)
+      let t2' := bigSigma0 (t1 + t2) + maj32 (t1 + t2) a b
+      let t1'' := f + bigSigma1 (c + t1') + ch32 (c + t1') (d + t1) e +
+        wordAt sha256K (idx + 2) + wordAt w (idx + 2)
+      let t2'' := bigSigma0 (t1' + t2') + maj32 (t1' + t2') (t1 + t2) a
+      let t1''' := e + bigSigma1 (b + t1'') + ch32 (b + t1'') (c + t1') (d + t1) +
+        wordAt sha256K (idx + 3) + wordAt w (idx + 3)
+      let t2''' := bigSigma0 (t1'' + t2'') + maj32 (t1'' + t2'') (t1' + t2') (t1 + t2)
+      mkState (t1''' + t2''') (t1'' + t2'') (t1' + t2') (t1 + t2)
+        (a + t1''') (b + t1'') (c + t1') (d + t1) := by
+  unfold compressRounds
+  unfold compressRounds
+  unfold compressRounds
+  rw [show idx + 1 + 1 = idx + 2 by omega]
+  unfold compressRounds
+  rw [show idx + 2 + 1 = idx + 3 by omega]
+  rfl
 
 @[simp] theorem sha256_empty :
     (sha256 ByteArray.empty).raw =
       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" := by
+  let wEmpty : Array UInt32 := Array.mk
+    [2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     2147483648, 0, 2117632, 0, 570427392, 0, 84448578, 2147483648,
+     1476919296, 4235264, 1451269, 1711282176, 3592562048, 337794312, 3594910044, 3374850048,
+     3287351444, 676112230, 109604294, 2742808854, 1904000662, 4274181962, 2813755136, 2165675682,
+     2561075048, 62000258, 1562224585, 2975250741, 3286092305, 614207615, 3297584367, 1575308336,
+     3741240933, 748767245, 1008022316, 30329261, 369937616, 195877528, 907775968, 3526495142,
+     43741191, 1967544444, 133517113, 4161330627, 3704256008, 1581412744, 1153231965, 996066459]
+  have hExpand :
+      expandSchedule 48 16
+        #[2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] = wEmpty := by
+    rw [show (48 : Nat) = 16 + 32 by rfl, expand_add 16 32 16]
+    rw [show expandSchedule 16 16 _ =
+      #[2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        2147483648, 0, 2117632, 0, 570427392, 0, 84448578, 2147483648,
+        1476919296, 4235264, 1451269, 1711282176, 3592562048, 337794312, 3594910044, 3374850048,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] by rfl]
+    rw [show (32 : Nat) = 16 + 16 by rfl, expand_add 16 16 32]
+    rw [show expandSchedule 16 32 _ =
+      #[2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        2147483648, 0, 2117632, 0, 570427392, 0, 84448578, 2147483648,
+        1476919296, 4235264, 1451269, 1711282176, 3592562048, 337794312, 3594910044, 3374850048,
+        3287351444, 676112230, 109604294, 2742808854, 1904000662, 4274181962, 2813755136,
+        2165675682, 2561075048, 62000258, 1562224585, 2975250741, 3286092305, 614207615,
+        3297584367, 1575308336,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] by rfl]
+    rfl
+  have hRounds :
+      compressRounds 64 0 wEmpty
+        0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a
+        0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 =
+        mkState 2040978907 3717492111 1586299222 4095722474
+          3600805733 3382061760 2232532848 477227836 := by
+    have h0 : compressRounds 4 0 wEmpty 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f
+        0x9b05688c 0x1f83d9ab 0x5be0cd19 = mkState 1277422283 3299628326 2632279248 2080933965
+        808968629 1876632314 536982102 415752866 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 0 = 2147483648 by decide,
+        show wordAt wEmpty (0 + 1) = 0 by decide, show wordAt wEmpty (0 + 2) = 0 by decide,
+        show wordAt wEmpty (0 + 3) = 0 by decide]; decide
+    have h1 : compressRounds 4 4 wEmpty 1277422283 3299628326 2632279248 2080933965 808968629
+        1876632314 536982102 415752866 = mkState 2060825014 4028650896 690895682 1130821424
+        1408847307 2196627567 1332035834 3889194014 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 4 = 0 by decide,
+        show wordAt wEmpty (4 + 1) = 0 by decide, show wordAt wEmpty (4 + 2) = 0 by decide,
+        show wordAt wEmpty (4 + 3) = 0 by decide]; decide
+    have h2 : compressRounds 4 8 wEmpty 2060825014 4028650896 690895682 1130821424 1408847307
+        2196627567 1332035834 3889194014 = mkState 4114828352 361478433 4025007953 4113392549
+        3621813394 3795207118 1392976521 2058339864 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 8 = 0 by decide,
+        show wordAt wEmpty (8 + 1) = 0 by decide, show wordAt wEmpty (8 + 2) = 0 by decide,
+        show wordAt wEmpty (8 + 3) = 0 by decide]; decide
+    have h3 : compressRounds 4 12 wEmpty 4114828352 361478433 4025007953 4113392549 3621813394
+        3795207118 1392976521 2058339864 = mkState 3019933109 3096116699 1170215847 553833165
+        1555621987 483372089 725774998 3455974994 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 12 = 0 by decide,
+        show wordAt wEmpty (12 + 1) = 0 by decide, show wordAt wEmpty (12 + 2) = 0 by decide,
+        show wordAt wEmpty (12 + 3) = 0 by decide]; decide
+    have h4 : compressRounds 4 16 wEmpty 3019933109 3096116699 1170215847 553833165 1555621987
+        483372089 725774998 3455974994 = mkState 172493064 812095850 3717831211 1192056138
+        2416781228 3550010602 1619825619 1892956839 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 16 = 2147483648 by decide,
+        show wordAt wEmpty (16 + 1) = 0 by decide, show wordAt wEmpty (16 + 2) = 2117632 by decide,
+        show wordAt wEmpty (16 + 3) = 0 by decide]; decide
+    have h5 : compressRounds 4 20 wEmpty 172493064 812095850 3717831211 1192056138 2416781228
+        3550010602 1619825619 1892956839 = mkState 2556161365 1078820948 2577845017 1976037592
+        741081741 2976200464 3263666206 966081741 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 20 = 570427392 by decide,
+        show wordAt wEmpty (20 + 1) = 0 by decide,
+        show wordAt wEmpty (20 + 2) = 84448578 by decide,
+        show wordAt wEmpty (20 + 3) = 2147483648 by decide]; decide
+    have h6 : compressRounds 4 24 wEmpty 2556161365 1078820948 2577845017 1976037592 741081741
+        2976200464 3263666206 966081741 = mkState 1837942423 747317945 3317175470 2062996621
+        1726829818 2677228163 3850028020 4116679717 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 24 = 1476919296 by decide,
+        show wordAt wEmpty (24 + 1) = 4235264 by decide,
+        show wordAt wEmpty (24 + 2) = 1451269 by decide,
+        show wordAt wEmpty (24 + 3) = 1711282176 by decide]; decide
+    have h7 : compressRounds 4 28 wEmpty 1837942423 747317945 3317175470 2062996621 1726829818
+        2677228163 3850028020 4116679717 = mkState 300352095 2696613087 1926471693 1690082844
+        3151463532 1447716390 2957685293 2506713973 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 28 = 3592562048 by decide,
+        show wordAt wEmpty (28 + 1) = 337794312 by decide,
+        show wordAt wEmpty (28 + 2) = 3594910044 by decide,
+        show wordAt wEmpty (28 + 3) = 3374850048 by decide]; decide
+    have h8 : compressRounds 4 32 wEmpty 300352095 2696613087 1926471693 1690082844 3151463532
+        1447716390 2957685293 2506713973 = mkState 1679812728 1151435175 2705438357 3817927606
+        980442793 1769188034 197416927 3436338571 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 32 = 3287351444 by decide,
+        show wordAt wEmpty (32 + 1) = 676112230 by decide,
+        show wordAt wEmpty (32 + 2) = 109604294 by decide,
+        show wordAt wEmpty (32 + 3) = 2742808854 by decide]; decide
+    have h9 : compressRounds 4 36 wEmpty 1679812728 1151435175 2705438357 3817927606 980442793
+        1769188034 197416927 3436338571 = mkState 1234768305 2656625711 1457773646 2694206301
+        1902882853 2242319396 3892832895 4206914285 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 36 = 1904000662 by decide,
+        show wordAt wEmpty (36 + 1) = 4274181962 by decide,
+        show wordAt wEmpty (36 + 2) = 2813755136 by decide,
+        show wordAt wEmpty (36 + 3) = 2165675682 by decide]; decide
+    have h10 : compressRounds 4 40 wEmpty 1234768305 2656625711 1457773646 2694206301 1902882853
+        2242319396 3892832895 4206914285 = mkState 3907209042 3686090155 580450446 4270245939
+        692219050 3762306745 4123364073 2224585183 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 40 = 2561075048 by decide,
+        show wordAt wEmpty (40 + 1) = 62000258 by decide,
+        show wordAt wEmpty (40 + 2) = 1562224585 by decide,
+        show wordAt wEmpty (40 + 3) = 2975250741 by decide]; decide
+    have h11 : compressRounds 4 44 wEmpty 3907209042 3686090155 580450446 4270245939 692219050
+        3762306745 4123364073 2224585183 = mkState 911881421 1419259244 855262251 2752082644
+        3417569515 2322236082 3531982457 2855016464 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 44 = 3286092305 by decide,
+        show wordAt wEmpty (44 + 1) = 614207615 by decide,
+        show wordAt wEmpty (44 + 2) = 3297584367 by decide,
+        show wordAt wEmpty (44 + 3) = 1575308336 by decide]; decide
+    have h12 : compressRounds 4 48 wEmpty 911881421 1419259244 855262251 2752082644 3417569515
+        2322236082 3531982457 2855016464 = mkState 3579709122 3244542753 2543384045 1655188062
+        2710884687 906398686 3909789552 1286303114 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 48 = 3741240933 by decide,
+        show wordAt wEmpty (48 + 1) = 748767245 by decide,
+        show wordAt wEmpty (48 + 2) = 1008022316 by decide,
+        show wordAt wEmpty (48 + 3) = 30329261 by decide]; decide
+    have h13 : compressRounds 4 52 wEmpty 3579709122 3244542753 2543384045 1655188062 2710884687
+        906398686 3909789552 1286303114 = mkState 23298068 749689034 974034039 2981272720
+        2918796810 3850954136 4254700398 1134943992 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 52 = 369937616 by decide,
+        show wordAt wEmpty (52 + 1) = 195877528 by decide,
+        show wordAt wEmpty (52 + 2) = 907775968 by decide,
+        show wordAt wEmpty (52 + 3) = 3526495142 by decide]; decide
+    have h14 : compressRounds 4 56 wEmpty 23298068 749689034 974034039 2981272720 2918796810
+        3850954136 4254700398 1134943992 = mkState 71572494 3911429062 3891021244 2126991890
+        2867830852 148956906 3802734300 2035393328 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 56 = 43741191 by decide,
+        show wordAt wEmpty (56 + 1) = 1967544444 by decide,
+        show wordAt wEmpty (56 + 2) = 133517113 by decide,
+        show wordAt wEmpty (56 + 3) = 4161330627 by decide]; decide
+    have h15 : compressRounds 4 60 wEmpty 71572494 3911429062 3891021244 2126991890 2867830852
+        148956906 3802734300 2035393328 = mkState 2040978907 3717492111 1586299222 4095722474
+        3600805733 3382061760 2232532848 477227836 := by
+      rw [compressRounds_4_eq, show wordAt wEmpty 60 = 3704256008 by decide,
+        show wordAt wEmpty (60 + 1) = 1581412744 by decide,
+        show wordAt wEmpty (60 + 2) = 1153231965 by decide,
+        show wordAt wEmpty (60 + 3) = 996066459 by decide]; decide
+    rw [show (64 : Nat) = 4 + 60 by rfl, rounds_4_step 60 0 wEmpty, h0]; dsimp only
+    rw [show (60 : Nat) = 4 + 56 by rfl, rounds_4_step 56 4 wEmpty, h1]; dsimp only
+    rw [show (56 : Nat) = 4 + 52 by rfl, rounds_4_step 52 8 wEmpty, h2]; dsimp only
+    rw [show (52 : Nat) = 4 + 48 by rfl, rounds_4_step 48 12 wEmpty, h3]; dsimp only
+    rw [show (48 : Nat) = 4 + 44 by rfl, rounds_4_step 44 16 wEmpty, h4]; dsimp only
+    rw [show (44 : Nat) = 4 + 40 by rfl, rounds_4_step 40 20 wEmpty, h5]; dsimp only
+    rw [show (40 : Nat) = 4 + 36 by rfl, rounds_4_step 36 24 wEmpty, h6]; dsimp only
+    rw [show (36 : Nat) = 4 + 32 by rfl, rounds_4_step 32 28 wEmpty, h7]; dsimp only
+    rw [show (32 : Nat) = 4 + 28 by rfl, rounds_4_step 28 32 wEmpty, h8]; dsimp only
+    rw [show (28 : Nat) = 4 + 24 by rfl, rounds_4_step 24 36 wEmpty, h9]; dsimp only
+    rw [show (24 : Nat) = 4 + 20 by rfl, rounds_4_step 20 40 wEmpty, h10]; dsimp only
+    rw [show (20 : Nat) = 4 + 16 by rfl, rounds_4_step 16 44 wEmpty, h11]; dsimp only
+    rw [show (16 : Nat) = 4 + 12 by rfl, rounds_4_step 12 48 wEmpty, h12]; dsimp only
+    rw [show (12 : Nat) = 4 + 8 by rfl, rounds_4_step 8 52 wEmpty, h13]; dsimp only
+    rw [show (8 : Nat) = 4 + 4 by rfl, rounds_4_step 4 56 wEmpty, h14]; dsimp only
+    exact h15
   unfold sha256
   simp only [ContentDigest.ofProof_raw]
   unfold sha256DigestBytes
   rw [show ByteArray.empty.size / 64 = 0 by rfl]; dsimp only [compressFullBlocks]
-  rw [show (buildPaddedTail ByteArray.empty).size / 64 = 1 by rw [buildPaddedTail_size_short _ (by decide)]]
+  rw [show (buildPaddedTail ByteArray.empty).size / 64 = 1 by
+    rw [buildPaddedTail_size_short _ (by decide)]]
   simp only [compressFullBlocks, compressBlock, Nat.zero_mul, fill_buildPaddedTail_empty,
-    sha256_expand_empty, sha256InitState, mkState, sha256_empty_rounds]
+    hExpand, sha256InitState, mkState, hRounds]
   rfl
 
 @[simp] theorem sha256_abc :
     (sha256 "abc".toUTF8).raw =
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" := by
+  let wAbc : Array UInt32 := Array.mk
+    [1633837952, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24,
+     1633837952, 983040, 2108187653, 1610613702, 1050508152, 25426944, 316456923, 3806512014,
+     3357629466, 3073800610, 3854317833, 845560923, 2636160359, 3968280267, 1881225380,
+     3552024379, 2482346367, 996719219, 2952069057, 4043988066, 176896406, 1924104970,
+     2483675966, 610538786, 2672279444, 4037431130, 1042573945, 657669027, 206005234,
+     2215296807, 2049510749, 106709978, 4215179723, 3430291419, 3118885940, 2845390439,
+     2226839261, 3256115900, 344409900, 2987358873, 4015503821, 3957764664, 2682456414,
+     2025622859, 2755645205, 1720397816, 4004225740, 313650667]
+  have hExpand :
+      expandSchedule 48 16
+        #[1633837952, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] = wAbc := by
+    rw [show (48 : Nat) = 16 + 32 by rfl, expand_add 16 32 16]
+    rw [show expandSchedule 16 16 _ =
+      #[1633837952, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24,
+        1633837952, 983040, 2108187653, 1610613702, 1050508152, 25426944, 316456923, 3806512014,
+        3357629466, 3073800610, 3854317833, 845560923, 2636160359, 3968280267, 1881225380,
+        3552024379,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] by rfl]
+    rw [show (32 : Nat) = 16 + 16 by rfl, expand_add 16 16 32]
+    rw [show expandSchedule 16 32 _ =
+      #[1633837952, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24,
+        1633837952, 983040, 2108187653, 1610613702, 1050508152, 25426944, 316456923, 3806512014,
+        3357629466, 3073800610, 3854317833, 845560923, 2636160359, 3968280267, 1881225380,
+        3552024379, 2482346367, 996719219, 2952069057, 4043988066, 176896406, 1924104970,
+        2483675966, 610538786, 2672279444, 4037431130, 1042573945, 657669027, 206005234,
+        2215296807, 2049510749, 106709978,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] by rfl]
+    rfl
+  have hRounds :
+      compressRounds 64 0 wAbc
+        0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a
+        0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 =
+        mkState 1349398616 3550093669 80891244 3093179625
+          1593118500 4212265488 2492278198 2518632596 := by
+    have h0 : compressRounds 4 0 wAbc 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f
+        0x9b05688c 0x1f83d9ab 0x5be0cd19 = mkState 3578852966 3368241063 1516951981 1567288269
+        618661968 4180228587 2026797449 4197074466 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 0 = 1633837952 by decide,
+        show wordAt wAbc (0 + 1) = 0 by decide, show wordAt wAbc (0 + 2) = 0 by decide,
+        show wordAt wAbc (0 + 3) = 0 by decide]; decide
+    have h1 : compressRounds 4 4 wAbc 3578852966 3368241063 1516951981 1567288269 618661968
+        4180228587 2026797449 4197074466 = mkState 2241887071 3842179968 725748213 71342698
+        207977081 2603066369 1900175533 1135452741 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 4 = 0 by decide,
+        show wordAt wAbc (4 + 1) = 0 by decide, show wordAt wAbc (4 + 2) = 0 by decide,
+        show wordAt wAbc (4 + 3) = 0 by decide]; decide
+    have h2 : compressRounds 4 8 wAbc 2241887071 3842179968 725748213 71342698 207977081
+        2603066369 1900175533 1135452741 = mkState 4146054569 1201185780 2357671019 2382687417
+        2171590377 1131095016 482944406 852110732 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 8 = 0 by decide,
+        show wordAt wAbc (8 + 1) = 0 by decide, show wordAt wAbc (8 + 2) = 0 by decide,
+        show wordAt wAbc (8 + 3) = 0 by decide]; decide
+    have h3 : compressRounds 4 12 wAbc 4146054569 1201185780 2357671019 2382687417 2171590377
+        1131095016 482944406 852110732 = mkState 2969183118 3227803614 3643992854 2274437520
+        123276749 194179596 1952073950 509051416 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 12 = 0 by decide,
+        show wordAt wAbc (12 + 1) = 0 by decide, show wordAt wAbc (12 + 2) = 0 by decide,
+        show wordAt wAbc (12 + 3) = 24 by decide]; decide
+    have h4 : compressRounds 4 16 wAbc 2969183118 3227803614 3643992854 2274437520 123276749
+        194179596 1952073950 509051416 = mkState 3790736435 4269243327 3271285201 567974555
+        2959311225 3431569761 2221859924 2150900380 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 16 = 1633837952 by decide,
+        show wordAt wAbc (16 + 1) = 983040 by decide,
+        show wordAt wAbc (16 + 2) = 2108187653 by decide,
+        show wordAt wAbc (16 + 3) = 1610613702 by decide]; decide
+    have h5 : compressRounds 4 20 wAbc 3790736435 4269243327 3271285201 567974555 2959311225
+        3431569761 2221859924 2150900380 = mkState 3319086477 2812502591 3261099373 2647034723
+        2856829767 1240797514 3777329520 2329577776 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 20 = 1050508152 by decide,
+        show wordAt wAbc (20 + 1) = 25426944 by decide,
+        show wordAt wAbc (20 + 2) = 316456923 by decide,
+        show wordAt wAbc (20 + 3) = 3806512014 by decide]; decide
+    have h6 : compressRounds 4 24 wAbc 3319086477 2812502591 3261099373 2647034723 2856829767
+        1240797514 3777329520 2329577776 = mkState 2010346792 3056518332 3454534525 472655928
+        3992961016 3343672598 339230094 673443729 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 24 = 3357629466 by decide,
+        show wordAt wAbc (24 + 1) = 3073800610 by decide,
+        show wordAt wAbc (24 + 2) = 3854317833 by decide,
+        show wordAt wAbc (24 + 3) = 845560923 by decide]; decide
+    have h7 : compressRounds 4 28 wAbc 2010346792 3056518332 3454534525 472655928 3992961016
+        3343672598 339230094 673443729 = mkState 1941126133 3935906338 2684750640 909411017
+        3126399250 17410874 2917635127 1628611511 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 28 = 2636160359 by decide,
+        show wordAt wAbc (28 + 1) = 3968280267 by decide,
+        show wordAt wAbc (28 + 2) = 1881225380 by decide,
+        show wordAt wAbc (28 + 3) = 3552024379 by decide]; decide
+    have h8 : compressRounds 4 32 wAbc 1941126133 3935906338 2684750640 909411017 3126399250
+        17410874 2917635127 1628611511 = mkState 1705037796 2846323596 4267724277 2564891911
+        4105175766 140458035 1495571923 2631529974 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 32 = 2482346367 by decide,
+        show wordAt wAbc (32 + 1) = 996719219 by decide,
+        show wordAt wAbc (32 + 2) = 2952069057 by decide,
+        show wordAt wAbc (32 + 3) = 4043988066 by decide]; decide
+    have h9 : compressRounds 4 36 wAbc 1705037796 2846323596 4267724277 2564891911 4105175766
+        140458035 1495571923 2631529974 = mkState 2045405306 1841658506 887035396 1101421745
+        519815328 4034403272 2768741693 124953195 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 36 = 176896406 by decide,
+        show wordAt wAbc (36 + 1) = 1924104970 by decide,
+        show wordAt wAbc (36 + 2) = 2483675966 by decide,
+        show wordAt wAbc (36 + 3) = 610538786 by decide]; decide
+    have h10 : compressRounds 4 40 wAbc 2045405306 1841658506 887035396 1101421745 519815328
+        4034403272 2768741693 124953195 = mkState 2638983059 397020670 3745932591 3597076326
+        4255271982 3737995029 2206934801 641019235 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 40 = 2672279444 by decide,
+        show wordAt wAbc (40 + 1) = 4037431130 by decide,
+        show wordAt wAbc (40 + 2) = 1042573945 by decide,
+        show wordAt wAbc (40 + 3) = 657669027 by decide]; decide
+    have h11 : compressRounds 4 44 wAbc 2638983059 397020670 3745932591 3597076326 4255271982
+        3737995029 2206934801 641019235 = mkState 1098003085 2706117808 1923828625 643991573
+        4274981830 3581645993 3077922209 2819559920 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 44 = 206005234 by decide,
+        show wordAt wAbc (44 + 1) = 2215296807 by decide,
+        show wordAt wAbc (44 + 2) = 2049510749 by decide,
+        show wordAt wAbc (44 + 3) = 106709978 by decide]; decide
+    have h12 : compressRounds 4 48 wAbc 1098003085 2706117808 1923828625 643991573 4274981830
+        3581645993 3077922209 2819559920 = mkState 2288941602 2047150241 4045142696 91585771
+        1227037726 1391578359 1851537676 3178315832 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 48 = 4215179723 by decide,
+        show wordAt wAbc (48 + 1) = 3430291419 by decide,
+        show wordAt wAbc (48 + 2) = 3118885940 by decide,
+        show wordAt wAbc (48 + 3) = 2845390439 by decide]; decide
+    have h13 : compressRounds 4 52 wAbc 2288941602 2047150241 4045142696 91585771 1227037726
+        1391578359 1851537676 3178315832 = mkState 952932627 1053056219 4117770203 270520975
+        1422599787 3842906959 2672265155 1386118400 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 52 = 2226839261 by decide,
+        show wordAt wAbc (52 + 1) = 3256115900 by decide,
+        show wordAt wAbc (52 + 2) = 344409900 by decide,
+        show wordAt wAbc (52 + 3) = 2987358873 by decide]; decide
+    have h14 : compressRounds 4 56 wAbc 952932627 1053056219 4117770203 270520975 1422599787
+        3842906959 2672265155 1386118400 = mkState 3064893439 4290184306 3227702383 4241590395
+        2988158269 1837350854 2118385806 2606665836 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 56 = 4015503821 by decide,
+        show wordAt wAbc (56 + 1) = 3957764664 by decide,
+        show wordAt wAbc (56 + 2) = 2682456414 by decide,
+        show wordAt wAbc (56 + 3) = 2025622859 by decide]; decide
+    have h15 : compressRounds 4 60 wAbc 3064893439 4290184306 3227702383 4241590395 2988158269
+        1837350854 2118385806 2606665836 = mkState 1349398616 3550093669 80891244 3093179625
+        1593118500 4212265488 2492278198 2518632596 := by
+      rw [compressRounds_4_eq, show wordAt wAbc 60 = 2755645205 by decide,
+        show wordAt wAbc (60 + 1) = 1720397816 by decide,
+        show wordAt wAbc (60 + 2) = 4004225740 by decide,
+        show wordAt wAbc (60 + 3) = 313650667 by decide]; decide
+    rw [show (64 : Nat) = 4 + 60 by rfl, rounds_4_step 60 0 wAbc, h0]; dsimp only
+    rw [show (60 : Nat) = 4 + 56 by rfl, rounds_4_step 56 4 wAbc, h1]; dsimp only
+    rw [show (56 : Nat) = 4 + 52 by rfl, rounds_4_step 52 8 wAbc, h2]; dsimp only
+    rw [show (52 : Nat) = 4 + 48 by rfl, rounds_4_step 48 12 wAbc, h3]; dsimp only
+    rw [show (48 : Nat) = 4 + 44 by rfl, rounds_4_step 44 16 wAbc, h4]; dsimp only
+    rw [show (44 : Nat) = 4 + 40 by rfl, rounds_4_step 40 20 wAbc, h5]; dsimp only
+    rw [show (40 : Nat) = 4 + 36 by rfl, rounds_4_step 36 24 wAbc, h6]; dsimp only
+    rw [show (36 : Nat) = 4 + 32 by rfl, rounds_4_step 32 28 wAbc, h7]; dsimp only
+    rw [show (32 : Nat) = 4 + 28 by rfl, rounds_4_step 28 32 wAbc, h8]; dsimp only
+    rw [show (28 : Nat) = 4 + 24 by rfl, rounds_4_step 24 36 wAbc, h9]; dsimp only
+    rw [show (24 : Nat) = 4 + 20 by rfl, rounds_4_step 20 40 wAbc, h10]; dsimp only
+    rw [show (20 : Nat) = 4 + 16 by rfl, rounds_4_step 16 44 wAbc, h11]; dsimp only
+    rw [show (16 : Nat) = 4 + 12 by rfl, rounds_4_step 12 48 wAbc, h12]; dsimp only
+    rw [show (12 : Nat) = 4 + 8 by rfl, rounds_4_step 8 52 wAbc, h13]; dsimp only
+    rw [show (8 : Nat) = 4 + 4 by rfl, rounds_4_step 4 56 wAbc, h14]; dsimp only
+    exact h15
   unfold sha256
   simp only [ContentDigest.ofProof_raw]
   unfold sha256DigestBytes
   rw [show "abc".toUTF8.size / 64 = 0 by rfl]; dsimp only [compressFullBlocks]
-  rw [show (buildPaddedTail "abc".toUTF8).size / 64 = 1 by rw [buildPaddedTail_size_short _ (by decide)]]
+  rw [show (buildPaddedTail "abc".toUTF8).size / 64 = 1 by
+    rw [buildPaddedTail_size_short _ (by decide)]]
   simp only [compressFullBlocks, compressBlock, Nat.zero_mul, fill_buildPaddedTail_abc,
-    sha256_expand_abc, sha256InitState, mkState, sha256_abc_rounds]
+    hExpand, sha256InitState, mkState, hRounds]
   rfl
 
 /-- Maximum directory traversal depth for content-addressed repo-fixpoint hashing. -/

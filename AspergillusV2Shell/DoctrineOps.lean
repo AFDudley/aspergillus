@@ -1746,8 +1746,9 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
     (AspergillusV2.SurfaceDoctrine.checkUnanchoredEmitters env bg.domainPureModules allLocalMods anchoredEmitterMods).map
       (·.toViolationWithTags .unanchoredEmitter .deadParallelSurface)
   let deadSurfaceViols :=
-    (AspergillusV2.SurfaceDoctrine.checkDeadParallelSurfaces env bg.domainPureModules allLocalMods
-      (dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules ++ bg.testModules))).map
+    (AspergillusV2.SurfaceDoctrine.checkDeadParallelSurfaces env bg.domainPureModules
+      allLocalMods (dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules))
+      bg.testModules).map
       (·.toViolationWithTags .unanchoredEmitter .deadParallelSurface)
   let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
@@ -1891,23 +1892,26 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
       else
         pure (pkgInvariantsMdPath, .absent)
     | p => pure (pkgInvariantsMdPath, p)
-  let (ledgerViols, ledgerAnchoredDecls) ← do
+  let runtimeReachable :=
+    AspergillusV2.ReachabilityAndLedger.computeRuntimeReachable env bg
+  let defaultTargetSet : Std.HashSet String :=
+    disc.snapshot.defaultTargets.foldl (fun s t => s.insert t.raw) {}
+  let ledgerViols ← do
     match invProbe with
     | .regularFile =>
       let rawMd ← tryIO "ledger: " envRemedy (IO.FS.readFile invariantsMdPath)
       match NonEmptyText.parse rawMd with
       | .ok mdNE =>
         let lFindings :=
-          AspergillusV2.ReachabilityAndLedger.checkInvariantLedgerCoverage env prodLedgerMods mdNE
-        let anchored :=
-          AspergillusV2.ReachabilityAndLedger.extractEnforcesDeclNames env prodLedgerMods
-        pure (lFindings.map (·.toViolationWithTag .incompleteInvariantLedger), anchored)
-      | .error _ => pure ([], [])
-    | _ => pure ([], [])
+          AspergillusV2.ReachabilityAndLedger.checkInvariantLedgerCoverage
+            env prodLedgerMods mdNE runtimeReachable defaultTargetSet bg
+        pure (lFindings.map (·.toViolationWithTag .incompleteInvariantLedger))
+      | .error _ => pure []
+    | _ => pure []
 
   let priorViolations := specificViolations ++ roleAllowlistViols
   let reachFindings :=
-    AspergillusV2.ReachabilityAndLedger.checkMainReachability env disc.snapshot bg ledgerAnchoredDecls
+    AspergillusV2.ReachabilityAndLedger.checkMainReachability env disc.snapshot bg
   let reachViols :=
     (AspergillusV2.ReachabilityAndLedger.filterSubsumedReachabilityFindings priorViolations reachFindings).map
       (·.toViolationWithTag .unreachableRuntimeDecl)

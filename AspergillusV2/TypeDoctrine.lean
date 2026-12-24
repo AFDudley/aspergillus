@@ -2983,6 +2983,13 @@ private def isTerminationOrderConclusion (ty : Expr) : Bool :=
     h == ``Prod.Lex || h == ``InvImage || h == ``WellFounded
   | _ => false
 
+private def isMatchSplitterForPrivateMatcher (env : Environment) (nm : Name)
+    (dv : DefinitionVal) : Bool :=
+  let up := (userName nm).getPrefix
+  isMotiveEliminatorType dv.type &&
+  dv.value.getUsedConstants.any fun c =>
+    isMatchAuxDecl env c && userName c == up
+
 /-- Single authoritative structural classifier for Lean 4 compiler- and kernel-synthesized
     auxiliary declarations. Uses ZERO string-suffix or component-name skip lists and is
     strictly `loadExts := false`-safe (inspects only `env.constants`, `env.header`,
@@ -3008,7 +3015,10 @@ def isStructuralAuxDecl (env : Environment) (nm : Name) : Bool :=
         true
       else
         match parentConst? env nm with
-        | none => false
+        | none =>
+          match ci with
+          | .defnInfo dv => isMatchSplitterForPrivateMatcher env nm dv
+          | _            => false
         | some (p, pci) =>
           if Lean.isAuxRecursor env p || Lean.isNoConfusion env p || isMatchAuxDecl env p then
             match ci with

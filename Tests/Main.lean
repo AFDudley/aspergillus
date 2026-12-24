@@ -6311,6 +6311,113 @@ private def runNestedMonorepoAndPinnedExtE2E (ops : HarnessOps) (bin template sc
     let _ ← (IO.FS.removeDirAll mono).toBaseIO
     let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
 
+/-- E2E regression for dead-proof-island closure, `@[export]` FFI roots, and `Tests.*` exclusion
+    from `checkDeadParallelSurfaces`:
+    (a) `@[export my_ffi_fn]` in an `.exeOnly` library seeds runtime reachability and anchors
+        `/-- Enforces: ... -/` theorems even when uncalled by `Main.main` → PASS;
+    (b) a dead proof island (`def deadHelper` + `/-- Enforces: INV-DEAD-01 -/ theorem deadHelper_ok`
+        and type-only `inductive DeadMode` + `/-- Enforces: INV-DEAD-02 -/ theorem deadMode_ok`)
+        not reachable from `Main.main` or `@[export]` → FAIL;
+    (c) a parallel surface table referenced ONLY from `Tests/Main.lean` → FAIL. -/
+private def runDeadProofIslandAndExportRootE2E (ops : HarnessOps) (bin scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let buildAndCheck (dirName label : String) (files : List (String × String)) :
+      IO (Except String Verdict) := do
+    let base := scratch / dirName
+    try
+      IO.FS.createDirAll base
+      let baseFiles := [
+        ("lean-toolchain", "leanprover/lean4:v4.35.0\n"),
+        (".gitignore", ".lake/\n")
+      ] ++ files
+      for (rel, content) in baseFiles do
+        applyEdit base (.write rel content)
+      initGitRepo ops base label
+      let built ← runIn ops base "lake" #["build"] lakeEnv
+      if built.exitCode != 0 then
+        return .error (failureText s!"{label} lake build" built)
+      runCheck ops bin base lakeEnv
+    finally
+      let _ ← (IO.FS.removeDirAll base).toBaseIO
+  let mkExeOnlyLake (pkg lib app testExe : String) : String :=
+    mkStrictLakefile pkg [app, testExe] testExe [] [lib]
+      [(app, "Main"), (testExe, "Tests.Main")]
+  let resA ← buildAndCheck "export-ffi-root-pos" "export ffi root positive" [
+    ("lakefile.toml", mkExeOnlyLake "ffiapp" "FfiCore" "ffi_app" "ffi_tests"),
+    ("docs/invariants.md",
+      "# Invariants\n\n" ++
+      "- **INV-FFI-01** (`machine-clause`, rung: `Proof`): FFI entrypoint invariant.\n"),
+    ("FfiCore.lean",
+      "namespace FfiCore\n\n" ++
+      "def helperCalledByExport (n : Nat) : Nat := n + 1\n\n" ++
+      "@[export my_ffi_fn]\n" ++
+      "def ffiEntry (n : Nat) : Nat := helperCalledByExport n\n\n" ++
+      "/-- Enforces: INV-FFI-01 -/\n" ++
+      "theorem ffiEntry_ok (n : Nat) : ffiEntry n = n + 1 := rfl\n\n" ++
+      "end FfiCore\n"),
+    ("Main.lean", "import FfiCore\n\ndef main : IO UInt32 := pure 0\n"),
+    ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")]
+  match resA with
+  | .error e => return .error s!"(a) @[export] root: {e}"
+  | .ok v =>
+    if let .error m := expectClean v then
+      return .error s!"(a) @[export] root expected clean: {m}"
+  let resB ← buildAndCheck "dead-proof-island-neg" "dead proof island negative" [
+    ("lakefile.toml", mkExeOnlyLake "deadapp" "DeadCore" "dead_app" "dead_tests"),
+    ("docs/invariants.md",
+      "# Invariants\n\n" ++
+      "- **INV-DEAD-01** (`machine-clause`, rung: `Proof`): dead helper island.\n" ++
+      "- **INV-DEAD-02** (`machine-clause`, rung: `Proof`): dead type island.\n"),
+    ("DeadCore.lean",
+      "namespace DeadCore\n\n" ++
+      "def liveStep (n : Nat) : Nat := n + 2\n\n" ++
+      "def deadHelper (n : Nat) : Nat := n + 1\n\n" ++
+      "/-- Enforces: INV-DEAD-01 -/\n" ++
+      "theorem deadHelper_ok (n : Nat) : deadHelper n = n + 1 := rfl\n\n" ++
+      "inductive DeadMode where\n  | left\n  | right\n\n" ++
+      "/-- Enforces: INV-DEAD-02 -/\n" ++
+      "theorem deadMode_ok (m : DeadMode) : m = m := rfl\n\n" ++
+      "end DeadCore\n"),
+    ("Main.lean",
+      "import DeadCore\n\ndef main : IO UInt32 := do\n" ++
+      "  let _ := DeadCore.liveStep 1\n  pure 0\n"),
+    ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")]
+  match resB with
+  | .error e => return .error s!"(b) dead proof island: {e}"
+  | .ok v =>
+    let okB :=
+      v.exitCode != 0 && !v.ok && !v.tags.isEmpty &&
+      hasSub v.raw "deadHelper" && hasSub v.raw "deadHelper_ok" &&
+      hasSub v.raw "deadMode_ok" && hasSub v.raw "dead proof island"
+    if !okB then
+      return .error s!"(b) dead proof island was not rejected as expected\n{v.raw}"
+  let resC ← buildAndCheck "dead-surface-test-only-neg" "dead surface test-only negative" [
+    ("lakefile.toml", mkStrictLakefile "surfapp" ["SurfCore", "surf_app", "surf_tests"]
+      "surf_tests" [] ["SurfCore"] [("surf_app", "Main"), ("surf_tests", "Tests.Main")]),
+    ("SurfCore.lean",
+      "namespace SurfCore\n\n" ++
+      "inductive SurfMode where\n  | alpha\n  | beta\n\n" ++
+      "def SurfMode.emit : SurfMode → String\n" ++
+      "  | .alpha => \"alpha\"\n  | .beta  => \"beta\"\n\n" ++
+      "end SurfCore\n"),
+    ("Main.lean", "import SurfCore\n\ndef main : IO UInt32 := pure 0\n"),
+    ("Tests/Main.lean",
+      "import SurfCore\n\n" ++
+      "def testOnlySurfaceCall : IO UInt32 := do\n" ++
+      "  let _ := SurfCore.SurfMode.emit .alpha\n" ++
+      "  let _ ← IO.getEnv \"HOME\"\n" ++
+      "  pure 0\n\n" ++
+      "def main : IO UInt32 := testOnlySurfaceCall\n")]
+  match resC with
+  | .error e => return .error s!"(c) test-only parallel surface: {e}"
+  | .ok v =>
+    let okC :=
+      v.exitCode != 0 && !v.ok && !v.tags.isEmpty &&
+      hasSub v.raw "SurfMode.emit" && hasSub v.raw "surface table"
+    if !okC then
+      return .error s!"(c) test-only parallel surface was not rejected as expected\n{v.raw}"
+  return .ok ()
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -6430,6 +6537,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperGenericSopArbitraryNamesE2E ops bin template scratch lakeEnv),
     ("temper-generic-sop-traps / Family 1 semantic soundness negative E2E (constant hash, reversed Ord, unconditional error parser preserved verbatim)",
       runTemperGenericSopSemanticTrapsE2E ops bin template scratch lakeEnv),
+    ("dead-proof-island / @[export] FFI root, dead proof island, and Tests.*-only surface",
+      runDeadProofIslandAndExportRootE2E ops bin scratch lakeEnv),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
       runCounterexampleGenContracts scratch)]
   let maxWorkers ← resolveMaxWorkers

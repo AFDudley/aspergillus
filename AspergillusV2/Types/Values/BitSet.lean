@@ -922,65 +922,40 @@ def lexLt (a b : PackedBitSet) : Bool :=
   else if hsz : a.words.size = b.words.size then lexLtWords a.words b.words hsz 0
   else false
 
-private def findFirstDiffBitGo (a b : PackedBitSet) (i : Nat) : Option Nat :=
-  if _h : i < a.universeBits then
-    if a.get i != b.get i then some i
-    else findFirstDiffBitGo a b (i + 1)
-  else none
-termination_by a.universeBits - i
-
-private theorem findFirstDiffBitGo_spec {a b : PackedBitSet} (i : Nat) :
-    match findFirstDiffBitGo a b i with
-    | some k => i ≤ k ∧ k < a.universeBits ∧ a.get k ≠ b.get k ∧
-                (∀ j, i ≤ j → j < k → a.get j = b.get j)
-    | none => ∀ j, i ≤ j → j < a.universeBits → a.get j = b.get j := by
+private theorem exists_first_diff_bit_from {a b : PackedBitSet} (i : Nat)
+    (hdiff : ∃ k, i ≤ k ∧ k < a.universeBits ∧ a.get k ≠ b.get k) :
+    ∃ k, i ≤ k ∧ k < a.universeBits ∧ a.get k ≠ b.get k ∧
+      (∀ j, i ≤ j → j < k → a.get j = b.get j) := by
   by_cases hi : i < a.universeBits
   · by_cases hne : a.get i = b.get i
-    · have hstep : findFirstDiffBitGo a b i = findFirstDiffBitGo a b (i + 1) := by
-        rw [findFirstDiffBitGo]; simp [hi, hne]
-      rw [hstep]
-      have ih := findFirstDiffBitGo_spec (a := a) (b := b) (i + 1)
-      cases hres : findFirstDiffBitGo a b (i + 1) with
-      | some k =>
-        rw [hres] at ih
-        rcases ih with ⟨h1, h2, h3, h4⟩
-        refine ⟨by omega, h2, h3, fun j hj1 hj2 => ?_⟩
-        by_cases hj : j = i
-        · subst hj; exact hne
-        · exact h4 j (by omega) hj2
-      | none =>
-        rw [hres] at ih
-        intro j hj1 hj2
-        by_cases hj : j = i
-        · subst hj; exact hne
-        · exact ih j (by omega) hj2
-    · have hstep : findFirstDiffBitGo a b i = some i := by
-        rw [findFirstDiffBitGo]; simp [hi, hne]
-      rw [hstep]
-      exact ⟨Nat.le_refl _, hi, hne, fun j h1 h2 => by omega⟩
-  · have hstep : findFirstDiffBitGo a b i = none := by
-      rw [findFirstDiffBitGo]; simp [hi]
-    rw [hstep]
-    intro j h1 h2; omega
+    · have hnext : ∃ k, i + 1 ≤ k ∧ k < a.universeBits ∧ a.get k ≠ b.get k := by
+        rcases hdiff with ⟨k, hk1, hk2, hk3⟩
+        by_cases heq : k = i
+        · subst heq; exact absurd hne hk3
+        · exact ⟨k, by omega, hk2, hk3⟩
+      rcases exists_first_diff_bit_from (i + 1) hnext with ⟨k, h1, h2, h3, h4⟩
+      refine ⟨k, by omega, h2, h3, fun j hj1 hj2 => ?_⟩
+      by_cases hj : j = i
+      · subst hj; exact hne
+      · exact h4 j (by omega) hj2
+    · exact ⟨i, Nat.le_refl _, hi, hne, fun j h1 h2 => by omega⟩
+  · rcases hdiff with ⟨k, hk1, hk2, _⟩
+    omega
 termination_by a.universeBits - i
 
 private theorem exists_first_diff_bit {a b : PackedBitSet} (hu : a.universeBits = b.universeBits)
     (hne : a ≠ b) :
     ∃ i, i < a.universeBits ∧ a.get i ≠ b.get i ∧ (∀ j < i, a.get j = b.get j) := by
-  have hspec := findFirstDiffBitGo_spec (a := a) (b := b) 0
-  cases hres : findFirstDiffBitGo a b 0 with
-  | some k =>
-    rw [hres] at hspec
-    exact ⟨k, hspec.2.1, hspec.2.2.1, fun j hj => hspec.2.2.2 j (Nat.zero_le _) hj⟩
-  | none =>
-    rw [hres] at hspec
-    exfalso
-    apply hne
-    apply ext_of_get hu
-    intro j
-    by_cases hj : j < a.universeBits
-    · exact hspec j (Nat.zero_le _) hj
-    · rw [a.get_eq_false_of_ge j (by omega), b.get_eq_false_of_ge j (by omega)]
+  have hdiff : ∃ k, 0 ≤ k ∧ k < a.universeBits ∧ a.get k ≠ b.get k :=
+    Classical.byContradiction fun hall => by
+      apply hne
+      apply ext_of_get hu
+      intro j
+      by_cases hj : j < a.universeBits
+      · exact Classical.byContradiction fun hneq => hall ⟨j, Nat.zero_le _, hj, hneq⟩
+      · rw [a.get_eq_false_of_ge j (by omega), b.get_eq_false_of_ge j (by omega)]
+  rcases exists_first_diff_bit_from 0 hdiff with ⟨k, _, h2, h3, h4⟩
+  exact ⟨k, h2, h3, fun j hj => h4 j (Nat.zero_le _) hj⟩
 
 theorem lexLt_iff_bitLexRank_lt {a b : PackedBitSet} (hu : a.universeBits = b.universeBits) :
     a.lexLt b = true ↔ a.bitLexRank < b.bitLexRank := by

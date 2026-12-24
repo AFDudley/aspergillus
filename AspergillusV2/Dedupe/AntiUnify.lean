@@ -962,8 +962,13 @@ structure AntiUnifyPairResult where
 /-- Run linear-time higher-order pattern anti-unification on two `parametric` `DedupeIR` DAGs. -/
 def antiUnifyPair (lhs rhs : DedupeIR) : AntiUnifyPairResult :=
   let (rootId, stEnd) := antiUnifyGo lhs.nodes rhs.nodes lhs.root.val rhs.root.val 0 initAuState
-  let (nodes, _, _, _, holesRev, lhsBindsRev, rhsBindsRev) := stEnd
-  { skeleton    := { channel := lhs.channel, nodes := nodes, root := rootId, holes := holesRev.reverse }
+  let (nodes, _, _, _, _, lhsBindsRev, rhsBindsRev) := stEnd
+  { skeleton    := {
+      channel := lhs.channel
+      nodes   := nodes
+      root    := rootId
+      holes   := (auHolesRev stEnd).reverse
+    }
     lhsBindings := lhsBindsRev.reverse
     rhsBindings := rhsBindsRev.reverse }
 
@@ -1310,7 +1315,6 @@ theorem antiUnify_self_no_holes (ir : DedupeIR)
   have h := antiUnifyGo_self_preserves_holes ir.nodes hOrd ir.root.val 0 hRoot initAuState
   unfold antiUnifyPair
   dsimp only
-  simp only [auHolesRev] at h
   rw [h]
   rfl
 
