@@ -6423,6 +6423,123 @@ private def runNestedMonorepoAndPinnedExtE2E (ops : HarnessOps) (bin template sc
     let _ ← (IO.FS.removeDirAll mono).toBaseIO
     let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
 
+/-- End-to-end CLI verification of guarded-subtree path dependencies (`subtrees.tsv`):
+    (1) `app_pkg` depending on `../guarded_lib` via `path` passes `check --package app_pkg` even
+        when `guarded_lib` has `rawPrimitiveInDomainType` and no `.setup.json`, and caches
+        `--replay-external`;
+    (2) running `check --package guarded_lib` directly still inspects `guarded_lib` locally and
+        refuses `rawPrimitiveInDomainType`;
+    (3) `sorryAx` reachable from `app_pkg` through `guarded_lib` is still refused by
+        `checkEnvironment` (`sorryInDeclaration`). -/
+private def runGuardedSubtreeDepE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let mono := scratch / s!"guarded-sub-mono-{nonce}"
+  let stateHome := scratch / s!"guarded-sub-state-{nonce}"
+  let fakeHome := stateHome / "home"
+  let (appDir, guardDir) := (mono / "app_pkg", mono / "guarded_lib")
+  let origElanHome ← do
+    match ← IO.getEnv "ELAN_HOME" with
+    | some e => pure e
+    | none => pure ((match ← IO.getEnv "HOME" with | some h => h | none => "") ++ "/.elan")
+  let env := lakeEnv ++ #[("XDG_STATE_HOME", some stateHome.toString), ("HOME", some fakeHome.toString)]
+  let checkPkg (pkg : String) (extra : Array String := #[]) :=
+    runCheck ops bin mono env (#["--package", pkg] ++ extra)
+  let expectCleanPkg (label : String) (v : Verdict) : Except String Unit :=
+    if let .error m := expectClean v then .error s!"{label}: {m}"
+    else if !hasSub v.raw "\"violations\":[]" then .error s!"{label}: missing violations:[]\n{v.raw}"
+    else .ok ()
+  try
+    IO.FS.createDirAll stateHome; IO.FS.createDirAll (fakeHome / ".exophial")
+    if (← (System.FilePath.mk origElanHome).pathExists) then
+      mustSucceed "symlink .elan"
+        (← ops.runCmd "ln" #["-s", origElanHome, (fakeHome / ".elan").toString] "." #[])
+    let tc ← IO.FS.readFile (template / "lean-toolchain")
+    let guardLake := mkStrictLakefile "guarded_lib" ["GuardedLib", "g_app", "g_tests"] "g_tests"
+      [] ["GuardedLib"] [("g_app", "GMain"), ("g_tests", "Tests.Main")]
+    let appLake := mkStrictLakefile "app_pkg" ["AppDomain", "app_exe", "app_tests"] "app_tests"
+      [] ["AppDomain"] [("app_exe", "AppMain"), ("app_tests", "Tests.Main")] ++
+      "\n[[require]]\nname = \"guarded_lib\"\npath = \"../guarded_lib\"\n"
+    let guardSrc :=
+      "namespace GuardedLib\n" ++
+      "structure GuardedRaw where\n  rawN : Nat\n" ++
+      "def guardedId (α : Type) (x : α) : α := x\n" ++
+      "end GuardedLib\n"
+    let appDomainSrc :=
+      "import GuardedLib\nnamespace AppDomain\n" ++
+      "inductive Mode | a | b deriving BEq, DecidableEq\n" ++
+      "def useGuarded (m : Mode) : Mode := GuardedLib.guardedId Mode m\n" ++
+      "end AppDomain\n"
+    let appMainSrc :=
+      "import AppDomain\n" ++
+      "def main : IO UInt32 := do\n  let _ := AppDomain.useGuarded .a\n  pure 0\n"
+    for (p, c) in [(".gitignore", ".lake/\n"),
+        ("subtrees.tsv", "guarded_lib\tupstream\tmain\n"),
+        ("guarded_lib/lean-toolchain", tc), ("guarded_lib/" ++ lakefile, guardLake),
+        ("guarded_lib/GuardedLib.lean", guardSrc),
+        ("guarded_lib/GMain.lean",
+          "import GuardedLib\ndef main : IO UInt32 := do\n  let _ : GuardedLib.GuardedRaw := ⟨0⟩\n  pure 0\n"),
+        ("guarded_lib/Tests/Main.lean", "def main : IO UInt32 := pure 0\n"),
+        ("app_pkg/lean-toolchain", tc), ("app_pkg/" ++ lakefile, appLake),
+        ("app_pkg/AppDomain.lean", appDomainSrc),
+        ("app_pkg/AppMain.lean", appMainSrc),
+        ("app_pkg/Tests/Main.lean", "def main : IO UInt32 := pure 0\n")] do
+      applyEdit mono (.write p c)
+    initGitRepo ops mono "guarded-mono" "init"
+    mustSucceed "build guarded_lib" (← runIn ops guardDir "lake" #["--offline", "build"] env)
+    mustSucceed "update app_pkg" (← runIn ops appDir "lake" #["update"] env)
+    mustSucceed "build app_pkg" (← runIn ops appDir "lake" #["--offline", "build"] env)
+    -- Direct inspection of --package guarded_lib MUST still inspect it locally and catch GuardedRaw.
+    match ← checkPkg "guarded_lib" with
+    | .error e => return .error e
+    | .ok v =>
+      if !(v.exitCode != 0 && !v.ok && !v.tags.isEmpty && hasSub v.raw "GuardedRaw") then
+        return .error s!"direct --package guarded_lib did not flag GuardedRaw:\n{v.raw}"
+    -- Remove GuardedLib.setup.json to confirm guarded_lib is exempt from local .setup.json checks.
+    let guardSetup := guardDir / ".lake" / "build" / "ir" / "GuardedLib.setup.json"
+    if (← guardSetup.pathExists) then IO.FS.removeFile guardSetup
+    -- Positive: app_pkg skips TypeDoctrine on guarded_lib and caches --replay-external.
+    match ← checkPkg "app_pkg" with
+    | .error e => return .error e
+    | .ok v => if let .error m := expectCleanPkg "app_pkg check" v then return .error m
+    match ← checkPkg "app_pkg" #["--replay-external"] with
+    | .error e => return .error e
+    | .ok v => if let .error m := expectCleanPkg "app_pkg replay" v then return .error m
+    let replayCacheDir := stateHome / "aspergillus" / "external-replay-cache"
+    if ((← replayCacheDir.readDir).toList.filter (·.fileName.endsWith ".ok")).isEmpty then
+      return .error s!"expected external replay cache stamp under {replayCacheDir}"
+    -- Negative: sorryAx reachable from app_pkg through guarded_lib MUST still be refused.
+    let guardSorryLake :=
+      "name = \"guarded_lib\"\ndefaultTargets = [\"GuardedLib\"]\n\n" ++
+      "[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\nwarningAsError = false\n\n" ++
+      "[[lean_lib]]\nname = \"GuardedLib\"\n"
+    applyEdit guardDir (.write lakefile guardSorryLake)
+    applyEdit guardDir (.write "GuardedLib.lean"
+      ("namespace GuardedLib\n" ++
+       "def guardedId (α : Type) (x : α) : α := x\n" ++
+       "def guardedSorry (α : Type) : α := sorry\n" ++
+       "end GuardedLib\n"))
+    applyEdit appDir (.write "AppDomain.lean"
+      ("import GuardedLib\nnamespace AppDomain\n" ++
+       "inductive Mode | a | b deriving BEq, DecidableEq\n" ++
+       "def useGuarded (_ : Mode) : Mode := GuardedLib.guardedSorry Mode\n" ++
+       "end AppDomain\n"))
+    let emptyCache := stateHome / "empty-cache"
+    IO.FS.createDirAll emptyCache
+    let noCacheEnv := env ++ #[("LAKE_CACHE_DIR", some emptyCache.toString)]
+    mustSucceed "rebuild app_pkg with guarded sorry"
+      (← runIn ops appDir "lake" #["--offline", "build"] noCacheEnv)
+    match ← checkPkg "app_pkg" with
+    | .error e => return .error e
+    | .ok v =>
+      if !(v.exitCode != 0 && !v.ok && !v.tags.isEmpty && hasSub v.raw "sorryAx") then
+        return .error s!"app_pkg did not refuse sorryAx reachable through guarded_lib:\n{v.raw}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll mono).toBaseIO
+    let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
+
 /-- E2E regression for dead-proof-island closure, `@[export]` FFI roots, and `Tests.*` exclusion
     from `checkDeadParallelSurfaces`:
     (a) `@[export my_ffi_fn]` in an `.exeOnly` library seeds runtime reachability and anchors
@@ -6564,7 +6681,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("offline / .lake/package-overrides.json path override passes clean, refuses lakefile.lean & symlinks",
       runPackageOverridesOffline ops bin template scratch lakeEnv),
     ("monorepo-pinned-ext / --package, subtrees.tsv, pinned external lakefile.lean, --replay-external cache, temper --check, orphan/dirty/tamper refusals",
-      runNestedMonorepoAndPinnedExtE2E ops bin template scratch lakeEnv)]
+      runNestedMonorepoAndPinnedExtE2E ops bin template scratch lakeEnv),
+    ("monorepo-guarded-subtree / guarded subtrees.tsv path dep skips TypeDoctrine, preserves sorryAx check, direct --package inspects locally",
+      runGuardedSubtreeDepE2E ops bin template scratch lakeEnv)]
   let searchPathMutex ← Std.Mutex.new ()
   let corpusJobs : List (String × IO (Except String Unit)) := [
     ("negative control / legitimate pure idiom corpus (incl. theorem-only, ground decide, budget comment/string notes) builds and checks clean",

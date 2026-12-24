@@ -79,7 +79,8 @@ structure DiscoveredBuildGraph where
   buildTargets          : List String
   /-- Lake's decoded `buildDir` resolved against the package root. -/
   buildDir              : System.FilePath
-  /-- Canonical directory paths of verified `.pinnedExternalReadOnly` external packages. -/
+  /-- Canonical directory paths of verified read-only external packages (`.pinnedExternalReadOnly`
+      and `.guardedSubtreeReadOnly`). -/
   pinnedExternalPkgDirs : List System.FilePath
 
 inductive BuildGraphCheckOutcome where
@@ -755,12 +756,24 @@ private def collectResolvedDepDirs (pkgDir effPkgsDir : System.FilePath)
     or named package), every package listed in `lake-manifest.json` / `.lake/package-overrides.json`,
     and every entry under `packagesDir` / `.lake/packages`, AND refusing unmaterialized or
     rev-mismatched git dependencies BEFORE any `lake` subprocess is ever spawned (`DA-LEAN-01`). -/
-private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (root : System.FilePath)
+private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (repoRoot root : System.FilePath)
+    (pkgScope : PackageScope) (subtrees : List SubtreeEntry)
     (rootTbl : Lake.Toml.Table) (rootPkgsDir : System.FilePath) (remedy : NonEmptyText) :
     DoctrineM (List System.FilePath) := do
+  let canonRepoRoot ← tryIO "build-graph: " remedy (IO.FS.realPath repoRoot)
   let visitedRef ← IO.mkRef ({} : Std.HashSet String)
   let pinnedKeysRef ← IO.mkRef ({} : Std.HashSet String)
   let pinnedDirsRef ← IO.mkRef ([] : List System.FilePath)
+  let probeGuardedSubtreeDir (dir : System.FilePath) : DoctrineM (Option System.FilePath) := do
+    if (← probePathM "build-graph: " remedy dir) == .directory then
+      let canonDir ← tryIO "build-graph: " remedy (IO.FS.realPath dir)
+      match AspergillusV2.WorkspaceLayout.relPathUnderRoot canonRepoRoot.toString canonDir.toString with
+      | some rel =>
+        if AspergillusV2.WorkspaceLayout.isGuardedSubtreeDep pkgScope subtrees rel then
+          return some canonDir
+        else return none
+      | none => return none
+    else return none
   let recordPinnedDir (dir : System.FilePath) : DoctrineM System.FilePath := do
     let canonDir ← tryIO "build-graph: " remedy (IO.FS.realPath dir)
     let key := canonDir.toString
@@ -927,16 +940,36 @@ private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (root : System.FilePat
             else pure none
           | none => pure none
         let overrideInNixStore := nixOvDir?.isSome
+        let pathDepDir? : Option System.FilePath :=
+          if eff.pkgType == "path" then
+            some (match eff.dir with | some d => resolveDepPath pkgDir d | none => effPkgsDir / me.name)
+          else none
+        let guardedSubtreeDir? ← match pathDepDir? with
+          | some d => probeGuardedSubtreeDir d
+          | none => pure none
         let isLocalGit := match eff.url with
           | none => true
           | some u => (extractLocalGitPath? pkgDir u).isSome
-        match AspergillusV2.WorkspaceLayout.classifyManifestDep eff.pkgType isLocalGit eff.rev overrideInNixStore with
+        match AspergillusV2.WorkspaceLayout.classifyManifestDep eff.pkgType isLocalGit eff.rev
+            overrideInNixStore guardedSubtreeDir?.isSome with
         | .localWorkspace =>
           if let some cf := me.configFile then
             checkAllowedConfigFile s!"{srcPath} ({me.name})" cf
           if me.pkgType == "git" then
             if let some u := me.url then
               inspectGitDep (some me.name) u none me.rev me.subDir
+        | .guardedSubtreeReadOnly =>
+          if let some cf := me.configFile then
+            checkAllowedConfigFile s!"{srcPath} ({me.name})" cf
+          if let some depDir := pathDepDir? then
+            let label := s!"'{me.name}'"
+            let subDir? := match eff.subDir with | some sd => some sd | none => me.subDir
+            rejectLakefileLeanInDir depDir s!"guarded subtree dependency {label}" remedy
+            if let some sd := subDir? then
+              rejectLakefileLeanInDir (depDir / sd) s!"guarded subtree dependency {label} subDir '{sd}'" remedy
+            let canonDep ← recordPinnedDir depDir
+            recordPinnedSubDir depDir canonDep label subDir? false
+            pinnedNames := pinnedNames.insert me.name
         | .pinnedExternalReadOnly =>
           let label := s!"'{me.name}'"
           let subDir? := match eff.subDir with | some sd => some sd | none => me.subDir
@@ -969,6 +1002,17 @@ private def checkNoLakefileLeanInDeps (ops : DoctrineOps) (root : System.FilePat
               recordPinnedSubDir matDir canonMat label subDir? false
               pinnedNames := pinnedNames.insert me.name
       for req in reqEntries do
+        if let some rawPath := req.path then
+          let depDir := resolveDepPath pkgDir rawPath
+          if (← probeGuardedSubtreeDir depDir).isSome then
+            let label := match req.name with | some nm => s!"'{nm}'" | none => s!"'{rawPath}'"
+            rejectLakefileLeanInDir depDir s!"guarded subtree dependency {label}" remedy
+            if let some sd := req.subDir then
+              rejectLakefileLeanInDir (depDir / sd) s!"guarded subtree dependency {label} subDir '{sd}'" remedy
+            let canonDep ← recordPinnedDir depDir
+            recordPinnedSubDir depDir canonDep label req.subDir false
+            if let some nm := req.name then
+              pinnedNames := pinnedNames.insert nm
         if let some rawGit := req.git then
           let isLocalReq := (extractLocalGitPath? pkgDir rawGit).isSome
           let isPinnedReq := !isLocalReq && match req.name with
@@ -1253,7 +1297,8 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     -- Refuse `lakefile.lean` in every `[[require]]` / `lake-manifest.json` / `.lake/package-overrides.json` /
     -- `packagesDir` dependency (and local/bare git dependencies) BEFORE any `lake` subprocess can be invoked.
     let resolvedPkgsDir := resolveDepPath pkgRoot pkgCfg.packagesDir.toString
-    let pinnedExternalPkgDirs ← checkNoLakefileLeanInDeps ops pkgRoot tbl resolvedPkgsDir lakeRemedy
+    let pinnedExternalPkgDirs ←
+      checkNoLakefileLeanInDeps ops repoRoot pkgRoot effScope subtrees tbl resolvedPkgsDir lakeRemedy
     let (depShellRoots, depShellModules) ← collectDepShellModules pkgRoot tbl resolvedPkgsDir lakeRemedy
     let externLibs ← decodeExternLibs tbl lakeRemedy
 
@@ -1596,8 +1641,7 @@ def loadRepoLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
           else pure (some cd.toString)
         | .error _ => pure (some d.toString)
       if let some cdKey := canonKey? then
-        let isPinned := pinnedDirKeys.any fun p =>
-          cdKey == p || cdKey.startsWith (p ++ "/")
+        let isPinned := AspergillusV2.WorkspaceLayout.isExternalOleanDir pinnedDirKeys cdKey
         if isPinned then
           if !pinnedExternalOleanDirs.contains d then
             pinnedExternalOleanDirs := pinnedExternalOleanDirs ++ [d]
