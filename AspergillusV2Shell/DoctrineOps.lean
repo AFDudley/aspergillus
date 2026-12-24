@@ -1790,7 +1790,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
   let harnessMods : List NonEmptyText :=
     match disc.snapshot.exophial.testHarnessModule with
     | .some hm => [hm]
-    | .none    => []
+    | .none    => declaredTestSeeds.filter fun m => m.raw.endsWith ".Harness"
   let testDoctrineViols ← do
     if declaredTestSeeds.isEmpty then
       if testDoctrineExplicit then

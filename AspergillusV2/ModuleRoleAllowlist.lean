@@ -215,7 +215,7 @@ def allowedFormForRole : ModuleRole → DeclForm → Bool
   | .exe, .pureDomainType       => false
   | .exe, .shellBoundaryType    => false
   | .exe, .pureFunction         => false
-  | .exe, .effectAdapter        => false
+  | .exe, .effectAdapter        => true
   | .exe, .exeMainEntry         => true
   | .exe, .kernelTheorem        => false
   | .exe, .privateProofHelper   => false
@@ -257,6 +257,9 @@ def allowedFormForRole : ModuleRole → DeclForm → Bool
 
 @[simp] theorem allowedFormForRole_exe_pureFunction_false :
     allowedFormForRole .exe .pureFunction = false := rfl
+
+@[simp] theorem allowedFormForRole_exe_effectAdapter_true :
+    allowedFormForRole .exe .effectAdapter = true := rfl
 
 @[simp] theorem allowedFormForRole_domainPure_effectAdapter_false :
     allowedFormForRole .domainPure .effectAdapter = false := rfl
