@@ -617,6 +617,31 @@ def computeDeclCacheKey (inp : DeclCacheInputs) : ContentDigest :=
 def computeRepoCacheKey (inp : RepoCacheKeyInputs) : ContentDigest :=
   sha256 (encodeRepoCachePreimage inp)
 
+/-- Canonical length-prefixed preimage bytes for a per-module Merkle kernel-replay cache key. -/
+def encodeReplayModulePreimage (leanVersion modName oleanHash : String)
+    (depDigests : List String) : ByteArray :=
+  (encodeFramedFields
+    [ strToBytes "aspergillus-mod-replay-v1", strToBytes leanVersion, strToBytes modName
+    , strToBytes oleanHash, encodeFramedFields ((depDigests.mergeSort (· ≤ ·)).map strToBytes) ]
+  ).toByteArray
+
+/-- Injectivity of `encodeReplayModulePreimage` up to sorting `depDigests`. -/
+theorem encodeReplayModulePreimage_injective {v₁ v₂ m₁ m₂ h₁ h₂ : String} {d₁ d₂ : List String}
+    (h : encodeReplayModulePreimage v₁ m₁ h₁ d₁ = encodeReplayModulePreimage v₂ m₂ h₂ d₂) :
+    v₁ = v₂ ∧ m₁ = m₂ ∧ h₁ = h₂ ∧ d₁.mergeSort (· ≤ ·) = d₂.mergeSort (· ≤ ·) := by
+  have hf := encodeFramedFields_injective (list_toByteArray_injective h)
+  simp only [List.cons.injEq, and_true, true_and] at hf
+  have hds := encodeFramedFields_injective hf.2.2.2
+  refine ⟨strToBytes_injective hf.1, strToBytes_injective hf.2.1, strToBytes_injective hf.2.2.1,
+    List.ext_getElem (by simpa using congrArg List.length hds) fun i a b => ?_⟩
+  apply strToBytes_injective
+  simpa [List.getElem?_eq_getElem a, List.getElem?_eq_getElem b] using congrArg (·[i]?) hds
+
+/-- Compute the Merkle SHA-256 kernel-replay cache key for a single module. -/
+def computeReplayModuleKey (leanVersion modName oleanHash : String)
+    (depDigests : List String) : ContentDigest :=
+  sha256 (encodeReplayModulePreimage leanVersion modName oleanHash depDigests)
+
 /-- Hash a canonically sorted list of strings using injective length-prefixed framing. -/
 def digestSortedStrings (xs : List String) : ContentDigest :=
   let sorted := xs.mergeSort (· ≤ ·)

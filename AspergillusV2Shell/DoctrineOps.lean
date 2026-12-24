@@ -1764,7 +1764,44 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
         IO.FS.writeFile tmp (digest.raw ++ "\n")
         IO.FS.rename tmp stampPath
   if !replayedAgainstSysroot then
-    runKernelReplay trustedBaseModules allLocalMods "local"
+    let mut modDigests : Std.HashMap Lean.Name String := {}
+    for (mn, md) in env.header.moduleNames.zip env.header.moduleData do
+      if !sysrootModules.contains mn then
+        let some oDir ← findModuleOleanDir nonSysrootOleanDirs mn.toString envRemedy
+          | throw (mkRefusal "kernel-replay: " s!"missing .olean for '{mn}'" envRemedy)
+        let oh ← tryIO "kernel-replay: " envRemedy
+          (Lake.computeBinFileHash (moduleArtifactPath oDir mn.toString ".olean"))
+        let mut depDs : List String := []
+        for imp in md.imports do
+          if !sysrootModules.contains imp.module then
+            let some d := modDigests.get? imp.module
+              | throw (mkRefusal "kernel-replay: " s!"missing dep '{imp.module}'" envRemedy)
+            depDs := d :: depDs
+        modDigests := modDigests.insert mn (AspergillusV2.Temper.CacheKey.computeReplayModuleKey
+          Lean.versionString mn.toString (toString oh) depDs).raw
+    let localCacheDir ← liftIOExcept "kernel-replay: " envRemedy
+      (ops.resolveXdgStateSubdir "local-replay-cache")
+    let mut replayBase := trustedBaseModules
+    let mut uncached : List (NonEmptyText × String) := []
+    for m in allLocalMods do
+      let mn := m.raw.toName
+      let some d := modDigests.get? mn
+        | throw (mkRefusal "kernel-replay: " s!"missing replay digest for '{m.raw}'" envRemedy)
+      let sp := localCacheDir / s!"{d}.ok"
+      match ← probePathM "kernel-replay: " envRemedy sp with
+      | .regularFile => replayBase := replayBase.insert mn
+      | .absent => uncached := (m, d) :: uncached
+      | .directory | .symlink | .other =>
+        throw (mkRefusal "kernel-replay: " s!"local replay stamp '{sp}' is not a file" envRemedy)
+    if !uncached.isEmpty then
+      runKernelReplay replayBase (uncached.reverse.map Prod.fst) "local"
+      tryIO "kernel-replay: " envRemedy do
+        IO.FS.createDirAll localCacheDir
+        let pid ← IO.Process.getPID
+        for (_, d) in uncached do
+          let tmp := localCacheDir / s!".{d}.ok.tmp.{pid}.{← IO.monoNanosNow}"
+          IO.FS.writeFile tmp (d ++ "\n")
+          IO.FS.rename tmp (localCacheDir / s!"{d}.ok")
 
   let rep := checkEnvironment env sysrootModules bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
   let shellAndMetaMods := dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules)
