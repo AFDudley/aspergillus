@@ -6146,8 +6146,19 @@ private def runTemperTvTrapE2E (ops : HarnessOps) (bin template scratch : System
     applyEdit dir (.prepend domainFile "import FixtureDomain.Types.Values\n")
     let b0 ← runIn ops dir "lake" #["build"] lakeEnv
     if b0.exitCode != 0 then return .error (failureText "tv-trap initial build failed" b0)
+    let beforeBytes := (← IO.FS.readBinFile (dir / valF)).size
+    let checkTemperJson (label : String) (res : CmdResult) : Except String Unit :=
+      if res.exitCode != 0 then
+        .error (failureText s!"{label} failed" res)
+      else
+        match Json.parse res.stdout.trimAscii.toString with
+        | .error err => .error s!"invalid JSON from {label} ({err})\n{res.stdout}"
+        | .ok j =>
+          match j.getObjValAs? Bool "ok", j.getObjValAs? String "certVerdict" with
+          | .ok true, .ok "unchangedExact" => .ok ()
+          | _, _ => .error s!"unexpected {label} JSON: {res.stdout}"
     let r1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
-    if r1.exitCode != 0 then return .error (failureText "tv-trap temper failed" r1)
+    if let .error err := checkTemperJson "tv-trap temper" r1 then return .error err
     let valA ← IO.FS.readFile (dir / valF)
     for needle in [sneakyHash, sneakyOrd] do
       if !hasSub valA needle then return .error s!"missing trap '{needle}':\n{valA}"
@@ -6155,13 +6166,24 @@ private def runTemperTvTrapE2E (ops : HarnessOps) (bin template scratch : System
       if hasSub valA bad then return .error s!"trap unsoundly rewritten ('{bad}'):\n{valA}"
     let goodNeedles :=
       ["Good1", "Good2", "Good3", "Good4", "Good5"].flatMap fun nm =>
-        [s!"rBaDecEq rIso_{nm}", s!"rHash rIso_{nm}", s!"rOrd rIso_{nm}"]
+        [ s!"instance : DecidableEq {nm} := rBaDecEq rIso_{nm}",
+          s!"instance : Hashable {nm} := rHash rIso_{nm}",
+          s!"instance : Ord {nm} := rOrd rIso_{nm}" ]
     for needle in "private structure SopRefinedEquiv" :: goodNeedles do
       if !hasSub valA needle then
         return .error s!"missing rewritten sibling '{needle}':\n{valA}"
+    let afterBytes := (← IO.FS.readBinFile (dir / valF)).size
+    if !(afterBytes < beforeBytes) then
+      return .error s!"tv-trap expected strict shrink ({beforeBytes} -> {afterBytes})"
     let b1 ← runIn ops dir "lake" #["build"] lakeEnv
     if b1.exitCode != 0 then return .error (failureText "tv-trap post-temper build failed" b1)
-    return (← runCheck ops bin dir lakeEnv).bind expectClean
+    if let .error err := (← runCheck ops bin dir lakeEnv).bind expectClean then
+      return .error err
+    let r2 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if let .error err := checkTemperJson "tv-trap temper run2" r2 then return .error err
+    if (← IO.FS.readFile (dir / valF)) != valA then
+      return .error "tv-trap temper was not byte-identical on Run 2"
+    return .ok ()
   catch e => return .error s!"IO error: {e}"
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
