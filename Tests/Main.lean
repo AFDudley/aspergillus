@@ -6748,7 +6748,7 @@ private def runParallelModuleReplayE2E (ops : HarnessOps) (bin template scratch 
     let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
 
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
-    (bin scratch : System.FilePath) : IO Nat := do
+    (bin scratch : System.FilePath) (filter? : Option String := none) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
     match ← IO.getEnv "LAKE_CACHE_DIR" with
     | some s =>
@@ -6761,11 +6761,12 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
   let template := scratch / "template"
   IO.FS.createDirAll template
   buildTemplate ops template lakeEnv
-  match ← runCheck ops bin template lakeEnv with
-  | .error e => report failures "clean fixture baseline" (.error e)
-  | .ok v =>
-    report failures "clean fixture baseline: exit 0, ok=true, violationTags=[]"
-      (if v.exitCode == 0 && v.ok && v.tags.isEmpty then .ok () else .error v.raw)
+  if filter?.isNone then
+    match ← runCheck ops bin template lakeEnv with
+    | .error e => report failures "clean fixture baseline" (.error e)
+    | .ok v =>
+      report failures "clean fixture baseline: exit 0, ok=true, violationTags=[]"
+        (if v.exitCode == 0 && v.ok && v.tags.isEmpty then .ok () else .error v.raw)
   let tagJobs := (ViolationTag.all.map (patchJobs ops bin template scratch lakeEnv)).flatten
   let edgeJobs := shellEdges.zipIdx.map fun (edge, idx) =>
     (s!"shell edge / {edge.label}", runShellEdge ops bin template scratch lakeEnv idx edge)
@@ -6882,7 +6883,15 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runCounterexampleGenContracts scratch)]
   let maxWorkers ← resolveMaxWorkers
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs
-  let (passed, _, outcomes) ← runJobsBounded maxWorkers allJobs
+  let selectedJobs :=
+    match filter? with
+    | none => allJobs
+    | some needle => allJobs.filter fun (nm, _) => hasSub nm needle
+  if let some needle := filter? then
+    if selectedJobs.isEmpty then
+      report failures s!"filter '{needle}'" (.error s!"--filter '{needle}' matched 0 tests")
+      return 0
+  let (passed, _, outcomes) ← runJobsBounded maxWorkers selectedJobs
   for o in outcomes do
     if o.passed then
       IO.println s!"PASS: {o.name} ({o.durationMs}ms)"
@@ -6892,28 +6901,42 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       failures.modify (·.push o.name.raw)
   return passed
 
-def main : IO UInt32 := do
+def main (args : List String) : IO UInt32 := do
+  let filter? : Option String ←
+    match args with
+    | [] => pure none
+    | ["--filter", needle] =>
+      if needle.trimAscii.toString.isEmpty then
+        IO.eprintln "usage: aspergillus_tests [--filter <substring>]"
+        return 2
+      else
+        pure (some needle)
+    | _ =>
+      IO.eprintln "usage: aspergillus_tests [--filter <substring>]"
+      return 2
   let t0 ← IO.monoMsNow
   let cwd ← IO.currentDir
   let bin := cwd / ".lake" / "build" / "bin" / "aspergillus"
   let ops := mkHarnessOps
   let failures ← IO.mkRef (#[] : Array String)
-  selfCheck ops failures bin
-  cliTour ops failures bin
+  if filter?.isNone then
+    selfCheck ops failures bin
+    cliTour ops failures bin
   let nonce ← IO.monoNanosNow
   let scratch : System.FilePath := (← testTmpRoot) / s!"aspergillus-v2-test-{nonce}"
   IO.FS.createDirAll scratch
   let mut poolPassed : Nat := 0
   try
-    poolPassed ← runAll ops failures bin scratch
+    poolPassed ← runAll ops failures bin scratch filter?
   catch e =>
     report failures "harness" (.error s!"{e}")
   finally
     IO.FS.removeDirAll scratch
   let t1 ← IO.monoMsNow
   let failed ← failures.get
+  let baseCount := if filter?.isNone then 8 else 0
   if failed.isEmpty then
-    IO.println s!"ALL TESTS PASSED ({poolPassed + 8} checks in {t1 - t0}ms)"
+    IO.println s!"ALL TESTS PASSED ({poolPassed + baseCount} checks in {t1 - t0}ms)"
     return 0
   else
     IO.eprintln s!"{failed.size} FAILED: {failed}"
