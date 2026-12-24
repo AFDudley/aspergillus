@@ -253,8 +253,8 @@ private def inferHoleTypeText (env : Environment)
     (enclosingNs : Name) (openHeader closeFooter : String)
     (paramBinders : List NonEmptyText) (argText : String) : IO (Except String String) := do
   let trimmedArg := argText.trimAscii.toString
-  if trimmedArg.isEmpty || trimmedArg.startsWith "." || trimmedArg.startsWith "(." then
-    return .error s!"skipped dotted constructor expression without expected type: '{trimmedArg}'"
+  if trimmedArg.isEmpty then
+    return .error "skipped empty hole argument expression"
   let bindersStr := String.intercalate " " (paramBinders.map (·.raw))
   let probeLeaf := `_aspHoistTypeProbe
   let probeFull := if enclosingNs.isAnonymous then probeLeaf else enclosingNs ++ probeLeaf
@@ -783,6 +783,28 @@ def applyCrossModuleDedupeAndHoistPass
       patchRef.modify fun m =>
         let prev := match m[modName]? with | some xs => xs | none => []
         m.insert modName (prev ++ ps)
+  let baseElabRef ← IO.mkRef ({} : Std.HashMap String ElabCandidateResult)
+  let hostHoistAllowed (hostMod : String) (hostSrc : SourceBytes) (patch : RawSpanPatch) :
+      IO Bool := do
+    let envMap ← envCache.get
+    match metaMap[hostMod]?, envMap[hostMod]? with
+    | some (hostRel, _, _, _), some hostEnv =>
+      let baseMap ← baseElabRef.get
+      let baseElab ←
+        match baseMap[hostMod]? with
+        | some e => pure e
+        | none =>
+          let e ← elaborateCandidate hostEnv hostRel hostSrc {} 200000 false
+          baseElabRef.modify fun m => m.insert hostMod e
+          pure e
+      if !baseElab.isAccepted then return false
+      match applyCommandPatches hostSrc [patch] with
+      | .error _ => return false
+      | .ok candSrc =>
+        let candElab ← elaborateCandidate hostEnv hostRel candSrc {} 200000 false
+        let hostRoots := roots.filter fun r => (baseElab.postEnv.find? r.name).isSome
+        return verifyAdapterFreeCandidate baseElab candElab hostRoots
+    | _, _ => return false
   -- Sub-pass A: Non-protected exact `duplicateTheoremStatement` deduplication.
   if !dedupeRep.exactTheoremClones.isEmpty then
     let mut sameModOrder : Std.HashMap String (List Name) := {}
@@ -968,10 +990,13 @@ def applyCrossModuleDedupeAndHoistPass
                                 | _, _ => okAll := false
                               | _, _ => okAll := false
                             if okAll then
-                              usedHoistNames := usedHoistNames.insert hostMod (hoistNm.raw :: prevUsed)
-                              addPatches hostMod [RawSpanPatch.insert hostInsAnc hostBuf]
-                              for (mn, ps) in pending do
-                                addPatches mn ps
+                              let hostPatch := RawSpanPatch.insert hostInsAnc hostBuf
+                              if ← hostHoistAllowed hostMod hostSrc hostPatch then
+                                let nextNames := hoistNm.raw :: prevUsed
+                                usedHoistNames := usedHoistNames.insert hostMod nextNames
+                                addPatches hostMod [hostPatch]
+                                for (mn, ps) in pending do
+                                  addPatches mn ps
                           | _, _ => pure ()
                         | _ => pure ()
                 | _, _ => pure ()
@@ -1066,10 +1091,13 @@ def applyCrossModuleDedupeAndHoistPass
                               | none => okAll := false
                               | some p => pending := (m.moduleName.raw, [p]) :: pending
                           if okAll then
-                            usedHoistNames := usedHoistNames.insert hostMod (hoistNm.raw :: prevUsed)
-                            addPatches hostMod [RawSpanPatch.insert hostInsAnc hostBuf]
-                            for (mn, ps) in pending do
-                              addPatches mn ps
+                            let hostPatch := RawSpanPatch.insert hostInsAnc hostBuf
+                            if ← hostHoistAllowed hostMod hostSrc hostPatch then
+                              let nextNames := hoistNm.raw :: prevUsed
+                              usedHoistNames := usedHoistNames.insert hostMod nextNames
+                              addPatches hostMod [hostPatch]
+                              for (mn, ps) in pending do
+                                addPatches mn ps
                         | _, _ => pure ()
                   | _ => pure ()
             | _, _ => pure ()
