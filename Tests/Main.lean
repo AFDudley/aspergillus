@@ -6813,6 +6813,40 @@ private def runParallelModuleReplayE2E (ops : HarnessOps) (bin template scratch 
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
     let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
 
+/-- E2E check for `compressedGolfSyntax`: same-line `;`-chained `let` (term & `do`) and
+    irrefutable literal-tuple `let (a, b) := (1, 2)` must compile and be refused. -/
+private def runCompressedGolfSyntaxE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let cases : List (String × String) := [
+    ("semicolon-term-let",
+      "\ndef golfSemicolonLet (n : Nat) : Nat :=\n  let x := n + 1; let y := x + 2; x + y\n"),
+    ("semicolon-do-let",
+      "\ndef golfSemicolonDo (n : Nat) : Option Nat := do\n" ++
+      "  let x := n + 1; let y := x + 2\n  pure (x + y)\n"),
+    ("literal-tuple-let",
+      "\ndef golfTupleLet : Nat :=\n  let (a, b) := (1, 2)\n  a + b\n")
+  ]
+  let mut errs : List String := []
+  for (slug, snippet) in cases do
+    let dir := scratch / s!"compressed-golf-{slug}"
+    try
+      freshCopy template dir
+      applyEdit dir (.append domainFile snippet)
+      let built ← runIn ops dir "lake" #["build"] lakeEnv
+      if built.exitCode != 0 then
+        errs := errs ++ [failureText s!"{slug} fixture failed to build" built]
+      else
+        match ← runCheck ops bin dir lakeEnv with
+        | .error e => errs := errs ++ [s!"{slug}: {e}"]
+        | .ok v =>
+          let expected := "\"violationTags\":[\"compressedGolfSyntax\"]"
+          if !(v.exitCode != 0 && !v.ok && v.tags.length == 1 && hasSub v.raw expected) then
+            errs := errs ++ [s!"{slug}: expected compressedGolfSyntax refusal\n{v.raw}"]
+    catch e => errs := errs ++ [s!"{slug}: IO error: {e}"]
+    finally
+      let _ ← (IO.FS.removeDirAll dir).toBaseIO
+  return if errs.isEmpty then .ok () else .error ("\n".intercalate errs)
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) (filter? : Option String := none) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -6945,6 +6979,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperGenericSopBeqE2E ops bin template scratch searchPathMutex lakeEnv),
     ("dead-proof-island / @[export] FFI root, dead proof island, and Tests.*-only surface",
       runDeadProofIslandAndExportRootE2E ops bin scratch lakeEnv),
+    ("compressed-golf-syntax / same-line semicolon let and literal-tuple let refused",
+      runCompressedGolfSyntaxE2E ops bin template scratch lakeEnv),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
       runCounterexampleGenContracts scratch)]
   let maxWorkers ← resolveMaxWorkers
