@@ -249,16 +249,37 @@ private def dedupReachabilityFindings (xs : List ReachabilityFinding) : List Rea
       else (seen.insert key, f :: out)
   acc.reverse
 
+private def collectAnchoredThmSeeds
+    (env : Environment)
+    (constMap : Std.HashMap Name ConstantInfo)
+    (prodMods : Std.HashSet String)
+    (modDataMap : Std.HashMap String ModuleData)
+    (lib : LibTargetSnapshot)
+    (libReachable : Std.HashSet Name) : List Name :=
+  let isLiveAnchor (c : Name) : Bool :=
+    isInModuleSet env prodMods c && libReachable.contains c &&
+    match constMap[c]? with
+    | some (.thmInfo _) => false
+    | _                 => true
+  lib.modules.foldl (init := ([] : List Name)) fun acc modName =>
+    match modDataMap[modName.raw]? with
+    | none => acc
+    | some md =>
+      (md.constNames.zip md.constants).foldl (init := acc) fun a (nm, ci) =>
+        match ci with
+        | .thmInfo ti =>
+          if ti.type.getUsedConstantsAsSet.any isLiveAnchor then nm :: a else a
+        | _ => a
+
 /-- Enforce transitive `Main.main` and `@[export]` reachability (`INV-ARCH-17`) across every
     production library in `bg.domainPureLibs ++ bg.inspectionPureLibs ++ bg.shellLibs`:
-    - For libraries NOT in `snap.defaultTargets` (`.exeOnly`): every non-`Prop`, non-type-former,
-      non-compiler-aux, non-instance `.defnInfo` must be transitively reachable from `bg.prodExes`
-      `main` or local `@[export]` entrypoints via `runtimeReachable` (never satisfied merely by
-      theorems or `Tests.*`).
+    - For libraries NOT in `snap.defaultTargets` (`.exeOnly`): every public non-`Prop`,
+      non-type-former, non-compiler-aux, non-instance `.defnInfo` must be in `runtimeReachable`,
+      and every `private` one must be in `runtimeReachable` or `proofHelperReachable` (anchored
+      by a theorem in `lib` whose type references a local live declaration).
     - For libraries IN `snap.defaultTargets` (`.exportedLibrary`): every `private` non-`Prop`,
-      non-type-former, non-compiler-aux, non-instance `.defnInfo` must be transitively reachable
-      from `bg.prodExes` `main`, local `@[export]` entrypoints, or a non-private non-theorem
-      declaration of that library (never rescued by a `.thmInfo`).
+      non-type-former, non-compiler-aux, non-instance `.defnInfo` must be in `libReachable` or
+      `proofHelperReachable` (dead proof islands remain refused).
     Returns deterministically sorted, deduplicated `ReachabilityFinding`s. -/
 def checkMainReachability
     (env : Environment)
@@ -274,6 +295,12 @@ def checkMainReachability
       match ci with
       | .thmInfo _ => false
       | _          => isInModuleSet env prodMods cur
+    let expandProofHelper (cur : Name) (ci : ConstantInfo) : Bool :=
+      if !isInModuleSet env prodMods cur then false
+      else
+        match ci with
+        | .thmInfo _ => true
+        | _          => isPrivateName cur
     let runtimeReachable := collectReachableClique constMap expandRuntime runtimeSeeds
     let defaultTargetSet : Std.HashSet String :=
       snap.defaultTargets.foldl (fun s t => s.insert t.raw) {}
@@ -285,12 +312,16 @@ def checkMainReachability
     let rawFindings :=
       checkedLibs.foldl (init := ([] : List ReachabilityFinding)) fun acc lib =>
         let scope := libReachabilityScope defaultTargetSet lib
-        let exportedReachable : Std.HashSet Name :=
+        let libReachable : Std.HashSet Name :=
           match scope with
           | .exeOnly => runtimeReachable
           | .exportedLibrary =>
             let libSeeds := runtimeSeeds ++ collectLibPublicSeeds env lib
             collectReachableClique constMap expandRuntime libSeeds
+        let anchoredThmSeeds :=
+          collectAnchoredThmSeeds env constMap prodMods modDataMap lib libReachable
+        let proofHelperReachable :=
+          collectReachableClique constMap expandProofHelper anchoredThmSeeds
         lib.modules.foldl (init := acc) fun a modName =>
           match modDataMap[modName.raw]? with
           | none => a
@@ -304,7 +335,10 @@ def checkMainReachability
                   let uStr := (userName nm).toString
                   match scope with
                   | .exeOnly =>
-                    if runtimeReachable.contains nm then b
+                    let isReachable :=
+                      runtimeReachable.contains nm ||
+                      (isPrivateName nm && proofHelperReachable.contains nm)
+                    if isReachable then b
                     else
                       let msg :=
                         s!"runtime declaration '{uStr}' in non-exported library " ++
@@ -317,7 +351,8 @@ def checkMainReachability
                       }
                       finding :: b
                   | .exportedLibrary =>
-                    if !isPrivateName nm || exportedReachable.contains nm then b
+                    if !isPrivateName nm || libReachable.contains nm ||
+                        proofHelperReachable.contains nm then b
                     else
                       let msg :=
                         s!"private runtime declaration '{uStr}' in exported library " ++
