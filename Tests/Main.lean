@@ -4660,6 +4660,52 @@ private def runTemperCrossModuleDefE2E (ops : HarnessOps) (bin template scratch 
     let _ ← (IO.FS.removeDirAll dirCase2).toBaseIO
     let _ ← (IO.FS.removeDirAll dirCase1).toBaseIO
 
+private def runTemperCrossModuleAdapterRefusalE2E (ops : HarnessOps)
+    (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / s!"temper-cross-adapter-{← IO.monoNanosNow}"
+  try
+    freshCopy template dir
+    let libs := ["HostMod", "ModA", "ModB", "FixtureDomain", "FixtureInspect", "FixtureShell"]
+    let lakeSrc := mkStrictLakefile "fixture" (libs ++ ["fixture_app", "fixture_tests"])
+      "fixture_tests" [("inspectionLib", "\"FixtureInspect\""), ("shellLib", "\"FixtureShell\"")]
+      libs [("fixture_app", "FixtureMain"), ("fixture_tests", "Tests.Main")]
+    let hostSrc := "namespace HostMod\n\ndef hostMarker (n : Nat) : Nat := n + 1\n\nend HostMod\n"
+    let mkClone (modNm defNm : String) : String :=
+      s!"import HostMod\n\nnamespace {modNm}\n\ndef {defNm} (n : Nat) : Nat :=\n" ++
+      "  @Eq.ndrec Nat n (fun _ : Nat => Nat) " ++
+      s!"((((n + 1) * 2 + (n + 3)) * 4 + (n + 5)) + 7) n (Eq.refl n)\n\nend {modNm}\n"
+    let (modASrc, modBSrc) := (mkClone "ModA" "padCastA", mkClone "ModB" "padCastB")
+    for (p, c) in [(lakefile, lakeSrc), ("HostMod.lean", hostSrc),
+        ("ModA.lean", modASrc), ("ModB.lean", modBSrc)] do
+      applyEdit dir (.write p c)
+    let built ← runIn ops dir "lake" #["build"] lakeEnv
+    if built.exitCode != 0 then
+      return .error (failureText "cross-adapter fixture build failed" built)
+    let pre ← ops.runCmd bin #["--json", "temper", "--check", dir.toString] "." lakeEnv
+    match (Json.parse pre.stdout.trimAscii.toString).bind
+        (fun j => j.getObjValAs? Nat "dedupeDefClones") with
+    | .ok 1 => pure ()
+    | _ => return .error s!"expected dedupeDefClones=1 before temper, got: {pre.stdout}"
+    let run1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    match Json.parse run1.stdout.trimAscii.toString with
+    | .error e => return .error s!"invalid temper JSON ({e})\n{run1.stdout}"
+    | .ok j =>
+      match j.getObjValAs? String "command", j.getObjValAs? Nat "dedupeDefClones",
+            j.getObjValAs? String "certVerdict" with
+      | .ok "temper", .ok 1, .ok "unchangedExact" =>
+        if hasSub run1.stdout "cross-module-rollback" then
+          return .error s!"cross-module rolled back instead of refusing: {run1.stdout}"
+      | _, _, _ => return .error s!"adapter cross-module hoist was NOT refused: {run1.stdout}"
+    let hostAfter ← IO.FS.readFile (dir / "HostMod.lean")
+    if hostAfter != hostSrc || (← IO.FS.readFile (dir / "ModA.lean")) != modASrc ||
+       (← IO.FS.readFile (dir / "ModB.lean")) != modBSrc || hasSub hostAfter "Eq.ndrec" then
+      return .error s!"adapter cross-module hoist mutated files:\nHost:\n{hostAfter}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runTemperDupTheoremE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
     (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
   let nonce ← IO.monoNanosNow
@@ -6352,6 +6398,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperNamespacedHoistRcaE2E searchPathMutex scratch),
     ("temper-cross-def / cross-module exact duplicateDefinition hoisting (Case 2 shared ancestor & Case 1 upstream), check, cert & idempotence",
       runTemperCrossModuleDefE2E ops bin template scratch lakeEnv),
+    ("temper-cross-adapter / cross-module hoist introducing Eq.ndrec refused before patch",
+      runTemperCrossModuleAdapterRefusalE2E ops bin template scratch lakeEnv),
     ("temper-dup-thm / non-protected exact duplicateTheoremStatement deletion, caller redirect, protected preserved, check, cert & idempotence",
       runTemperDupTheoremE2E ops bin template scratch lakeEnv),
     ("temper-bundle-shrink / Temper.Naming, Temper.Bundle, Temper.ShrinkProof, negative controls (DAG/heartbeat/axiom), determinism & idempotence",
