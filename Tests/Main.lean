@@ -6701,6 +6701,52 @@ private def runLocalReplayCacheE2E (ops : HarnessOps) (bin template scratch : Sy
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
     let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
 
+/-- E2E check for parallel per-module replay and partial `local-replay-cache` stamping. -/
+private def runParallelModuleReplayE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let (dir, stateHome) := (scratch / s!"par-replay-{nonce}", scratch / s!"par-state-{nonce}")
+  let cacheDir := stateHome / "aspergillus" / "local-replay-cache"
+  let env := lakeEnv ++ #[("XDG_STATE_HOME", some stateHome.toString)]
+  try
+    IO.FS.createDirAll dir; IO.FS.createDirAll stateHome
+    let tc ← IO.FS.readFile (template / "lean-toolchain")
+    let toml := mkStrictLakefile "parpkg" ["GoodMod", "BadMod", "child_app", "par_tests"]
+      "par_tests" [] ["GoodMod", "BadMod"]
+      [("child_app", "ChildBad"), ("par_tests", "Tests.Main")]
+    let badSrc :=
+      "import Lean\nnamespace BadMod\ndef badVal : Nat := 1\nend BadMod\n" ++
+      "open Lean Elab Command in\nset_option debug.skipKernelTC true in\n" ++
+      "run_cmd liftCoreM <| addDecl (.thmDecl { name := `forgedBad, levelParams := [], " ++
+      "type := mkConst ``False, value := mkConst ``True.intro })\n"
+    let childSrc :=
+      "import BadMod\ndef main : IO UInt32 := do\n  let _ := BadMod.badVal\n  pure 0\n"
+    for (p, c) in [
+        (".gitignore", ".lake/\n"), ("lean-toolchain", tc), (lakefile, toml),
+        ("GoodMod.lean", "import Init\nnamespace GoodMod\ndef goodVal : Nat := 1\nend GoodMod\n"),
+        ("BadMod.lean", badSrc), ("ChildBad.lean", childSrc),
+        ("Tests/Main.lean", "def main : IO UInt32 := pure 0\n")] do
+      applyEdit dir (.write p c)
+    initGitRepo ops dir "parallel-module-replay" "init"
+    mustSucceed "par-replay lake build" (← runIn ops dir "lake" #["build"] env)
+    match ← runCheck ops bin dir env with
+    | .error e => return .error s!"parallel-replay check: {e}"
+    | .ok v =>
+      if let .error m := expectShellRefusal "kernel-replay:" v then
+        return .error s!"parallel-replay expected kernel-replay refusal: {m}"
+    let stamps : List String ← do
+      if !(← cacheDir.pathExists) then pure []
+      else
+        let entries ← cacheDir.readDir
+        pure ((entries.toList.map (·.fileName)).filter (·.endsWith ".ok"))
+    if stamps.length != 1 then
+      return .error s!"expected exactly 1 .ok stamp (for GoodMod), got {stamps.length}: {stamps}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+    let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
+
 private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     (bin scratch : System.FilePath) : IO Nat := do
   let lakeCacheDir : System.FilePath ← do
@@ -6739,7 +6785,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("monorepo-guarded-subtree / guarded subtrees.tsv path dep skips TypeDoctrine, preserves sorryAx check, direct --package inspects locally",
       runGuardedSubtreeDepE2E ops bin template scratch lakeEnv),
     ("cache / local-replay-cache cold write, warm hit, and leaf-only edit +1",
-      runLocalReplayCacheE2E ops bin template scratch lakeEnv)]
+      runLocalReplayCacheE2E ops bin template scratch lakeEnv),
+    ("cache / parallel-module-replay stamps independent GoodMod, withholds BadMod & ChildBad",
+      runParallelModuleReplayE2E ops bin template scratch lakeEnv)]
   let searchPathMutex ← Std.Mutex.new ()
   let corpusJobs : List (String × IO (Except String Unit)) := [
     ("negative control / legitimate pure idiom corpus (incl. theorem-only, ground decide, budget comment/string notes) builds and checks clean",
