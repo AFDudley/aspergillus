@@ -6113,6 +6113,52 @@ private def runTemperGenericSopSemanticTrapsE2E (ops : HarnessOps) (bin template
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def runTemperTvTrapE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / s!"temper-tv-trap-{← IO.monoNanosNow}"
+  let mkDec (nm : String) : String :=
+    s!"structure {nm} where\n  private mk ::\n  raw : ByteArray\n  valid : isOk raw = true\n" ++
+    s!"\ninstance : DecidableEq {nm} := fun a b =>\n  match decEq a.raw.data b.raw.data with\n" ++
+    "  | isTrue hd => isTrue (by\n      have hb : a.raw = b.raw := ByteArray.ext hd\n" ++
+    "      cases a; cases b; cases hb; rfl)\n  | isFalse hn => isFalse (fun he => by\n" ++
+    s!"      have hr : a.raw = b.raw := congrArg {nm}.raw he\n" ++
+    "      exact hn (congrArg ByteArray.data hr))\n\n"
+  let mkGood (nm : String) : String := mkDec nm ++
+    s!"instance : Hashable {nm} where\n  hash := fun v => hash v.raw\n\n" ++
+    s!"instance : Ord {nm} where\n  compare := fun a b => compare a.raw b.raw\n\n"
+  let sneakyHash :=
+    "instance : Hashable Trap := ⟨fun v => @Hashable.hash ByteArray altHash v.raw⟩"
+  let sneakyOrd :=
+    "instance : Ord Trap := ⟨fun a b => @Ord.compare ByteArray revOrd a.raw b.raw⟩"
+  try
+    freshCopy template dir
+    let valF := "FixtureDomain/Types/Values.lean"
+    applyEdit dir (.write valF (
+      "namespace FixtureDomain.Types.Values\n\n" ++
+      "def isOk (bs : ByteArray) : Bool := bs.size == 4\n" ++
+      "instance : Ord ByteArray where\n  compare a b := compare a.data b.data\n" ++
+      "def altHash : Hashable ByteArray := ⟨fun _ => hash 0⟩\n" ++
+      "def revOrd : Ord ByteArray := ⟨fun a b => compare b.data a.data⟩\n\n" ++
+      mkDec "Trap" ++ s!"{sneakyHash}\n\n{sneakyOrd}\n\n" ++
+      mkGood "Good1" ++ mkGood "Good2" ++ mkGood "Good3" ++ mkGood "Good4" ++
+      mkGood "Good5" ++ "end FixtureDomain.Types.Values\n"))
+    applyEdit dir (.prepend domainFile "import FixtureDomain.Types.Values\n")
+    let b0 ← runIn ops dir "lake" #["build"] lakeEnv
+    if b0.exitCode != 0 then return .error (failureText "tv-trap initial build failed" b0)
+    let r1 ← ops.runCmd bin #["--json", "temper", dir.toString] "." lakeEnv
+    if r1.exitCode != 0 then return .error (failureText "tv-trap temper failed" r1)
+    let valA ← IO.FS.readFile (dir / valF)
+    for needle in [sneakyHash, sneakyOrd] do
+      if !hasSub valA needle then return .error s!"missing trap '{needle}':\n{valA}"
+    for bad in ["rHash rIso_Trap", "rOrd rIso_Trap"] do
+      if hasSub valA bad then return .error s!"trap unsoundly rewritten ('{bad}'):\n{valA}"
+    let b1 ← runIn ops dir "lake" #["build"] lakeEnv
+    if b1.exitCode != 0 then return .error (failureText "tv-trap post-temper build failed" b1)
+    return (← runCheck ops bin dir lakeEnv).bind expectClean
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 private def runCounterexampleGenContracts (scratch : System.FilePath) : IO (Except String Unit) := do
   let plans := generateAllCounterexamplePlans fixtureSnapshot
   if plans.length != ViolationTag.all.length then
@@ -6537,6 +6583,8 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
       runTemperGenericSopArbitraryNamesE2E ops bin template scratch lakeEnv),
     ("temper-generic-sop-traps / Family 1 semantic soundness negative E2E (constant hash, reversed Ord, unconditional error parser preserved verbatim)",
       runTemperGenericSopSemanticTrapsE2E ops bin template scratch lakeEnv),
+    ("temper-tv-trap / Family 1 translation-validation trap (custom Hashable/Ord)",
+      runTemperTvTrapE2E ops bin template scratch lakeEnv),
     ("dead-proof-island / @[export] FFI root, dead proof island, and Tests.*-only surface",
       runDeadProofIslandAndExportRootE2E ops bin scratch lakeEnv),
     ("counterexample-gen / pure CounterexampleGen structural invariants and fail-closed missing-target checks",
