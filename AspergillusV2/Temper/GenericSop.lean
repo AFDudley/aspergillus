@@ -50,13 +50,14 @@ open AspergillusV2.Temper.Hoist
 
 /-- Closed refactoring family handled by the datatype-generic SOP pass. -/
 inductive SopFamilyKind where
-  | refinedWrapper
+  | refinedWrapper | beqSop
   deriving Repr, BEq, DecidableEq
 
 namespace SopFamilyKind
 
 def code : SopFamilyKind → NonEmptyText
   | .refinedWrapper => NonEmptyText.ofLiteral "refinedWrapper"
+  | .beqSop         => NonEmptyText.ofLiteral "beqSop"
 
 end SopFamilyKind
 
@@ -172,6 +173,7 @@ inductive RefinedEditForm where
       (parseFn rawField errValue : NonEmptyText)
   | parseOkValThm (wrapperLeaf : NonEmptyText) (header : TheoremHeader)
       (input wrapped : QuantBinder) (hypName parseFn rawField errValue : NonEmptyText)
+  | beqSop (leaf sig : NonEmptyText) (arg : InstanceNameSpec)
   deriving Repr, BEq
 
 namespace RefinedEditForm
@@ -179,7 +181,7 @@ namespace RefinedEditForm
 def wrapperLeaf : RefinedEditForm → NonEmptyText
   | .hashableInst leaf .. | .lawfulHashableInst leaf .. | .ordInst leaf ..
   | .byteArrayDecEqInst leaf .. | .refinedParse leaf .. | .parseSelfThm leaf ..
-  | .parseOkValThm leaf .. => leaf
+  | .parseOkValThm leaf .. | .beqSop leaf .. => leaf
 
 def isoSymbolName (form : RefinedEditForm) : NonEmptyText :=
   refinedIsoSymbol form.wrapperLeaf
@@ -193,6 +195,7 @@ def combinatorName : RefinedEditForm → NonEmptyText
   | .refinedParse ..       => NonEmptyText.ofLiteral "rParse"
   | .parseSelfThm ..       => NonEmptyText.ofLiteral "rParse_self"
   | .parseOkValThm ..      => NonEmptyText.ofLiteral "rParse_ok"
+  | .beqSop _ _ a => match a with | .unnamed => .ofLiteral "sBeq" | .named _ => .ofLiteral "sEq"
 
 /-- Declaration text of `form` up to (excluding) `:=`. -/
 def signatureText : RefinedEditForm → String
@@ -210,6 +213,7 @@ def signatureText : RefinedEditForm → String
     hd.render ++ b.render ++ " " ++ x.render ++ " (" ++ h.raw ++ " : " ++ fn.raw ++ " " ++
       b.varName.raw ++ " = .ok " ++ x.varName.raw ++ ") : " ++ x.varName.raw ++ "." ++
       rawField.raw ++ " = " ++ b.varName.raw
+  | .beqSop _ sig _             => sig.raw
 
 /-- Combinator arguments following the `rIso_<wrapperLeaf>` argument. -/
 def trailingArgs : RefinedEditForm → String
@@ -217,6 +221,7 @@ def trailingArgs : RefinedEditForm → String
   | .refinedParse _ _ _ param _ _ _ err => " " ++ sopParenTy err.raw ++ " " ++ param.raw
   | .parseSelfThm _ _ x _ _ err         => " " ++ sopParenTy err.raw ++ " " ++ x.varName.raw
   | .parseOkValThm _ _ _ _ h _ _ err    => " " ++ sopParenTy err.raw ++ " " ++ h.raw
+  | .beqSop _ _ a => match a with | .unnamed => "" | .named h => " " ++ h.raw
 
 def render (form : RefinedEditForm) : NonEmptyText :=
   NonEmptyText.ofLiteral
@@ -236,6 +241,7 @@ def slots : RefinedEditForm → List NonEmptyText
     [leaf, hd.thmName, x.varName, x.varType, fn, rawField, err]
   | .parseOkValThm leaf hd b x h fn rawField err =>
     [leaf, hd.thmName, b.varName, b.varType, x.varName, x.varType, h, fn, rawField, err]
+  | .beqSop l s a => match a with | .unnamed => [l, s] | .named h => [l, s, h]
 
 end RefinedEditForm
 
@@ -346,13 +352,13 @@ def disjointPatchesOfPlans (plans : List GenericSopPlan) : Except String Disjoin
     `rIso_<wrapperLeaf>`. -/
 theorem sopEdit_targets_iso (e : SopRewriteEdit) :
     ∃ pre comb args : String,
-      comb ∈ ["rHash", "rLHash", "rOrd", "rBaDecEq", "rParse", "rParse_self", "rParse_ok"] ∧
+      comb ∈ ["rHash","rLHash","rOrd","rBaDecEq","rParse","rParse_self","rParse_ok","sBeq","sEq"] ∧
       e.replacement.raw =
         (pre ++ " := " ++ comb ++ " rIso_" ++ e.form.wrapperLeaf.raw ++ args).toUTF8 := by
   have hcomb : e.form.combinatorName.raw ∈
-      ["rHash", "rLHash", "rOrd", "rBaDecEq", "rParse", "rParse_self", "rParse_ok"] := by
-    cases e.form <;> simp only [RefinedEditForm.combinatorName, NonEmptyText.ofLiteral,
-      List.mem_cons, true_or, or_true]
+      ["rHash","rLHash","rOrd","rBaDecEq","rParse","rParse_self","rParse_ok","sBeq","sEq"] := by
+    (cases e.form <;> try (rename_i a; cases a)) <;> simp only [RefinedEditForm.combinatorName,
+      NonEmptyText.ofLiteral, List.mem_cons, true_or, or_true]
   rw [e.rendered, show " rIso_" = " " ++ "rIso_" by decide]
   cases e.isoHeader with
   | none =>
@@ -390,7 +396,7 @@ theorem refinedEditForm_render_no_match_arm (form : RefinedEditForm)
       simp_all [RefinedEditForm.render, RefinedEditForm.slots, RefinedEditForm.signatureText,
         RefinedEditForm.combinatorName, RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
         RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral]
-  | refinedParse | parseSelfThm | parseOkValThm =>
+  | refinedParse | parseSelfThm | parseOkValThm | beqSop => (try (rename_i a; cases a)) <;>
     simp_all [RefinedEditForm.render, RefinedEditForm.slots, RefinedEditForm.signatureText,
       RefinedEditForm.combinatorName, RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
       RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral, TheoremHeader.render,

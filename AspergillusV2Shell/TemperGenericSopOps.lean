@@ -11,6 +11,7 @@ import AspergillusV2.Temper.GenericSop
 import AspergillusV2.Temper.GenericSop.Reflect
 import AspergillusV2.Temper.GenericSop.RefinedLib
 import AspergillusV2.Temper.GenericSop.RefinedPlan
+import AspergillusV2.Temper.GenericSop.BeqSop
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperTranslateValidate
 
@@ -111,9 +112,9 @@ def applyGenericSopPass
     (protectedNames : Std.HashSet String)
     (protectedDefNames : Std.HashSet String) :
     IO (Except String (SourceBytes × GenericSopReport)) := do
-  if !moduleHasGenericSopCandidates preEnv modName then
+  let (flatCodes, idxSkips) := reflectFlatInductivesInModule preEnv modName
+  if !moduleHasGenericSopCandidates preEnv modName && flatCodes.length < 2 then
     return .ok (src, mkGenericSopReport [] [] src.size src.size 0 0)
-  let (_, idxSkips) := reflectFlatInductivesInModule preEnv modName
   let (wrappersK, wrapSkips) := detectRefinedWrappersKernel preEnv modName
   let cmds ←
     match ← parseCommandsWithSpans baseEnv fileName src with
@@ -139,8 +140,10 @@ def applyGenericSopPass
     assemblePlansForFamily .refinedWrapper src totalBeforeCst refinedCands fun group =>
       let allNeeds := (group.flatMap (·.needs)).eraseDups
       refinedHelperLibSrc allNeeds
+  let mkBeq := planBeqSop preEnv modName src totalBeforeCst flatCodes resolvedCmds defGuard
+  let (beqPlans, badRef) := (mkBeq {}, ← IO.mkRef ({} : Std.HashSet String))
   let allSkips := idxSkips ++ wrapSkips ++ refinedSkips ++ rPlanSkips
-  let allPlans := refinedPlans.reverse
+  let allPlans := refinedPlans.reverse ++ beqPlans.reverse
   if allPlans.isEmpty then
     return .ok (src, mkGenericSopReport [] allSkips src.size src.size totalBeforeCst totalBeforeCst)
   let baseConsts := moduleConstsFromEnv preEnv modName
@@ -164,7 +167,8 @@ def applyGenericSopPass
             let nm := parseDottedName ed.declName.raw
             if let some (.defnInfo _) := preEnv.find? nm then
               if let .refused d := ← verifyExtensionalEquiv preEnv elabRes.postEnv nm nm then
-                return .error d
+                let _ := d; badRef.modify (·.insert ed.declName.raw)
+          if !(← badRef.get).isEmpty then return .error (NonEmptyText.ofLiteral "tv refused")
           match ← countSourceCstNodes elabBaseEnv fileName candSrc with
           | .error pe => return .error (NonEmptyText.ofOr "post-parse error" pe)
           | .ok afterCst =>
@@ -175,6 +179,9 @@ def applyGenericSopPass
   | .ok (finalSrc, afterCst) =>
     return .ok (finalSrc, mkGenericSopReport allPlans allSkips src.size finalSrc.size totalBeforeCst afterCst)
   | .error batchErr =>
+    let bad ← badRef.get; badRef.set {}; let ps2 := refinedPlans.reverse ++ (mkBeq bad).reverse
+    if !bad.isEmpty && !beqPlans.isEmpty && !ps2.isEmpty then if let .ok (s2, c2) := ← tryPlans ps2
+      then return .ok (s2, mkGenericSopReport ps2 allSkips src.size s2.size totalBeforeCst c2)
     return .ok (src, mkGenericSopReport [] (allSkips ++ [.elabRejected batchErr])
       src.size src.size totalBeforeCst totalBeforeCst)
 
