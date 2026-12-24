@@ -6138,7 +6138,8 @@ private def runTemperTvTrapE2E (ops : HarnessOps) (bin template scratch : System
       "def isOk (bs : ByteArray) : Bool := bs.size == 4\n" ++
       "instance : Ord ByteArray where\n  compare a b := compare a.data b.data\n" ++
       "@[instance_reducible] def altHash : Hashable ByteArray := ⟨fun _ => hash 0⟩\n" ++
-      "@[instance_reducible] def revOrd : Ord ByteArray := ⟨fun a b => compare b.data a.data⟩\n\n" ++
+      "@[instance_reducible] def revOrd : Ord ByteArray :=\n" ++
+      "  ⟨fun a b => compare b.data a.data⟩\n\n" ++
       mkDec "Trap" ++ s!"{sneakyHash}\n\n{sneakyOrd}\n\n" ++
       mkGood "Good1" ++ mkGood "Good2" ++ mkGood "Good3" ++ mkGood "Good4" ++
       mkGood "Good5" ++ "end FixtureDomain.Types.Values\n"))
