@@ -12,6 +12,7 @@ import AspergillusV2.Temper.GenericSop.Reflect
 import AspergillusV2.Temper.GenericSop.RefinedLib
 import AspergillusV2.Temper.GenericSop.RefinedPlan
 import AspergillusV2Shell.TemperOps
+import AspergillusV2Shell.TemperTranslateValidate
 
 /-!
   Thin imperative shell runner for nominal refined wrapper (`SopRefinedEquiv`) factoring
@@ -37,7 +38,7 @@ open AspergillusV2.Temper.Hoist
 open AspergillusV2.Temper.CstContract
 open AspergillusV2.Temper.BundleShrinkSupport
 open AspergillusV2.Temper.GenericSop
-open AspergillusV2Shell.TemperOps
+open AspergillusV2Shell.TemperOps AspergillusV2Shell.TemperTranslateValidate
 
 /-- Verify a spliced candidate source in a single `elaborateCandidate` call:
     zero errors, zero warnings, kernel replay clean, standard axioms only, zero newly introduced
@@ -158,7 +159,12 @@ def applyGenericSopPass
           return .error (NonEmptyText.ofLiteral "candidate did not strictly shrink byte size")
         match ← validateCandidateSource elabBaseEnv fileName candSrc baseConsts protectedNames with
         | .error detail => return .error detail
-        | .ok _ =>
+        | .ok elabRes =>
+          for ed in ps.flatMap (·.edits) do
+            let nm := parseDottedName ed.declName.raw
+            if let some (.defnInfo _) := preEnv.find? nm then
+              if let .refused d := ← verifyExtensionalEquiv preEnv elabRes.postEnv nm nm then
+                return .error d
           match ← countSourceCstNodes elabBaseEnv fileName candSrc with
           | .error pe => return .error (NonEmptyText.ofOr "post-parse error" pe)
           | .ok afterCst =>
