@@ -5,7 +5,7 @@ namespace Tests.TemperSopE2E
 open Tests.E2eSupport Lean AspergillusV2.Types.Values AspergillusV2.KernelEnv
 open AspergillusV2Shell.TemperOps AspergillusV2.Temper.BundleShrinkSupport
 private def mkFixture (m : Name) : String :=
-  let body := String.join <| [("KindA", "a", "Atom"), ("KindB", "b", "Bool")].map fun (ty, p, t1) =>
+  let body := String.join <| [("KindA", "a", "Atom"), ("KindB", "b", "Flag")].map fun (ty, p, t1) =>
     let cs := "\n".intercalate <| (List.range 4).map fun i => s!"  | {p}{i} (x0 : Atom) (x1 : {t1})"
     let arms := "\n".intercalate <| (List.range 4).flatMap fun i => (List.range 4).map fun j =>
       if i != j then s!"  | .{p}{i} _ _, .{p}{j} _ _ =>\n" ++
@@ -15,7 +15,8 @@ private def mkFixture (m : Name) : String :=
         s!"    exact congr (congrArg {ty}.{p}{i} h0) h1"
     s!"inductive {ty}\n{cs}\n  deriving BEq\ntheorem {ty}.eq_of_beq \{a b : {ty}} " ++
     s!"(h : (a == b) = true) : a = b := by\n  match a, b with\n{arms}\n"
-  s!"namespace {m}\ninductive Atom | k0 | k1 deriving DecidableEq\n{body}end {m}\n"
+  s!"namespace {m}\ninductive Atom | k0 | k1 deriving DecidableEq\n" ++
+    s!"inductive Flag | f0 | f1 deriving DecidableEq\n{body}end {m}\n"
 def jobs (ctx : E2eCtx) : List (String × IO (Except String Unit)) :=
   [("beq-deriving-lawful / deriving BEq + eq_of_beq SopEquiv/sEq factoring & fixpoint", do
     let dir := ctx.scratch / s!"beq-deriving-{← IO.monoNanosNow}"
