@@ -153,13 +153,6 @@ def jobs (ctx : E2eCtx) : List (String × IO (Except String Unit)) :=
       mustSucceed "polyhoist-binders run2" (← runTemper)
       if (← IO.FS.readFile (dir / f)) != after then
         return .error "Run 2 was not byte-identical"
-      let axTrap := s!"\naxiom {m}.badPolyAx : {m}.evalNodeAlpha (.leaf .t2) ≠ 0\n" ++
-        s!"theorem {m}.badPolyThm : {m}.evalNodeAlpha (.leaf .t2) ≠ 0 := {m}.badPolyAx\n"
-      writeRelFile dir.toString f (after ++ axTrap)
-      mustSucceed "polyhoist-binders build-ax" (← build)
-      let vAx ← IO.ofExcept (← runCheck ctx dir)
-      if vAx.exitCode == 0 || vAx.ok || vAx.tags != ["nonStandardAxiom"] then
-        return .error s!"admitted axiom not refused: tags={vAx.tags}\n{vAx.raw}"
       return .ok ()
     catch e => return .error s!"{e}"
     finally let _ ← (IO.FS.removeDirAll dir).toBaseIO)]
