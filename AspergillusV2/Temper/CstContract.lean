@@ -258,15 +258,6 @@ theorem resolveCstHelperName_no_numeric_suffix_and_fresh
         | false => rfl
         | true  => exact absurd hc hNotCol
 
-/-- Ensure every leading declaration header line fits within `maxCol` columns even after
-    `helperNamePlaceholder` is replaced by a longer helper name. -/
-private def wrapOverlongCstHeader (src : NonEmptyText) : NonEmptyText :=
-  let lines := (src.raw.splitOn "\n").map fun line =>
-    if line.startsWith "private def " || line.startsWith "private theorem " then
-      GenericSop.wrapLine 100 "" "    " line
-    else line
-  NonEmptyText.ofOr src.raw (String.intercalate "\n" lines) src.valid
-
 /-- Substitute the resolved helper name for `helperNamePlaceholder` inside `txt`. -/
 def substituteHelperName (helperName : NonEmptyText) (txt : NonEmptyText) : NonEmptyText :=
   NonEmptyText.ofOr helperName.raw (txt.raw.replace helperNamePlaceholder.raw helperName.raw)
@@ -348,8 +339,9 @@ def selectIntraModuleCstPlans
               let (pTail, skips) := go rest usedNames claimed
               (pTail, .noParameterizableDiff :: skips)
             | .named helperNm =>
-              let finalHelper := wrapOverlongCstHeader
-                (substituteHelperName helperNm cand.helperTemplate)
+              let rawHelper := substituteHelperName helperNm cand.helperTemplate
+              let finalHelper := NonEmptyText.ofOr rawHelper.raw
+                (GenericSop.wrapLeanLines 100 rawHelper.raw) rawHelper.valid
               let finalSites := cand.siteTemplates.map fun s =>
                 { s with replacementSrc := substituteHelperName helperNm s.replacementSrc }
               let bBytes := clampByteOffset (totalSiteBytes finalSites)
@@ -563,12 +555,11 @@ def buildFixtureCandidate (src : SourceBytes) (cmdsWithNs : List (ParsedCommand 
           | none => .error .noParameterizableDiff
           | some insAnchor =>
             let (binders0, _) := extractBinderParams src sig0
-            let sigTail :=
-              if retTy0.isEmpty then [":="]
-              else ":" :: GenericSop.splitChunksOrWhole retTy0 ++ [":="]
-            let sigHeader := GenericSop.packLineTokens 100 "" "    "
-              (s!"private def {helperNamePlaceholder.raw}" :: binders0.map (·.raw) ++ sigTail)
-            let helperTmpl := NonEmptyText.ofOr "private def" s!"{sigHeader}\n  {bodyTxt0}"
+            let binderStr := String.intercalate " " (binders0.map (·.raw))
+            let binderSp := if binderStr.isEmpty then "" else " " ++ binderStr
+            let retPart := if retTy0.isEmpty then "" else s!" : {retTy0}"
+            let helperTmpl := NonEmptyText.ofOr "private def"
+              s!"private def {helperNamePlaceholder.raw}{binderSp}{retPart} :=\n  {bodyTxt0}"
             let siteTmpls := (first :: rest).map fun (_, fullNm, _, _, rhsAnc, pNames, _, _) =>
               let argsStr := String.intercalate " " pNames
               let callTxt :=
@@ -592,9 +583,9 @@ def buildFixtureCandidate (src : SourceBytes) (cmdsWithNs : List (ParsedCommand 
               afterCstNodes  := FiniteCount.saturate afterCst
             }
 
-/-- Group consecutive binder `(name, type)` pairs sharing the exact same rendered type string
-    into individual Lean 4 explicit binder tokens. -/
-def formatGroupedBinderList (binders : List (String × String)) : List String :=
+/-- Group consecutive binder `(name, type)` pairs that share the exact same rendered type string
+    (e.g. `[("a", "Nat"), ("b", "Nat"), ("h", "a ≤ b")]` → `"(a b : Nat) (h : a ≤ b)"`). -/
+def formatGroupedBinders (binders : List (String × String)) : String :=
   let rec go : List (String × String) → Option (List String × String) → List String → List String
     | [], none, acc => acc.reverse
     | [], some (nms, ty), acc =>
@@ -606,12 +597,7 @@ def formatGroupedBinderList (binders : List (String × String)) : List String :=
         go rest (some (nm :: nms, curTy)) acc
       else
         go rest (some ([nm], ty)) (s!"({" ".intercalate nms.reverse} : {curTy})" :: acc)
-  go binders none []
-
-/-- Group consecutive binder `(name, type)` pairs that share the exact same rendered type string
-    (e.g. `[("a", "Nat"), ("b", "Nat"), ("h", "a ≤ b")]` → `"(a b : Nat) (h : a ≤ b)"`). -/
-def formatGroupedBinders (binders : List (String × String)) : String :=
-  String.intercalate " " (formatGroupedBinderList binders)
+  String.intercalate " " (go binders none [])
 
 /-- Build a pure `CstContractCandidate` for an intra-module `tacticBlock` `CstCloneGroup`, given
     the extracted `(binders, goalTypeText, siteArgLists)` from `InfoTree` inspection. -/
@@ -657,16 +643,11 @@ def buildTacticCandidate (src : SourceBytes) (cmdsWithNs : List (ParsedCommand �
             | none => .error .noParameterizableDiff
             | some [] | some [_] => .error .noParameterizableDiff
             | some ((bodyTxt0, firstSite) :: rest) =>
-              let thmHead := GenericSop.packLineTokens 100 "" "    "
-                (s!"private theorem {helperNamePlaceholder.raw}" ::
-                  formatGroupedBinderList binders ++ [":"])
-              let goalBlk := String.intercalate "\n" <| (goalTypeText.splitOn "\n").map fun l =>
-                GenericSop.wrapLine 94 "    " "      " l
-              let bodyPart :=
-                if !(bodyTxt0.any (· == '\n')) && bodyTxt0.startsWith "by " then
-                  s!":= by\n  {(bodyTxt0.drop 3).toString}"
-                else s!":= {bodyTxt0}"
-              let sigStr := s!"{thmHead}\n{goalBlk} {bodyPart}"
+              let binderStr := formatGroupedBinders binders
+              let thmHead :=
+                if binderStr.isEmpty then s!"private theorem {helperNamePlaceholder.raw} :"
+                else s!"private theorem {helperNamePlaceholder.raw} {binderStr} :"
+              let sigStr := s!"{thmHead}\n    {goalTypeText} := {bodyTxt0}"
               let allSites := firstSite :: rest.map (·.2)
               let beforeCst := sites.length * g.cstNodes.val
               let headerCst := 5 + binders.length * 2

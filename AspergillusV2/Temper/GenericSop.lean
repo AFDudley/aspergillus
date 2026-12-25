@@ -183,22 +183,21 @@ inductive RefinedEditForm where
       (encFn decFn : NonEmptyText)
   deriving Repr, BEq
 
-/-- Split a single bracket-balanced Lean line into top-level whitespace chunks; returns `none`
-    when brackets or string quotes are unbalanced on that line. -/
-def splitBalancedChunks? (s : String) : Option (List String) :=
+/-- Split a bracket-balanced Lean line into top-level whitespace chunks; returns the trimmed
+    line as a single chunk when brackets or string quotes are unbalanced. -/
+def splitBalancedChunks (s : String) : List String :=
+  let push (cur : String) (acc : List String) := if cur.isEmpty then acc else cur :: acc
   let (cur, depth, inStr, acc) :=
-    s.toList.foldl (init := ([], (0 : Int), false, ([] : List String)))
-      fun (cur, d, inS, acc) c =>
-        if d < 0 then (cur, d, inS, acc)
-        else if c == '"' then (c :: cur, d, !inS, acc)
-        else if inS then (c :: cur, d, true, acc)
-        else if "({[⟨".contains c then (c :: cur, d + 1, false, acc)
-        else if ")}]⟩".contains c then (c :: cur, d - 1, false, acc)
-        else if c == ' ' && d == 0 then
-          ([], 0, false, if cur.isEmpty then acc else String.ofList cur.reverse :: acc)
-        else (c :: cur, d, false, acc)
-  if depth != 0 || inStr then none
-  else some (if cur.isEmpty then acc else String.ofList cur.reverse :: acc).reverse
+    s.foldl (init := ("", (0 : Int), false, ([] : List String))) fun (cur, d, inS, acc) c =>
+      if d < 0 then (cur, d, inS, acc)
+      else if c == '"' then (cur.push c, d, !inS, acc)
+      else if inS then (cur.push c, d, true, acc)
+      else if c == ' ' && d == 0 then ("", 0, false, push cur acc)
+      else
+        let d' := if "({[⟨".contains c then d + 1 else if ")}]⟩".contains c then d - 1 else d
+        (cur.push c, d', false, acc)
+  if depth != 0 || inStr then [s.trimAsciiStart.toString]
+  else (push cur acc).reverse
 
 /-- Pack tokens onto lines of at most `maxCol` characters with `contIndent` on wrapped lines. -/
 def packLineTokens (maxCol : Nat) (initIndent contIndent : String) : List String → String
@@ -210,37 +209,29 @@ def packLineTokens (maxCol : Nat) (initIndent contIndent : String) : List String
         else (contIndent ++ tok, cur :: acc)
     String.intercalate "\n" (cur :: acc).reverse
 
-/-- Split a Lean line into balanced chunks, falling back to `[s]` when unbalanced. -/
-def splitChunksOrWhole (s : String) : List String :=
-  match splitBalancedChunks? s with
-  | some ts => ts
-  | none    => [s]
-
 /-- Wrap `line` with leading `init` and continuation `cont` if `init ++ line` exceeds `maxCol`. -/
 def wrapLine (maxCol : Nat) (init cont line : String) : String :=
   if init.length + line.length ≤ maxCol then init ++ line
-  else packLineTokens maxCol init cont (splitChunksOrWhole line)
+  else packLineTokens maxCol init cont (splitBalancedChunks line)
 
 /-- Wrap every bracket-balanced line in `src` that exceeds `maxCol` columns into idiomatic
     multi-line Lean 4 while leaving shorter or multi-line unbalanced constructs untouched. -/
 def wrapLeanLines (maxCol : Nat) (src : String) : String :=
-  String.intercalate "\n" <| (src.splitOn "\n").map fun line =>
+  "\n".intercalate <| (src.splitOn "\n").map fun line =>
     if line.length ≤ maxCol then line
     else
-      match splitBalancedChunks? line with
-      | none => line
-      | some toks =>
-        let lead := String.ofList (line.toList.takeWhile (· == ' '))
-        let cont := lead ++ "    "
-        let lhs := toks.takeWhile (· != ":=")
-        match toks.dropWhile (· != ":=") with
-        | ":=" :: "by" :: tac =>
-          packLineTokens maxCol lead cont (lhs ++ [":=", "by"]) ++ "\n" ++
-            packLineTokens maxCol (lead ++ "  ") cont tac
-        | ":=" :: rhs =>
-          packLineTokens maxCol lead cont (lhs ++ [":="]) ++ "\n" ++
-            packLineTokens maxCol (lead ++ "  ") cont rhs
-        | _ => packLineTokens maxCol lead cont toks
+      let lead := String.ofList (line.toList.takeWhile (· == ' '))
+      let pack i := packLineTokens maxCol i (lead ++ "    ")
+      let toks := splitBalancedChunks line
+      match toks.dropWhile (· != ":=") with
+      | ":=" :: rest =>
+        let (kw, rhs) :=
+          match rest with
+          | "by" :: tac => ([":=", "by"], tac)
+          | _           => ([":="], rest)
+        if rhs.isEmpty then pack lead toks
+        else pack lead (toks.takeWhile (· != ":=") ++ kw) ++ "\n" ++ pack (lead ++ "  ") rhs
+      | _ => pack lead toks
 
 namespace RefinedEditForm
 
@@ -311,11 +302,7 @@ def trailingArgs : RefinedEditForm → String
 private def wrapFormSig (form : RefinedEditForm) (rhs : String) : String :=
   let sig := signatureTextWith " " form
   if sig.length + 4 + rhs.length ≤ 100 then sig
-  else
-    let wrapped := signatureTextWith "\n    " form
-    match (wrapped.splitOn "\n").getLast? with
-    | some last => if last.length + 4 + rhs.length ≤ 100 then wrapped else wrapped ++ "\n "
-    | none => wrapped
+  else signatureTextWith "\n    " form ++ "\n "
 
 def render (form : RefinedEditForm) : NonEmptyText :=
   let rhs := form.combinatorName.raw ++ " " ++ form.isoSymbolName.raw ++ form.trailingArgs
@@ -461,21 +448,19 @@ theorem sopEdit_targets_iso (e : SopRewriteEdit) :
         "sBeq", "sEq", "Prod.fst", "Prod.snd", "EnumCodec.rt"] := by
     cases e.form <;> simp only [RefinedEditForm.combinatorName,
       NonEmptyText.ofLiteral, List.mem_cons, true_or, or_true]
+  let sig := RefinedEditForm.wrapFormSig e.form
+    (e.form.combinatorName.raw ++ " " ++ e.form.isoSymbolName.raw ++ e.form.trailingArgs)
   rw [e.rendered, show " rIso_" = " " ++ "rIso_" by decide]
   cases e.isoHeader with
   | none =>
-    refine ⟨RefinedEditForm.wrapFormSig e.form
-      (e.form.combinatorName.raw ++ " " ++ e.form.isoSymbolName.raw ++ e.form.trailingArgs),
-      _, e.form.trailingArgs, hcomb, ?_⟩
-    simp [-String.reduceAppend, renderPatchText, RefinedEditForm.render,
+    refine ⟨sig, _, e.form.trailingArgs, hcomb, ?_⟩
+    simp [-String.reduceAppend, sig, renderPatchText, RefinedEditForm.render,
       RefinedEditForm.isoSymbolName, refinedIsoSymbol, NonEmptyText.ofLiteral,
       String.append_assoc]
   | prepend src =>
     let wSrc := NonEmptyText.ofOr src.raw (wrapLeanLines 100 src.raw) src.valid
-    refine ⟨wSrc.raw ++ "\n\n" ++ RefinedEditForm.wrapFormSig e.form
-      (e.form.combinatorName.raw ++ " " ++ e.form.isoSymbolName.raw ++ e.form.trailingArgs),
-      _, e.form.trailingArgs, hcomb, ?_⟩
-    simp [-String.reduceAppend, wSrc, renderPatchText, RefinedEditForm.render,
+    refine ⟨wSrc.raw ++ "\n\n" ++ sig, _, e.form.trailingArgs, hcomb, ?_⟩
+    simp [-String.reduceAppend, sig, wSrc, renderPatchText, RefinedEditForm.render,
       RefinedEditForm.isoSymbolName, refinedIsoSymbol, NonEmptyText.ofLiteral,
       String.append_assoc]
 
@@ -523,11 +508,7 @@ theorem refinedEditForm_render_no_match_arm (form : RefinedEditForm)
   split
   · exact hPart " " (by decide)
   · have h2 := hPart "\n    " (by decide)
-    split
-    · split
-      · exact h2
-      · simp_all
-    · exact h2
+    simp_all
 
 /-- Construct a `GenericSopPlan` only when all structural invariants hold. -/
 def mkGenericSopPlan?

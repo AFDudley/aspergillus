@@ -568,24 +568,24 @@ def renderPolyHelperAndLemmaWithProof
       | .explicit => some h.binderName
       | _         => none
   let allAppNames := explicitNames prefHoles ++ baseNames ++ explicitNames suffHoles
-  let binderToks := allBinders.map (·.raw)
-  let retToks := GenericSop.splitChunksOrWhole retTy.raw
-  let defHead := s!"{visPrefix}def {hoistedName.raw}{lvlSuffix}"
-  let defTail := if isEqns then ":" :: retToks else ":" :: retToks ++ [":="]
-  let defHeader := GenericSop.packLineTokens 100 "" "    " (defHead :: binderToks ++ defTail)
+  let bindersStr := String.intercalate " " (allBinders.map (·.raw))
+  let binderSpace := if bindersStr.isEmpty then "" else " " ++ bindersStr
+  let eqSuffix := if isEqns then "" else " :="
+  let defHeader := GenericSop.wrapLine 100 "" "    "
+    s!"{visPrefix}def {hoistedName.raw}{lvlSuffix}{binderSpace} : {retTy.raw}{eqSuffix}"
   let defSrc := s!"{defHeader}\n  {bodyText.raw}\n"
   let namesStr := String.intercalate " " (allAppNames.map (·.raw))
   let lhsApp :=
     if namesStr.isEmpty then hoistedName.raw
     else s!"{hoistedName.raw} {namesStr}"
-  let lemHead := s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix}"
-  let lemSig := GenericSop.packLineTokens 100 "" "    " (lemHead :: binderToks ++ [":"])
+  let lemSig := GenericSop.wrapLine 100 "" "    "
+    s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix}{binderSpace} :"
   let eqSingle := s!"    {lhsApp} = ({bodyText.raw}) := {proofText}"
   let eqBody :=
     if eqSingle.length ≤ 100 then eqSingle
     else
       GenericSop.wrapLine 100 "    " "      " s!"{lhsApp} =" ++ "\n" ++
-      GenericSop.wrapLine 100 "      " "        " s!"({bodyText.raw}) :=" ++ s!"\n  {proofText}"
+      GenericSop.wrapLeanLines 100 s!"    ({bodyText.raw})" ++ s!"\n  := {proofText}"
   let lemSrc := s!"{lemSig}\n{eqBody}\n"
   (NonEmptyText.ofOr "def" defSrc, NonEmptyText.ofOr "@[simp] theorem" lemSrc)
 
