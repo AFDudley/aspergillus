@@ -1784,7 +1784,7 @@ end PureCore
 "##),
     ("AppEmit.lean", r##"import PureCore.Types.Values
 
-/-! Declared emitter library (`[exophial].emitterLibs = ["AppEmit"]`). -/
+/-! Emitter library with kernel-anchored emitter (zero TOML opt-out). -/
 
 namespace AppEmit
 
@@ -1796,7 +1796,15 @@ inductive EmitAst where
 
 def EmitAst.emit : EmitAst → String
   | .lit v => v.raw
-  | .pair a b => "(" ++ a.emit ++ "," ++ b.emit ++ ")"
+  | .pair a b => "[" ++ a.emit ++ ";" ++ b.emit ++ "]"
+
+theorem EmitAst.emit_nonempty (a : EmitAst) : a.emit ≠ "" := by
+  cases a with
+  | lit v => exact v.nonEmpty
+  | pair x y =>
+    intro h
+    have hlen := congrArg String.length h
+    simp [EmitAst.emit] at hlen
 
 end AppEmit
 "##),
