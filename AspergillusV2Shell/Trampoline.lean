@@ -76,12 +76,22 @@ private def runDoctrine (repo : TargetRepo) : IO Event := do
   | .ok (.violations (v :: vs)) => pure (.doctrineViolations ⟨v, vs⟩)
   | .ok (.clean summary) => pure (.doctrineClean summary.toCleanReport)
 
-private def buildTemperAuditEvent (loaded : LoadedRepoEnv)
+private def cloneFindingsForMod {α : Type} (plannedSet : Std.HashSet String) (modName : String)
+    (kind : TemperFindingKind) (toViol : α → ViolationKind)
+    (membersOf : α → List CloneMember) (groups : List α) : List TemperFinding :=
+  groups.filterMap fun g =>
+    if ((membersOf g).find? fun m => plannedSet.contains m.moduleName.raw).map
+        (·.moduleName.raw) == some modName then
+      let v := toViol g
+      some { kind := kind, target := v.target, detail := v.detail }
+    else none
+
+private def buildTemperPlan (loaded : LoadedRepoEnv)
     (targetMods : List NonEmptyText) (protectedRootCount : Nat) (certVerdict : CertVerdict)
     (protectedClosureNames : List Lean.Name)
+    (plannedWrites : List (String × System.FilePath × ByteArray))
     (extraDiags : List NonEmptyText := [])
-    (precomputedDedupe? : Option DedupeReport := none) :
-    IO Event := do
+    (precomputedDedupe? : Option DedupeReport := none) : IO TemperPlan := do
   let snap := loaded.disc.snapshot
   let dedupeRep :=
     match precomputedDedupe? with
@@ -94,25 +104,34 @@ private def buildTemperAuditEvent (loaded : LoadedRepoEnv)
     match ← AspergillusV2Shell.ContractionOps.analyzeCstClonesFiles cstPaths with
     | .ok rep => pure (rep.tacticClones.length + rep.fixtureClones.length, ([] : List NonEmptyText))
     | .error e => pure (0, [mkDiag "cstClones: " e])
-  let defFindings : List TemperFinding :=
-    dedupeRep.exactDefClones.map fun g =>
-      let v := defCloneGroupToViolation g
-      { kind := .duplicateDef, target := v.target, detail := v.detail }
-  let thmFindings : List TemperFinding :=
-    dedupeRep.exactTheoremClones.map fun g =>
-      let v := thmCloneGroupToViolation g
-      { kind := .duplicateTheorem, target := v.target, detail := v.detail }
-  let contractionFindings : List TemperFinding :=
-    findDeadPrivateDecls loaded.env targetMods loaded.disc.checkedModules
+  let deadEntries :=
+    findDeadPrivateDeclEntries loaded.env targetMods loaded.disc.checkedModules
       (protectedNameSetOf protectedClosureNames)
-  let certFindings : List TemperFinding :=
-    match certVerdict with
-    | .refused fs =>
-      fs.toList.map fun f =>
-        { kind   := .certFailure
-          target := NonEmptyText.ofOr "<cert>" f.rootName.toString
-          detail := f.detail }
-    | .unchangedExact | .entailedByBridge _ => []
+  let plannedSet : Std.HashSet String :=
+    plannedWrites.foldl (fun s (m, _, _) => s.insert m) {}
+  let plannedEdits : List PlannedEdit :=
+    plannedWrites.map fun (modName, _, _) =>
+      let modNe := NonEmptyText.ofOr "<mod>" modName
+      let relRaw := match loaded.disc.modToRelPath[modName]? with
+        | some r => r
+        | none   => modName
+      let defFs := cloneFindingsForMod plannedSet modName .duplicateDef
+        defCloneGroupToViolation (·.members) dedupeRep.exactDefClones
+      let thmFs := cloneFindingsForMod plannedSet modName .duplicateTheorem
+        thmCloneGroupToViolation (·.members) dedupeRep.exactTheoremClones
+      let deadFs :=
+        (deadEntries.filter fun e => e.moduleName.raw == modName).map DeadPrivateEntry.toFinding
+      let findings : NonEmpty TemperFinding :=
+        match defFs ++ thmFs ++ deadFs with
+        | f :: fs => ⟨f, fs⟩
+        | [] =>
+          .singleton {
+            kind   := .plannedEdit
+            target := modNe
+            detail := NonEmptyText.ofOr "temper: "
+              s!"module '{modName}' has machine-applicable temper edits ({relRaw})"
+          }
+      { moduleName := modNe, relPath := NonEmptyText.ofOr "<rel>" relRaw, findings := findings }
   let summary : TemperSummary := {
     packageName             := snap.packageName
     dedupeDefClones         := FiniteCount.saturate dedupeRep.exactDefClones.length
@@ -121,15 +140,12 @@ private def buildTemperAuditEvent (loaded : LoadedRepoEnv)
     cstCloneGroups          := FiniteCount.saturate cstCloneCount
     proofBloatHotspots      := FiniteCount.saturate dedupeRep.proofBloatHotspots.length
     proofBloatHotspotsTotal := dedupeRep.proofBloatHotspotsTotal
-    contractionCandidates   := FiniteCount.saturate contractionFindings.length
+    contractionCandidates   := FiniteCount.saturate deadEntries.length
     protectedRoots          := FiniteCount.saturate protectedRootCount
     certVerdict             := certVerdict
     diagnostics             := extraDiags ++ cstDiags
   }
-  let allFindings := defFindings ++ thmFindings ++ contractionFindings ++ certFindings
-  match allFindings with
-  | []      => pure (.temperClean summary)
-  | f :: fs => pure (.temperFindings summary ⟨f, fs⟩)
+  pure { summary := summary, plannedEdits := plannedEdits }
 
 private def readEnforcesNames (loaded : LoadedRepoEnv) :
     IO (List Lean.Name × List NonEmptyText) := do
@@ -663,10 +679,31 @@ private def runBatchInProcess
           modifiedRev := (modName, fp, newBytes) :: modifiedRev
   return .ok (modifiedRev.reverse, diags.reverse)
 
-private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv)
-    (modSel : ModuleSelection) (rebuild : RebuildPolicy) : IO Event := do
+private structure PlannedTemperRun where
+  plan            : TemperPlan
+  curLoaded       : LoadedRepoEnv
+  enforcesNames   : List Lean.Name
+  preClosure      : ProtectedClosure
+  snapshots       : List (System.FilePath × ByteArray)
+  curMetaMap      : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray)
+  curDeadPrivMods : Std.HashSet String
+  uncachedActive  : List String
+  cacheCtx?       : Option (System.FilePath × ContentDigest × ContentDigest × ContentDigest)
+  preModKeyMap    : Std.HashMap String ContentDigest
+  pendingWrites   : List (String × System.FilePath × ByteArray)
+  diags           : List NonEmptyText
+
+private def modNameForFilePath
+    (metaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray))
+    (fp : System.FilePath) : Option String :=
+  (metaMap.toList.find? fun (_, (_, p, _, _)) => p == fp).map (·.1)
+
+private def planTemper (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv)
+    (tMode : TemperMode) (modSel : ModuleSelection) (rebuild : RebuildPolicy) :
+    IO (Except Refusal PlannedTemperRun) := do
   let pkgRoot := preLoaded.disc.pkgRoot
   let pkgScope := preLoaded.disc.pkgScope
+  let isCheckOnly := tMode == .checkOnly
   let mut diags : List NonEmptyText := []
   let targetMods := selectTemperTargetModules preLoaded.disc.snapshot preLoaded.disc.checkedModules
   let (enforcesNames, enforcesDiags) ← readEnforcesNames preLoaded
@@ -689,7 +726,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
       let req := modSel.toList
       match req.find? (fun m => !targetMods.any (fun t => t.raw == m.raw)) with
       | some bad =>
-        return .temperRefused (mkRefusal "temper: "
+        return .error (mkRefusal "temper: "
           s!"module '{bad.raw}' is not a temper target module"
           (NonEmptyText.ofLiteral "pass a module belonging to a pure library of this repository"))
       | none => pure req
@@ -723,20 +760,20 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
       let fp := pkgRoot / System.FilePath.mk relPath
       match ← (IO.FS.readBinFile fp).toBaseIO with
       | .error e =>
-        return .temperRefused (mkRefusal "temper: " s!"cannot read '{relPath}': {e}"
+        return .error (mkRefusal "temper: " s!"cannot read '{relPath}': {e}"
           (NonEmptyText.ofLiteral "ensure all target module files are readable"))
       | .ok origBytes =>
         let sb ←
           match SourceBytes.parse origBytes with
           | .ok s => pure s
           | .error e =>
-            return .temperRefused (mkRefusal "temper: " s!"invalid source buffer '{relPath}': {e}"
+            return .error (mkRefusal "temper: " s!"invalid source buffer '{relPath}': {e}"
               (NonEmptyText.ofLiteral "ensure target modules are valid UTF-8 and within maxFileBytes"))
         let imports ←
           match ← AspergillusV2Shell.TemperOps.parseModuleImports relPath sb with
           | .ok imps => pure imps
           | .error e =>
-            return .temperRefused (mkRefusal "temper: " s!"cannot parse header of '{relPath}': {e}"
+            return .error (mkRefusal "temper: " s!"cannot parse header of '{relPath}': {e}"
               (NonEmptyText.ofLiteral "fix syntax errors before running `aspergillus temper`"))
         let localDeps := (imports.toList.map (·.module.toString)).filter targetSet.contains
         snapshots := (fp, origBytes) :: snapshots
@@ -764,13 +801,14 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     | some bd, some td => some (cacheDir, bd, td, glossaryDigest)
     | _, _ => none
   let isWorkerMode :=
-    match rebuild, modSel with
-    | .skipRebuild, .single _ | .skipRebuild, .batch _ => true
-    | _, _ => false
+    match tMode, rebuild, modSel with
+    | .apply, .skipRebuild, .single _ | .apply, .skipRebuild, .batch _ => true
+    | _, _, _ => false
   let preProtDigest := AspergillusV2.Temper.CacheKey.computeProtectedRootsDigest
     (protectedClosureNames.map (·.toString))
   -- Repo-level cross-module pass BEFORE per-module workers (only when `modSel == .allModules`
   -- and `dedupeRep` reports exact clones, near-miss clusters, or Stitch abstractions).
+  let mut crossPlanned : List (String × System.FilePath × ByteArray) := []
   let (curLoaded, curMetaMap, curDeadPrivMods, curHoistMods, curBundleMods, curBloatHotspots,
       curDedupeRep) ←
     match modSel with
@@ -790,6 +828,11 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         diags := diags ++ crossDiags
         if crossWrites.isEmpty then
           pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
+        else if isCheckOnly then
+          crossPlanned := crossWrites.filterMap fun (fp, bs) =>
+            (modNameForFilePath metaMap fp).map fun mn => (mn, fp, bs)
+          pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods,
+            bloatHotspotNames, dedupeRep)
         else
           let mut writeOk := true
           let mut crossFailReason : Option String := none
@@ -834,11 +877,11 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
             | .ok (.exitedZero _ _) => pure ()
             | .ok (.exitedNonZero code stdout stderr) =>
               let detail := (stderr ++ "\n" ++ stdout).trimAscii.toString
-              return .temperRefused (mkRefusal "temper: "
+              return .error (mkRefusal "temper: "
                 s!"cross-module rollback `lake build` failed (exit {code}): {detail}"
                 (NonEmptyText.ofLiteral "inspect repository state and rerun `lake build`"))
             | .error e =>
-              return .temperRefused (mkRefusal "temper: "
+              return .error (mkRefusal "temper: "
                 s!"cross-module rollback `lake build` failed to execute: {e}"
                 (NonEmptyText.ofLiteral "inspect lake toolchain configuration and rerun `lake build`"))
             pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
@@ -909,7 +952,10 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
            AspergillusV2.Temper.GenericSop.moduleHasGenericSopCandidates
               curLoaded.env m.raw then
           activeMods2 := activeMods2.insert m.raw
-  let activeOrdered := orderedNames.filter activeMods2.contains
+  let crossModSet : Std.HashSet String :=
+    crossPlanned.foldl (fun s (m, _, _) => s.insert m) {}
+  let activeOrdered := orderedNames.filter fun mn =>
+    activeMods2.contains mn && !crossModSet.contains mn
   let preMemoRef ← IO.mkRef ({} : Std.HashMap String ContentDigest)
   let mut uncachedRev : List String := []
   let mut preEnvDigestMap : Std.HashMap String ContentDigest := {}
@@ -948,7 +994,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   -- Plan shared-`.olean`-base batches:
   -- - Explicit `--module A[,B...]` always runs as a single in-process shared-base batch.
   -- - `--allModules` groups exact-import siblings and linearly chained `A → B` deps (≤ 4 mods)
-  --   and runs independent batches across a bounded parallel pool (up to 8 workers).
+  --   and runs independent batches across a bounded parallel pool (in-process when `--check`).
   let sizeMap : Std.HashMap String Nat :=
     curMetaMap.fold (init := {}) fun m k (_, _, _, bs) => m.insert k bs.size
   let batches : List (List String) :=
@@ -959,34 +1005,38 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
       AspergillusV2.Temper.BundleShrinkSupport.planLptSharedBaseBatches
         uncachedActiveOrdered sizeMap importKeysMap localDepsMap 4
   let stageDir := workerStageDir curLoaded.disc.buildDir
+  let declCacheDir? := if isCheckOnly then none else cacheCtx?.map (·.1)
   let mut pendingWrites : List (String × System.FilePath × ByteArray) := []
-  match batches with
-  | [] => pure ()
-  | [singleBatch] =>
+  if batches.isEmpty then
+    pure ()
+  else if isCheckOnly || batches.length == 1 then
     let (modUnfoldTargets, unfoldDiags) ←
-      if singleBatch.any curHoistMods.contains then
+      if uncachedActiveOrdered.any curHoistMods.contains then
         collectModUnfoldTargets curLoaded initEnvRef parsedCmds curMetaMap
       else
         pure ({}, [])
     diags := diags ++ unfoldDiags
-    match ← runBatchInProcess curLoaded.searchPath curLoaded.env modUnfoldTargets roots protectedClosureNames
-        protectedDefNames curBloatHotspots glossaryText curMetaMap importKeysMap localDepsMap
-        curHoistMods curBundleMods (cacheCtx?.map (·.1)) preEnvDigestMap parsedCmds singleBatch with
-    | .error e =>
-      return .temperRefused (mkRefusal "temper: " e
-        (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
-    | .ok (writes, batchDiags) =>
-      pendingWrites := writes
-      diags := diags ++ batchDiags
-  | manyBatches =>
+    for batch in batches do
+      match ← runBatchInProcess curLoaded.searchPath curLoaded.env modUnfoldTargets roots
+          protectedClosureNames protectedDefNames curBloatHotspots glossaryText curMetaMap
+          importKeysMap localDepsMap curHoistMods curBundleMods declCacheDir? preEnvDigestMap
+          parsedCmds batch with
+      | .error e =>
+        return .error (mkRefusal "temper: " e
+          (NonEmptyText.ofLiteral
+            "inspect the failing module and rerun `aspergillus temper --check`"))
+      | .ok (writes, batchDiags) =>
+        pendingWrites := pendingWrites ++ writes
+        diags := diags ++ batchDiags
+  else
     let _ ← (IO.FS.removeDirAll stageDir).toBaseIO
     match ← (IO.FS.createDirAll stageDir).toBaseIO with
     | .error e =>
-      return .temperRefused (mkRefusal "temper: " s!"failed creating stage directory '{stageDir}': {e}"
+      return .error (mkRefusal "temper: " s!"failed creating stage directory '{stageDir}': {e}"
         (NonEmptyText.ofLiteral "check filesystem permissions and rerun"))
     | .ok () => pure ()
     -- Bounded dynamic batch worker pool (zero lock-step stalls on slow batches).
-    let batchesArr := manyBatches.toArray
+    let batchesArr := batches.toArray
     let nextIdx ← Std.Mutex.new (0 : Nat)
     let resultsArr ← Std.Mutex.new (Array.replicate batchesArr.size (none : Option String))
     let diagsArr ← Std.Mutex.new (Array.replicate batchesArr.size ([] : List NonEmptyText))
@@ -1037,8 +1087,9 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
     match firstErr with
     | some e =>
       let _ ← (IO.FS.removeDirAll stageDir).toBaseIO
-      return .temperRefused (mkRefusal "temper: " e
-        (NonEmptyText.ofLiteral "inspect the failing module and rerun `aspergillus temper --check`"))
+      return .error (mkRefusal "temper: " e
+        (NonEmptyText.ofLiteral
+          "inspect the failing module and rerun `aspergillus temper --check`"))
     | none =>
       let batchDiagsAll ← diagsArr.atomically get
       for batchDiags in batchDiagsAll do
@@ -1063,6 +1114,56 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
             diags := diags ++ [mkDiag "worker-stage-probe: " s!"'{sf}': {e}"]
       pendingWrites := pendingWrites.reverse
       let _ ← (IO.FS.removeDirAll stageDir).toBaseIO
+  let allPlannedWrites := crossPlanned ++ pendingWrites
+  let plan ←
+    if isWorkerMode then
+      pure {
+        summary := { TemperSummary.empty curLoaded.disc.snapshot.packageName with
+          protectedRoots := FiniteCount.saturate roots.length
+          diagnostics := diags }
+        plannedEdits := []
+      }
+    else
+      let certVerdict := verifyProtectedClosure preLoaded.env curLoaded.env preClosure
+      let reuseDedupe? :=
+        if selectedMods.length == targetMods.length then some curDedupeRep else none
+      buildTemperPlan curLoaded selectedMods roots.length certVerdict
+        protectedClosureNames allPlannedWrites diags reuseDedupe?
+  return .ok {
+    plan            := plan
+    curLoaded       := curLoaded
+    enforcesNames   := enforcesNames
+    preClosure      := preClosure
+    snapshots       := snapshots
+    curMetaMap      := curMetaMap
+    curDeadPrivMods := curDeadPrivMods
+    uncachedActive  := uncachedActiveOrdered
+    cacheCtx?       := cacheCtx?
+    preModKeyMap    := preModKeyMap
+    pendingWrites   := allPlannedWrites
+    diags           := diags
+  }
+
+private def cacheRepoCleanIfFull (repoRoot buildDir : System.FilePath) (pkgScope : PackageScope)
+    (modSel : ModuleSelection) (ev : Event) : IO Unit := do
+  match pkgScope, modSel, ev with
+  | .repoRoot, .allModules, .temperClean summary =>
+    if summary.certVerdict matches .unchangedExact then
+      if let .ok repoKey ← AspergillusV2Shell.TemperCacheOps.computeRepoFixpointKey repoRoot then
+        AspergillusV2Shell.TemperCacheOps.writeRepoFixpointSummary buildDir repoKey summary
+  | _, _, _ => pure ()
+
+private def applyTemperPlan (repoRoot : System.FilePath) (preLoaded : LoadedRepoEnv)
+    (modSel : ModuleSelection) (rebuild : RebuildPolicy) (run : PlannedTemperRun) : IO Event := do
+  let { plan, curLoaded, enforcesNames, preClosure, snapshots, curMetaMap, curDeadPrivMods,
+        uncachedActive := uncachedActiveOrdered, cacheCtx?, preModKeyMap, pendingWrites,
+        diags } := run
+  let pkgRoot := preLoaded.disc.pkgRoot
+  let pkgScope := preLoaded.disc.pkgScope
+  let targetMods := selectTemperTargetModules preLoaded.disc.snapshot preLoaded.disc.checkedModules
+  let selectedMods := match modSel with | .allModules => targetMods | _ => modSel.toList
+  let roots := preClosure.roots
+  let stageDir := workerStageDir curLoaded.disc.buildDir
   -- Worker mode (`--module <Mod[,Mod...]> --no-rebuild`) writes strictly to disjoint stage files
   -- instead of mutating `<Mod>.lean` in place, keeping concurrent workers 100% race-free.
   match rebuild, modSel with
@@ -1076,9 +1177,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         | .error e =>
           return .temperRefused (mkRefusal "temper: " s!"failed writing worker stage '{sf}': {e}"
             (NonEmptyText.ofLiteral "check filesystem permissions and rerun"))
-    return .temperClean { TemperSummary.empty curLoaded.disc.snapshot.packageName with
-      protectedRoots := FiniteCount.saturate roots.length
-      diagnostics := diags }
+    return plan.toCheckEvent
   | _, _ =>
     if pendingWrites.isEmpty then
       match rebuild with
@@ -1087,33 +1186,16 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           protectedRoots := FiniteCount.saturate roots.length
           diagnostics := diags }
       | .rebuildAndVerify =>
-        let certVerdict := verifyProtectedClosure preLoaded.env curLoaded.env preClosure
-        match certVerdict with
-        | .unchangedExact | .entailedByBridge _ =>
-          match cacheCtx? with
-          | some (cDir, _, _, _) =>
+        if plan.summary.certVerdict.isAccepted then
+          if let some (cDir, _, _, _) := cacheCtx? then
             for modName in uncachedActiveOrdered do
               if !curDeadPrivMods.contains modName then
                 if let some modKey := preModKeyMap[modName]? then
                   AspergillusV2Shell.TemperCacheOps.recordModuleFixpointClean cDir modKey
-          | none => pure ()
-        | .refused _ => pure ()
-        let reuseDedupe? :=
-          if selectedMods.length == targetMods.length then some curDedupeRep else none
-        let ev ← buildTemperAuditEvent curLoaded targetMods roots.length certVerdict
-          protectedClosureNames diags reuseDedupe?
-        match pkgScope, modSel, ev with
-        | .repoRoot, .allModules, .temperClean summary =>
-          match summary.certVerdict with
-          | .unchangedExact =>
-            match ← AspergillusV2Shell.TemperCacheOps.computeRepoFixpointKey repoRoot with
-            | .ok repoKey =>
-              AspergillusV2Shell.TemperCacheOps.writeRepoFixpointSummary curLoaded.disc.buildDir repoKey summary
-            | .error _ => pure ()
-          | _ => pure ()
-        | _, _, _ => pure ()
+        let ev := plan.toCheckEvent
+        cacheRepoCleanIfFull repoRoot curLoaded.disc.buildDir pkgScope modSel ev
         return ev
-    -- Atomically write all modified buffers to disk, tracking `snapshots` for full rollback on error.
+    -- Atomically write all modified buffers to disk, tracking `snapshots` for full rollback.
     for (_, fp, newBytes) in pendingWrites do
       match ← (IO.FS.writeBinFile fp newBytes).toBaseIO with
       | .ok () => pure ()
@@ -1141,7 +1223,7 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           s!"post-temper `lake build` failed (exit {code}); rolled back all edits: {detail}"
           (NonEmptyText.ofLiteral "inspect the temper pass refusal and run `aspergillus temper --check`"))
       | .ok (.exitedZero _ _) =>
-        -- Reload post-temper environment and verify `Certificate` against pre-temper protected closure.
+        -- Reload post-temper env and verify `Certificate` against pre-temper protected closure.
         match ← (loadRepoLeanEnv repoRoot preLoaded.disc).run with
         | .error r =>
           rollbackFileSnapshots snapshots
@@ -1158,39 +1240,31 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
               s!"post-temper Certificate refused protected closure; rolled back all edits: {detail}"
               (NonEmptyText.ofLiteral "protected roots must remain unchanged or carry a verified bridge"))
           | .unchangedExact | .entailedByBridge _ =>
-            let postProtNames := computeProtectedClosureNames postLoaded targetMods enforcesNames
-            let (stampDiags, postDedupe?) ← recordPostTemperStamps cacheCtx? postLoaded selectedMods
-              targetMods postProtNames curMetaMap uncachedActiveOrdered
-            let ev ← buildTemperAuditEvent postLoaded targetMods roots.length certVerdict
-              postProtNames (diags ++ stampDiags) postDedupe?
-            match pkgScope, modSel, ev with
-            | .repoRoot, .allModules, .temperClean summary =>
-              match summary.certVerdict with
-              | .unchangedExact =>
-                match ← AspergillusV2Shell.TemperCacheOps.computeRepoFixpointKey repoRoot with
-                | .ok repoKey =>
-                  AspergillusV2Shell.TemperCacheOps.writeRepoFixpointSummary postLoaded.disc.buildDir repoKey summary
-                | .error _ => pure ()
-              | _ => pure ()
-            | _, _, _ => pure ()
+            let postProtNames :=
+              computeProtectedClosureNames postLoaded targetMods enforcesNames
+            let (stampDiags, postDedupe?) ← recordPostTemperStamps cacheCtx? postLoaded
+              selectedMods targetMods postProtNames curMetaMap uncachedActiveOrdered
+            let postPlan ← buildTemperPlan postLoaded selectedMods roots.length certVerdict
+              postProtNames [] (diags ++ stampDiags) postDedupe?
+            let ev := postPlan.toCheckEvent
+            cacheRepoCleanIfFull repoRoot postLoaded.disc.buildDir pkgScope modSel ev
             return ev
 
 private def runTemperAudit (tMode : TemperMode) (modSel : ModuleSelection)
     (rebuild : RebuildPolicy) (repo : TargetRepo) : IO Event := do
   let repoRoot := System.FilePath.mk repo.path.raw
-  -- Fast content-addressed repo-fixpoint cache check (< 50 ms) BEFORE invoking Lake or loading
-  -- `.olean`s: only applies to full-repo mutating runs with `.rebuildAndVerify` at `.repoRoot`,
-  -- and fails closed on any byte change in tool binary, toolchain, `lakefile.toml`,
-  -- `invariants.md`, `glossary.md`, or any `.lean` file.
-  match repo.pkgScope, tMode, modSel, rebuild with
-  | .repoRoot, .apply, .allModules, .rebuildAndVerify =>
+  -- Fast read-only content-addressed repo-fixpoint cache check (< 50 ms) shared by both
+  -- `--check` and `apply` at `.repoRoot` / `.allModules` before invoking Lake or `.olean`s.
+  match repo.pkgScope, modSel, rebuild with
+  | .repoRoot, .allModules, .rebuildAndVerify =>
     match ← AspergillusV2Shell.TemperCacheOps.computeRepoFixpointKey repoRoot with
     | .ok repoKey =>
       let defaultBuildDir := repoRoot / ".lake" / "build"
-      if let some cachedSummary ← AspergillusV2Shell.TemperCacheOps.readRepoFixpointSummary defaultBuildDir repoKey then
+      if let some cachedSummary ←
+          AspergillusV2Shell.TemperCacheOps.readRepoFixpointSummary defaultBuildDir repoKey then
         return .temperClean cachedSummary
     | .error _ => pure ()
-  | _, _, _, _ => pure ()
+  | _, _, _ => pure ()
   match ← (checkBuildGraph repoRoot repo.pkgScope).run with
   | .error r => pure (.temperRefused r)
   | .ok (.noLeanProject pkgName) =>
@@ -1204,24 +1278,12 @@ private def runTemperAudit (tMode : TemperMode) (modSel : ModuleSelection)
     match ← (loadRepoLeanEnv repoRoot disc).run with
     | .error r => pure (.temperRefused r)
     | .ok loaded =>
-      match tMode with
-      | .apply =>
-        runTemperApply repoRoot loaded modSel rebuild
-      | .checkOnly =>
-        let targetMods :=
-          match modSel with
-          | .allModules => selectTemperTargetModules loaded.disc.snapshot loaded.disc.checkedModules
-          | .single _ | .batch _ =>
-            let wanted := modSel.toList.map (·.raw)
-            (selectTemperTargetModules loaded.disc.snapshot loaded.disc.checkedModules).filter
-              (fun m => wanted.contains m.raw)
-        let (enforcesNames, enforcesDiags) ← readEnforcesNames loaded
-        let roots := collectProtectedRoots loaded.env enforcesNames
-        let closure := computeProtectedClosure loaded.env roots
-        let protectedClosureNames := protectedClosureNamesOf loaded targetMods roots closure
-        let certVerdict := verifyProtectedClosure loaded.env loaded.env closure
-        buildTemperAuditEvent loaded targetMods roots.length certVerdict
-          protectedClosureNames enforcesDiags
+      match ← planTemper repoRoot loaded tMode modSel rebuild with
+      | .error r => pure (.temperRefused r)
+      | .ok run =>
+        match tMode with
+        | .checkOnly => pure run.plan.toCheckEvent
+        | .apply     => applyTemperPlan repoRoot loaded modSel rebuild run
 
 private def runCstBudget (baseDir targetDir : NonEmptyText) (cap : FiniteCount) : IO Event := do
   let remedy := NonEmptyText.ofLiteral

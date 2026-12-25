@@ -96,11 +96,12 @@ structure CleanReport where
   checkedTheorems : FiniteCount
   deriving Repr, BEq
 
-/-- Closed classification of read-only `temper --check` findings. -/
+/-- Closed classification of `temper` findings (shared by `--check` and apply). -/
 inductive TemperFindingKind where
   | duplicateDef
   | duplicateTheorem
   | contractionCandidate
+  | plannedEdit
   | certFailure
   deriving Repr, BEq, DecidableEq
 
@@ -110,6 +111,7 @@ def code : TemperFindingKind → String
   | .duplicateDef         => "duplicateDef"
   | .duplicateTheorem     => "duplicateTheorem"
   | .contractionCandidate => "contractionCandidate"
+  | .plannedEdit          => "plannedEdit"
   | .certFailure          => "certFailure"
 
 end TemperFindingKind
@@ -359,19 +361,23 @@ def findDeadPrivateDeclEntries (env : Lean.Environment) (targetMods : List NonEm
     | none => none
   findDeadPrivateEntriesInMap env constMap inLocal candModOf protectedNames localModSet
 
+/-- Render one `DeadPrivateEntry` as a blocking contraction finding. -/
+def DeadPrivateEntry.toFinding (e : DeadPrivateEntry) : TemperFinding :=
+  let noun := match e.kind with
+    | .definition  => "definition"
+    | .theoremDecl => "theorem"
+  { kind   := .contractionCandidate
+    target := e.userName
+    detail := NonEmptyText.ofOr "contraction: "
+      s!"private {noun} '{e.userName.raw}' is unreferenced and eligible for contraction" }
+
 /-- Pure read-only discovery of unreferenced `private` definitions and theorems eligible for
     contraction inside `targetMods`. -/
 def findDeadPrivateDecls (env : Lean.Environment) (targetMods : List NonEmptyText)
     (allLocalMods : List NonEmptyText)
     (protectedNames : Std.HashSet String := {}) : List TemperFinding :=
-  (findDeadPrivateDeclEntries env targetMods allLocalMods protectedNames).map fun e =>
-    let noun := match e.kind with
-      | .definition  => "definition"
-      | .theoremDecl => "theorem"
-    { kind   := .contractionCandidate
-      target := e.userName
-      detail := NonEmptyText.ofOr "contraction: "
-        s!"private {noun} '{e.userName.raw}' is unreferenced and eligible for contraction" }
+  (findDeadPrivateDeclEntries env targetMods allLocalMods protectedNames).map
+    DeadPrivateEntry.toFinding
 
 private theorem foldl_list_inv {α β : Type} (P : β → Prop)
     (f : List β → α → List β) (xs : List α) (acc : List β)
@@ -785,6 +791,61 @@ theorem step_temper_findings_never_clean (mode : OutputMode) (repo : TargetRepo)
     simpa [step, StepResult.nextState] using
       step_done_absorbing mode (.temperFindings summary items) evs
   exact ⟨h, fun s2 => by simp [h]⟩
+
+/-- One planned module rewrite emitted by the unified temper planner (zero raw primitives). -/
+structure PlannedEdit where
+  moduleName : NonEmptyText
+  relPath    : NonEmptyText
+  findings   : NonEmpty TemperFinding
+  deriving Repr, BEq, DecidableEq
+
+/-- Closed output of the single authoritative temper planner shared by `--check` and apply. -/
+structure TemperPlan where
+  summary      : TemperSummary
+  plannedEdits : List PlannedEdit
+  deriving Repr
+
+namespace TemperPlan
+
+def certFindings : CertVerdict → List TemperFinding
+  | .refused fs =>
+    fs.toList.map fun f =>
+      { kind   := .certFailure
+        target := NonEmptyText.ofOr "<cert>" f.rootName.toString
+        detail := f.detail }
+  | .unchangedExact | .entailedByBridge _ => []
+
+def allFindings (plan : TemperPlan) : List TemperFinding :=
+  plan.plannedEdits.flatMap (fun e => e.findings.toList) ++
+    certFindings plan.summary.certVerdict
+
+/-- Single authoritative check-event projection from `TemperPlan`:
+    emits `.temperClean` iff `allFindings` is empty, otherwise `.temperFindings`. -/
+def toCheckEvent (plan : TemperPlan) : Event :=
+  match plan.allFindings with
+  | []      => .temperClean plan.summary
+  | f :: fs => .temperFindings plan.summary ⟨f, fs⟩
+
+/-- Single-path check/apply equivalence (`INV-TEMP-06`, `INV-CERT-01`): `toCheckEvent` emits
+    `.temperClean` iff `plan.plannedEdits = []` and `certVerdict` is accepted. -/
+theorem toCheckEvent_clean_iff (plan : TemperPlan) :
+    plan.toCheckEvent = .temperClean plan.summary ↔
+      plan.plannedEdits = [] ∧ plan.summary.certVerdict.isAccepted = true := by
+  rcases plan with ⟨s, edits⟩
+  cases edits with
+  | nil =>
+    cases h : s.certVerdict with
+    | unchangedExact | entailedByBridge _ =>
+      simp [toCheckEvent, allFindings, certFindings, h, CertVerdict.isAccepted]
+    | refused fs =>
+      cases fs
+      simp [toCheckEvent, allFindings, certFindings, h,
+        CertVerdict.isAccepted, NonEmpty.toList]
+  | cons e _ =>
+    cases e.findings
+    simp [toCheckEvent, allFindings, NonEmpty.toList]
+
+end TemperPlan
 
 /-- Safety: reported `budget` cap violations end as `.budgetExceeded`, never `.budgetClean`. -/
 theorem step_budget_exceeded_never_clean (mode : OutputMode) (v : CstBudgetViolation)
