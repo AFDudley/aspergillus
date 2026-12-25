@@ -436,29 +436,33 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
         maxIntraFileProbeThreads declCacheCtx? protectedDefNames 4 true with
     | .ok (rep, pEnv?, endConsts, gis) => pure (rep.afterSource, pEnv?, endConsts, gis)
     | .error e => return .error s!"ShrinkProof failed on '{relPath}': {e}"
-  -- Pass 4.5: pure-Lean CstClones tactic contraction reusing Pass 4's InfoTree goal infos (zero
-  -- duplicate full-file elaboration).
-  let (finalSrc, finalPostEnv?, tacticCstDiags) ←
+  -- Pass 4.5: pure-Lean CstClones tactic contraction reusing Pass 4's InfoTree goal infos when
+  -- `validPostEnv?` is available, or re-elaborating lazily on eligible tactic clones when Pass 4
+  -- edited the file (`validPostEnv? = none`).
+  let runTacticCst :=
     match validPostEnv? with
-    | some pEnv =>
-      if shrinkGoalInfos.isEmpty then
-        pure (afterShrink, some pEnv, [])
-      else
-        match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass
-            baseEnv relPath afterShrink protectedNameSet existingModDecls
-            AspergillusV2.Dedupe.CstClones.defaultMinTacticCstNodes
-            AspergillusV2.Dedupe.CstClones.defaultMinFixtureCstNodes
-            (some shrinkConsts) false true (some (pEnv, shrinkConsts, shrinkGoalInfos)) with
-        | .ok (nextSrc, cstRep) =>
-          let rejectDiags := cstRep.skipped.filterMap fun
-            | .elabRejected detail =>
-              some (mkDiag "cst-contract: " s!"'{relPath}': {detail.raw}")
-            | _ => none
-          let nextEnv? := if nextSrc.raw == afterShrink.raw then some pEnv else none
-          pure (nextSrc, nextEnv?, rejectDiags)
-        | .error e =>
-          pure (afterShrink, some pEnv, [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
-    | none => pure (afterShrink, none, [])
+    | some _ => !shrinkGoalInfos.isEmpty
+    | none   => true
+  let preGoalInfos? :=
+    validPostEnv?.map fun pEnv => (pEnv, shrinkConsts, shrinkGoalInfos)
+  let (finalSrc, finalPostEnv?, tacticCstDiags) ←
+    if !runTacticCst then
+      pure (afterShrink, validPostEnv?, [])
+    else
+      match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass
+          baseEnv relPath afterShrink protectedNameSet existingModDecls
+          AspergillusV2.Dedupe.CstClones.defaultMinTacticCstNodes
+          AspergillusV2.Dedupe.CstClones.defaultMinFixtureCstNodes
+          (some shrinkConsts) false true preGoalInfos? with
+      | .ok (nextSrc, cstRep) =>
+        let rejectDiags := cstRep.skipped.filterMap fun
+          | .elabRejected detail =>
+            some (mkDiag "cst-contract: " s!"'{relPath}': {detail.raw}")
+          | _ => none
+        let nextEnv? := if nextSrc.raw == afterShrink.raw then validPostEnv? else none
+        pure (nextSrc, nextEnv?, rejectDiags)
+      | .error e =>
+        pure (afterShrink, validPostEnv?, [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
   return .ok (finalSrc.raw, baseEnv, finalPostEnv?, bundleDiags ++ cstDiags ++ sopDiags ++ tacticCstDiags)
 
 private def workerStageDir (buildDir : System.FilePath) : System.FilePath :=
@@ -731,13 +735,15 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
   let preProtDigest := AspergillusV2.Temper.CacheKey.computeProtectedRootsDigest
     (protectedClosureNames.map (·.toString))
   -- Repo-level cross-module pass BEFORE per-module workers (only when `modSel == .allModules`
-  -- and `dedupeRep` reports exact clones).
-  let (curLoaded, curMetaMap, curDeadPrivMods, curHoistMods, curBundleMods, curBloatHotspots, curDedupeRep) ←
+  -- and `dedupeRep` reports exact clones, near-miss clusters, or Stitch abstractions).
+  let (curLoaded, curMetaMap, curDeadPrivMods, curHoistMods, curBundleMods, curBloatHotspots,
+      curDedupeRep) ←
     match modSel with
     | .single _ | .batch _ =>
       pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
     | .allModules =>
-      if dedupeRep.exactTheoremClones.isEmpty && dedupeRep.exactDefClones.isEmpty then
+      if dedupeRep.exactTheoremClones.isEmpty && dedupeRep.exactDefClones.isEmpty &&
+          dedupeRep.nearMissClusters.isEmpty && dedupeRep.stitchAbstractions.isEmpty then
         pure (preLoaded, metaMap, deadPrivMods, hoistMods, bundleMods, bloatHotspotNames, dedupeRep)
       else
         let importDag : Std.HashMap String (List String) :=
@@ -862,7 +868,8 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
             diags := diags ++ [mkDiag "command-parse: " s!"'{relPath}': {e}"]
             pure []
         if AspergillusV2.Temper.BundleShrinkSupport.moduleNeedsTemperPass
-              curLoaded.env m.raw cmds curDeadPrivMods curHoistMods curBundleMods roots ||
+              curLoaded.env m.raw cmds curDeadPrivMods curHoistMods curBundleMods roots
+              relPath sb ||
            AspergillusV2.Temper.GenericSop.moduleHasGenericSopCandidates
               curLoaded.env m.raw then
           activeMods2 := activeMods2.insert m.raw

@@ -443,22 +443,55 @@ def classifyRefinedTargets
     a.span.startByte.val ≤ b.span.startByte.val
   (allTargets, skips2Rev.reverse)
 
+private def hasBeqInstInConsts (consts : Std.HashMap Name ConstantInfo) (tyName : String) : Bool :=
+  consts.fold (init := false) fun ok _ ci =>
+    ok || match ci with
+    | .defnInfo dv =>
+      match appConstArgs? dv.type ``BEq with
+      | some [arg] => (peelMData arg).constName?.any (·.toString == tyName)
+      | _ => false
+    | _ => false
+
+private def hasCodecEncodeInConsts (consts : Std.HashMap Name ConstantInfo) (tyName : String) :
+    Bool :=
+  consts.fold (init := false) fun ok _ ci =>
+    ok || match ci with
+    | .defnInfo dv =>
+      match peelMData dv.type with
+      | .forallE _ dom cod _ =>
+        (peelMData dom).constName?.any (·.toString == tyName) && isConstExpr cod ``String
+      | _ => false
+    | _ => false
+
 /-- Fast zero-elaboration check used by `Trampoline` and `TemperGenericSopOps` to detect
-    whether `modName` may contain `SopRefinedEquiv` factoring candidates,
-    inspecting `env` exclusively via kernel `Expr` classifiers. -/
+    whether `modName` may contain Family 1 (`SopRefinedEquiv`), Family 2 (`BeqSop`), or
+    Family 3 (`CodecSop`) factoring candidates, inspecting `env` via kernel `Expr` classifiers. -/
 def moduleHasGenericSopCandidates (env : Environment) (modName : String) : Bool :=
-  if moduleHasSopRefinedEquiv env modName then false
-  else
-    let (wrappers, _) := detectRefinedWrappersKernel env modName
-    if wrappers.length < 2 then false
+  let consts := moduleConstsForRefined env modName
+  let hasRefined :=
+    if moduleHasSopRefinedEquiv env modName then false
     else
-      (moduleConstsForRefined env modName).fold (init := false) fun acc _ ci =>
-        acc || wrappers.any fun w =>
-          matchHashableInst w ci ||
-          matchLawfulHashableInst w ci ||
-          matchOrdInst w ci ||
-          matchByteArrayDecEqInst w ci ||
-          (matchRefinedParse? w ci).isSome
+      let (wrappers, _) := detectRefinedWrappersKernel env modName
+      wrappers.length ≥ 2 &&
+        consts.fold (init := false) fun acc _ ci =>
+          acc || wrappers.any fun w =>
+            matchHashableInst w ci ||
+            matchLawfulHashableInst w ci ||
+            matchOrdInst w ci ||
+            matchByteArrayDecEqInst w ci ||
+            (matchRefinedParse? w ci).isSome
+  if hasRefined then true
+  else
+    let (flatCodes, _) := reflectFlatInductivesInModule env modName
+    let multiCtor := flatCodes.filter fun c => c.ctors.length ≥ 2
+    let hasBeq :=
+      !moduleHasConstLeaf env modName "SopEquiv" &&
+        (multiCtor.filter fun c => hasBeqInstInConsts consts c.typeName.raw).length ≥ 2
+    let hasCodec :=
+      !moduleHasConstLeaf env modName "EnumCodec" &&
+        (multiCtor.filter fun c =>
+          c.ctors.all (·.fields.isEmpty) && hasCodecEncodeInConsts consts c.typeName.raw).length ≥ 2
+    hasBeq || hasCodec
 
 /-! ### Section 5: Shell `Meta.ppExpr` Request Collection & Pure Edit Planning -/
 

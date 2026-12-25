@@ -245,18 +245,30 @@ def moduleNeedsLocalPass (env : Environment) (modName : String) (cmds : List Par
       else false
   envHasLocal || cmds.any fun c => syntaxHasElseIfChain c.stx
 
+/-- True iff `cmds` contains at least one Type-2 `fixtureBuilder` CST clone group (matching
+    Pass 3.5's `CstClones` fixture contraction trigger). -/
+def moduleHasFixtureClones (relPath : String) (src : SourceBytes)
+    (cmds : List ParsedCommand) : Bool :=
+  let filePath := NonEmptyText.ofOr "<file>" relPath
+  let entries := cmds.flatMap fun c =>
+    AspergillusV2.Dedupe.CstClones.extractCstBlocksFromCommand filePath src c.stx
+  !(AspergillusV2.Dedupe.CstClones.analyzeCstClones 1 entries).fixtureClones.isEmpty
+
 /-- Pure fast-path predicate: true iff module `modName` has at least one real `Temper` candidate
     (dead private decl, `reexportWrapperTheorem`, `aliasHypothesis`, `rawScalarIfChain`,
-    `Hoist` cluster member, `Fca` struct bundle candidate, or potentially shrinkable multi-step
-    `by` proof). Modules where this returns `false` are skipped without `elaborateCandidate`. -/
+    `Hoist` cluster member, `Fca` struct bundle candidate, Type-2 `fixtureBuilder` CST clone
+    pair, or potentially shrinkable multi-step `by` proof). Modules where this returns `false`
+    are skipped without `elaborateCandidate`. -/
 def moduleNeedsTemperPass (env : Environment) (modName : String) (cmds : List ParsedCommand)
     (deadPrivMods : Std.HashSet String) (hoistMods : Std.HashSet String)
     (bundleMods : Std.HashSet String)
-    (protectedRoots : List ProtectedRoot) : Bool :=
+    (protectedRoots : List ProtectedRoot)
+    (relPath : String := "") (src : SourceBytes := SourceBytes.empty) : Bool :=
   deadPrivMods.contains modName ||
   hoistMods.contains modName ||
   bundleMods.contains modName ||
   moduleNeedsLocalPass env modName cmds protectedRoots ||
+  moduleHasFixtureClones relPath src cmds ||
   cmds.any fun c => syntaxHasMultiStepProof c.stx
 
 /-- Parse a dotted Lean constant name (including numeric components such as private indices)
