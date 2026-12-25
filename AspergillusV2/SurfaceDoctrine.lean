@@ -17,16 +17,16 @@ import AspergillusV2.TypeDoctrine
     rather than `getState`.
   - Two structural detectors over the general architectural class (zero repo-specific hardcoding):
     1. `checkUnanchoredEmitters`: flags non-private, non-instance, non-auxiliary definitions in
-       `domainPureModules` (outside `anchoredEmitterModules`) that serialize a local recursive
-       AST/IR inductive type (or a local container reaching one) to `String` or `ByteArray`
-       (directly or under `Except`/`Option`) without any non-auxiliary kernel theorem in
-       `allLocalModules` mentioning the emitter or a transitive caller of it in its theorem type.
+       `pureModules` that serialize a local recursive AST/IR inductive type (or a local container
+       reaching one) to `String` or `ByteArray` (directly or under `Except`/`Option`) without any
+       non-auxiliary kernel theorem in `allLocalModules` mentioning the emitter or a transitive
+       caller of it in its theorem type (zero TOML opt-out).
     2. `checkDeadParallelSurfaces`: flags non-private, non-instance, non-auxiliary definitions in
-       `domainPureModules` that map a local multi-constructor inductive sum type (`≥ 2`
-       constructors) to `String` or `ByteArray` (directly or under `Except`/`Option`) while
-       having zero references from any other non-auxiliary declaration (definition, theorem, or
-       entrypoint) anywhere in production modules `(allLocalModules ∪ entryAndProofModules)`
-       excluding test modules (`excludedTestModules` and `Tests.*`).
+       `pureModules` that map a local multi-constructor inductive sum type (`≥ 2` constructors)
+       to `String` or `ByteArray` (directly or under `Except`/`Option`) while having zero
+       references from any other non-auxiliary declaration (definition, theorem, or entrypoint)
+       anywhere in production modules `(allLocalModules ∪ entryAndProofModules)` excluding test
+       modules (`excludedTestModules` and `Tests.*`).
 -/
 
 namespace AspergillusV2.SurfaceDoctrine
@@ -292,32 +292,30 @@ private def collectSurfaceFindings
 
 /-- **Detector 1 (`unanchoredEmitter`):**
     Flags any non-private, non-instance, non-auxiliary `defnInfo` declaration `d` in
-    `domainPureModules` (excluding modules listed in `anchoredEmitterModules`) such that:
+    `pureModules` such that:
     1. At least one parameter type head is a local recursive AST/IR `inductive` type `T`
        (defined in `allLocalModules`, participating in or transitively containing a cyclic
        local inductive tree — excluding flat enums and non-recursive wrappers),
     2. The return type is `String` or `ByteArray` (directly or under `Except`/`Option`), and
     3. No non-auxiliary kernel theorem in `allLocalModules` mentions `d` (or any local
-       definition that transitively calls `d`) in its theorem type. -/
+       definition that transitively calls `d`) in its theorem type.
+    Zero TOML opt-out: `_anchoredEmitterModules` is ignored. -/
 def checkUnanchoredEmitters
     (env : Lean.Environment)
-    (domainPureModules : List NonEmptyText)
+    (pureModules : List NonEmptyText)
     (allLocalModules : List NonEmptyText)
-    (anchoredEmitterModules : List NonEmptyText := []) : List SurfaceFinding :=
-  if domainPureModules.isEmpty then []
+    (_anchoredEmitterModules : List NonEmptyText := []) : List SurfaceFinding :=
+  if pureModules.isEmpty then []
   else
-  let domainSet := moduleSetOf domainPureModules
-  let anchoredModSet := moduleSetOf anchoredEmitterModules
-  let targetSet := domainSet.fold (init := ({} : Std.HashSet String)) fun s m =>
-    if anchoredModSet.contains m then s else s.insert m
-  if targetSet.isEmpty then []
-  else
-  let localSet := unionModuleSets (moduleSetOf allLocalModules) domainSet
-  let astTypes := recursiveAstTypeSet (localInductiveDepGraph env (localTypeInductives env localSet))
+  let targetSet := moduleSetOf pureModules
+  let localSet := unionModuleSets (moduleSetOf allLocalModules) targetSet
+  let depGraph := localInductiveDepGraph env (localTypeInductives env localSet)
+  let astTypes := recursiveAstTypeSet depGraph
   let anchored := theoremAnchoredConstants env localSet
   collectSurfaceFindings env targetSet astTypes anchored .unanchoredEmitter "unanchored emitter: "
     fun astTy =>
-      s!"surface emitter over recursive AST/IR type '{astTy}' has no anchoring kernel theorem in local modules (prove a property mentioning it or a wrapper, or declare its module in anchoredEmitterModules)"
+      s!"surface emitter over recursive AST/IR type '{astTy}' has no anchoring kernel " ++
+      "theorem in local modules (prove a property mentioning it or a wrapper)"
 
 private def isTestNamespaceModule (m : String) : Bool :=
   m == "Tests" || m.startsWith "Tests."
@@ -354,5 +352,10 @@ def checkDeadParallelSurfaces
     fun sumTy =>
       s!"surface table over multi-constructor inductive '{sumTy}' has zero callers or theorem " ++
       "references anywhere in local, shell, executable, or meta production modules"
+
+@[simp] theorem checkUnanchoredEmitters_ignores_optOut
+    (env : Lean.Environment) (pureModules allLocalModules optOut : List NonEmptyText) :
+    checkUnanchoredEmitters env pureModules allLocalModules optOut =
+      checkUnanchoredEmitters env pureModules allLocalModules [] := rfl
 
 end AspergillusV2.SurfaceDoctrine

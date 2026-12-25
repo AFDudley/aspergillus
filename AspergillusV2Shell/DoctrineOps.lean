@@ -1900,7 +1900,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
     (exeModsList.map (·.raw.toName))
   let prodSafetyViols := checkProdSafety env sysrootModules shellAndMetaMods bg.authorizedToolModules bg.metaModules
   let metaCodegenViols :=
-    (AspergillusV2.MetaDoctrine.checkStringSplicedCodegen env sysrootModules shellAndMetaMods).map
+    (AspergillusV2.MetaDoctrine.checkStringSplicedCodegen env sysrootModules allLocalMods).map
       (·.toViolationWithTag .stringSplicedCodegen)
   let emitterLibSet : Std.HashSet String :=
     disc.snapshot.exophial.emitterLibs.foldl (fun s e => s.insert e.raw) {}
@@ -1908,12 +1908,11 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
     disc.snapshot.exophial.emitterLibs ++
     (disc.snapshot.libs.filter fun l => emitterLibSet.contains l.name.raw).flatMap (·.modules))
   let emitterViols :=
-    (AspergillusV2.SurfaceDoctrine.checkUnanchoredEmitters env bg.domainPureModules allLocalMods anchoredEmitterMods).map
+    (AspergillusV2.SurfaceDoctrine.checkUnanchoredEmitters env bg.pureModules allLocalMods).map
       (·.toViolationWithTags .unanchoredEmitter .deadParallelSurface)
   let deadSurfaceViols :=
-    (AspergillusV2.SurfaceDoctrine.checkDeadParallelSurfaces env bg.domainPureModules
-      allLocalMods (dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules))
-      bg.testModules).map
+    (AspergillusV2.SurfaceDoctrine.checkDeadParallelSurfaces env bg.pureModules
+      allLocalMods shellAndMetaMods bg.testModules).map
       (·.toViolationWithTags .unanchoredEmitter .deadParallelSurface)
   let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
