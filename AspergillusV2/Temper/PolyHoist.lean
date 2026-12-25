@@ -490,24 +490,27 @@ decreasing_by
   simp_wf
   omega
 
+/-- Fold over identifier-head runs in `text`, passing `(identRun, precedingDots)` for each token
+    and each separator character (handles `m`, `m.field`, `.field`, `s!"{m}"`). -/
+private def foldIdentRuns {α : Type} (text : String) (init : α)
+    (onRun : String → Nat → α → α) (onSep : Char → α → α) : α :=
+  let (cur, _, dots, acc) :=
+    text.foldl (init := ("", false, 0, init)) fun (cur, quoted, dots, acc) c =>
+      if quoted then (cur.push c, c != idEndEscape, dots, acc)
+      else if isIdRest c && !(cur.isEmpty && (c == '!' || c == '?' || c == '\'')) then
+        (cur.push c, false, dots, acc)
+      else if c == idBeginEscape && cur.isEmpty then (cur.push c, true, dots, acc)
+      else
+        let dots' := if c != '.' then 0 else if cur.isEmpty then dots + 1 else 1
+        ("", false, dots', onSep c (onRun cur dots acc))
+  onRun cur dots acc
+
 /-- True iff the atomic identifier `ident` occurs in `text` as a whole identifier token, either
     alone or as the head of a field access (`m`, `m.field`), but not as a field (`x.m`, `.m`).
     Purely lexical, so string-literal contents count (`s!"{m}"` uses `m`). -/
 def identUsedInExprText (ident text : String) : Bool :=
-  -- `cur` is the identifier run being read; `dots` counts the dots immediately before it
-  -- (exactly one makes it a field; `a...m` does not).
-  let closeRun (cur : String) (dots : Nat) (found : Bool) : Bool :=
-    found || (cur == ident && dots != 1)
-  let (cur, _, dots, found) :=
-    text.foldl (init := ("", false, 0, false)) fun (cur, quoted, dots, found) c =>
-      if quoted then (cur.push c, c != idEndEscape, dots, found)
-      else if isIdRest c && !(cur.isEmpty && (c == '!' || c == '?' || c == '\'')) then
-        (cur.push c, false, dots, found)
-      else if c == idBeginEscape && cur.isEmpty then (cur.push c, true, dots, found)
-      else
-        let dots' := if c != '.' then 0 else if cur.isEmpty then dots + 1 else 1
-        ("", false, dots', closeRun cur dots found)
-  closeRun cur dots found
+  foldIdentRuns text false (fun cur dots found => found || (cur == ident && dots != 1))
+    (fun _ a => a)
 
 /-- Render a single term-level `PolyHoleSpec` binder according to its `PolyBinderVis`. -/
 def renderPolyBinder (h : PolyHoleSpec) : NonEmptyText :=
@@ -713,6 +716,8 @@ private inductive AstSlotPolicy where
   | expr
   | exprList
   | structural
+  | doSeqList
+  | pattern
   | mustMatch
   deriving Repr, BEq, DecidableEq
 
@@ -735,15 +740,16 @@ private def isNeverAbstractAstNode (k : Lean.SyntaxNodeKind) : Bool :=
   k == ``Lean.Parser.Term.matchDiscr || k == ``Lean.Parser.Term.letConfig ||
   k == ``Lean.Parser.Term.letDecl || k == ``Lean.Parser.Term.letIdDecl ||
   k == ``Lean.Parser.Term.letPatDecl || k == ``Lean.Parser.Term.letRecDecl ||
-  k == ``Lean.Parser.Term.letId || k == ``Lean.Parser.Term.basicFun ||
-  k == ``Lean.Parser.Term.have || k == ``Lean.Parser.Term.let ||
-  k == `termIfThenElse || k == `termDepIfThenElse ||
-  k == ``Lean.Parser.Term.match || k == ``Lean.Parser.Term.byTactic ||
+  k == ``Lean.Parser.Term.letrec || k == ``Lean.Parser.Term.letId ||
+  k == ``Lean.Parser.Term.basicFun || k == ``Lean.Parser.Term.have ||
+  k == ``Lean.Parser.Term.let || k == `termIfThenElse || k == `termDepIfThenElse ||
+  k == `termIfLet || k == ``Lean.Parser.Term.match || k == ``Lean.Parser.Term.byTactic ||
   k == ``Lean.Parser.Term.doSeq || k == ``Lean.Parser.Term.doSeqIndent ||
   k == ``Lean.Parser.Term.doSeqBracketed || k == ``Lean.Parser.Term.doSeqItem ||
   k == ``Lean.Parser.Term.doExpr || k == ``Lean.Parser.Term.doLet ||
-  k == ``Lean.Parser.Term.doLetRec || k == ``Lean.Parser.Term.doIdDecl ||
-  k == ``Lean.Parser.Term.doPatDecl || k == ``Lean.Parser.Term.doLetArrow ||
+  k == ``Lean.Parser.Term.doHave || k == ``Lean.Parser.Term.doLetRec ||
+  k == ``Lean.Parser.Term.doIdDecl || k == ``Lean.Parser.Term.doPatDecl ||
+  k == ``Lean.Parser.Term.doLetArrow ||
   k == ``Lean.Parser.Term.structInstFields || k == ``Lean.Parser.Term.structInstField ||
   k == ``Lean.Parser.Term.structInstLVal || k == ``Lean.Parser.Term.structInstFieldDef ||
   k == ``Lean.Parser.Term.optEllipsis || k == ``Lean.Parser.Term.namedArgument ||
@@ -757,38 +763,43 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
     if i == 1 || i == 2 then .mustMatch
     else if i == 3 || i == 5 then .structural
     else .expr
-  else if k == ``Lean.Parser.Term.matchAlts || k == ``Lean.Parser.Command.declValEqns || k == ``Lean.Parser.Term.matchAltsWhereDecls then .structural
+  else if k == ``Lean.Parser.Term.matchAlts || k == ``Lean.Parser.Command.declValEqns ||
+      k == ``Lean.Parser.Term.matchAltsWhereDecls then .structural
   else if k == ``Lean.Parser.Term.matchAlt then
-    if i == 1 then .mustMatch
-    else if i == 3 then .expr
-    else .structural
+    if i == 1 then .pattern else if i == 3 then .expr else .structural
   else if k == ``Lean.Parser.Term.matchDiscr then
     if i == 0 then .mustMatch else .expr
   else if k == `termDepIfThenElse then
-    if i == 1 then .mustMatch else .expr
-  else if k == ``Lean.Parser.Term.let then
+    if i == 1 then .pattern else .expr
+  else if k == `termIfLet then
+    if i == 2 then .pattern else if i == 4 || i == 6 || i == 8 then .expr else .structural
+  else if k == ``Lean.Parser.Term.let || k == ``Lean.Parser.Term.have then
     if i == 1 || i == 2 then .structural else .expr
-  else if k == ``Lean.Parser.Term.letDecl then .structural
+  else if k == ``Lean.Parser.Term.letrec then
+    if i == 3 then .expr else .structural
+  else if k == ``Lean.Parser.Term.letRecDecls || k == ``Lean.Parser.Term.letDecl then .structural
+  else if k == ``Lean.Parser.Term.letRecDecl then
+    if i == 2 then .structural else .mustMatch
   else if k == ``Lean.Parser.Term.letIdDecl then
-    if i == 0 || i == 1 || i == 2 then .mustMatch else .expr
+    if i == 0 || i == 1 then .pattern else if i == 2 then .mustMatch else .expr
   else if k == ``Lean.Parser.Term.letPatDecl then
-    if i == 0 || i == 1 then .mustMatch
-    else if i == 3 then .expr
-    else .mustMatch
-  else if k == ``Lean.Parser.Term.letRecDecl then .mustMatch
+    if i == 0 then .pattern else if i == 4 then .expr else .mustMatch
   else if k == ``Lean.Parser.Term.fun then
     if i == 1 then .structural else .expr
   else if k == ``Lean.Parser.Term.basicFun then
-    if i + 1 == arity then .expr else .mustMatch
+    if i == 0 then .pattern else if i + 1 == arity then .expr else .mustMatch
+  else if (k == ``Lean.Parser.Term.doSeqIndent && i == 0) ||
+      (k == ``Lean.Parser.Term.doSeqBracketed && i == 1) then .doSeqList
   else if k == ``Lean.Parser.Term.do || k == ``Lean.Parser.Term.doSeq ||
       k == ``Lean.Parser.Term.doSeqIndent || k == ``Lean.Parser.Term.doSeqBracketed ||
       k == ``Lean.Parser.Term.doSeqItem || k == ``Lean.Parser.Term.doLet ||
-      k == ``Lean.Parser.Term.doLetRec || k == ``Lean.Parser.Term.doLetArrow then .structural
+      k == ``Lean.Parser.Term.doHave || k == ``Lean.Parser.Term.doLetRec ||
+      k == ``Lean.Parser.Term.doLetArrow then .structural
   else if k == ``Lean.Parser.Term.doExpr then .expr
   else if k == ``Lean.Parser.Term.doIdDecl then
-    if i + 1 == arity then .expr else .mustMatch
+    if i == 0 then .pattern else if i + 1 == arity then .expr else .mustMatch
   else if k == ``Lean.Parser.Term.doPatDecl then
-    if i == 2 then .expr else .mustMatch
+    if i == 0 then .pattern else if i == 3 then .expr else .mustMatch
   else if k == ``Lean.Parser.Term.structInst then
     if i == 2 then .structural else if i == 1 || i == 3 || i == 4 then .mustMatch else .expr
   else if k == ``Lean.Parser.Term.structInstFields || k == ``Lean.Parser.Term.structInstField then
@@ -804,8 +815,6 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
       k == ``Lean.Parser.Term.paren then
     if i == 1 then .exprList else .expr
   else if k == ``Lean.Parser.Term.dotIdent then .mustMatch
-  else if k == ``Lean.Parser.Term.have then
-    if i == 1 then .structural else .expr
   else .expr
 
 /-- Reuse an existing `RawAstHole` when the concrete argument tuple matches verbatim, or allocate
@@ -844,24 +853,72 @@ private def collectCapturedLocalNames (stx : Lean.Syntax) (localBvars : List Non
     let idents := (collectAllIdentNames stx).map (·.toString)
     localBvars.filter fun bv => idents.any fun id => id == bv.raw || id.startsWith (bv.raw ++ ".")
 
-/-- Collect binder names introduced directly by `stx` for tracking local scope during AST walking. -/
-private def directBinderNames (stx : Lean.Syntax) : List NonEmptyText :=
+/-- Resolve `hd` to its innermost (largest) slot index in outermost-to-innermost `scopes`. -/
+private def resolveScopeSlot? (scopes : List (List NonEmptyText)) (j : Nat) (hd : String) :
+    Option Nat :=
+  scopes.zipIdx.foldl (init := none) fun best (slot, idx) =>
+    if (slot[j]?.map (·.raw)) == some hd then some idx else best
+
+/-- Collect locally bound variable names from any Lean 4 binder, pattern, `let`/`have`/`do`
+    declaration, or `if h :`/`if let` binding form. When `allIdents` is `false` on `letIdDecl`,
+    returns its local parameter binders (`args[1]`); when `true`, returns the bound name. -/
+private def binderPatternNames (stx : Lean.Syntax) (allIdents : Bool) : List NonEmptyText :=
   match stx with
-  | .node _ kind args =>
-    if kind == ``Lean.Parser.Term.letIdDecl then
+  | .ident _ _ nm _ =>
+    let s := nm.toString
+    let ignoreIdent := s.isEmpty || s == "_" ||
+      (!allIdents && (s.front.isUpper || ["true", "false", "none", "nil", "zero"].contains s))
+    if nm.isAtomic && !ignoreIdent then [NonEmptyText.ofOr "x" s] else []
+  | .node _ k args =>
+    let go (idx : Nat) (b : Bool) :=
+      match args.attach[idx]? with
+      | some ⟨a, _⟩ => binderPatternNames a b
+      | none => []
+    let all (b : Bool) := (args.attach.toList.map fun ⟨a, _⟩ => binderPatternNames a b).flatten
+    if k == ``Lean.Parser.Term.letId then
       match (args[0]? : Option Lean.Syntax) with
-      | some (.ident _ _ nm _) => [NonEmptyText.ofOr "h" nm.toString]
-      | some (.node _ _ sub) =>
-        match (sub[0]? : Option Lean.Syntax) with
-        | some (.ident _ _ nm _) => [NonEmptyText.ofOr "h" nm.toString]
-        | _ => []
-      | _ => []
-    else if kind == `termDepIfThenElse then
-      match (args[1]? : Option Lean.Syntax) with
-      | some (.ident _ _ nm _) => [NonEmptyText.ofOr "h" nm.toString]
-      | _ => []
+      | some (.node _ `hygieneInfo _) => [NonEmptyText.ofLiteral "this"]
+      | _ => go 0 true
+    else if k == ``Lean.Parser.Term.letIdDecl then go (if allIdents then 0 else 1) true
+    else if k == ``Lean.Parser.Term.app then if allIdents then all true else go 1 false
+    else if k == ``Lean.Parser.Term.typeAscription then go 1 allIdents
+    else if [``Lean.Parser.Term.explicitBinder, ``Lean.Parser.Term.implicitBinder,
+        ``Lean.Parser.Term.strictImplicitBinder, ``Lean.Parser.Term.instBinder,
+        ``Lean.Parser.Term.doLetRec, ``Lean.Parser.Term.letrec,
+        `termDepIfThenElse].contains k then go 1 true
+    else if k == ``Lean.Parser.Term.matchAlt then go 1 false
+    else if k == ``Lean.Parser.Term.namedPattern then go 0 true ++ go 2 false
+    else if [``Lean.Parser.Term.basicFun, ``Lean.Parser.Term.letEqnsDecl,
+        ``Lean.Parser.Term.doIdDecl, ``Lean.Parser.Term.doSeqItem].contains k then go 0 true
+    else if k == ``Lean.Parser.Term.letPatDecl || k == ``Lean.Parser.Term.doPatDecl then
+      go 0 false
+    else if [``Lean.Parser.Term.let, ``Lean.Parser.Term.have,
+        ``Lean.Parser.Term.letRecDecl, ``Lean.Parser.Term.doHave].contains k then go 2 true
+    else if k == `termIfLet then go 2 false
+    else if k == ``Lean.Parser.Term.doLet || k == ``Lean.Parser.Term.doLetArrow then go 3 true
+    else if [``Lean.Parser.Term.letDecl, ``Lean.Parser.Term.letRecDecls,
+        ``Lean.binderIdent, `null, ``Lean.Parser.Term.tuple,
+        ``Lean.Parser.Term.anonymousCtor, ``Lean.Parser.Term.paren,
+        `«term[_]», `«term_::_», `«term_+_»].contains k then
+      all (allIdents || k == ``Lean.binderIdent)
     else []
   | _ => []
+termination_by sizeOf stx
+decreasing_by
+  all_goals
+    have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf
+    omega
+
+/-- Transpose equal-length per-member binder lists into parallel scope slots (fail-closed). -/
+private def transposeBinderSlots (perMember : List (List NonEmptyText)) :
+    Option (List (List NonEmptyText)) :=
+  match perMember with
+  | [] => some []
+  | ns0 :: rest =>
+    if rest.all (·.length == ns0.length) then
+      some ((List.range ns0.length).map fun k => perMember.filterMap (·[k]?))
+    else none
 
 /-- True iff `stx` contains a `by` tactic block (never abstracted as a hole — zero proof-term
     decompilation). -/
@@ -908,12 +965,13 @@ private def tryAbstractAstHole (src0 : SourceBytes) (first : Lean.Syntax)
       | _, _ => .error .anchorBuildFailed
 
 /-- General lockstep recursive AST anti-unifier over ANY `Lean.Syntax.node kind args`.
-    Tracks locally introduced binder names so any hole referencing a binder inside a `have`/`let`/`if h :`
-    either captures it cleanly (higher-order pattern) or returns `.nonPatternHoleApp`. -/
+    Tracks parallel per-member local binder scope slots across all Lean 4 binding forms
+    (`fun`, `match`, `let`, `have`, `let rec`, `do`, `if h :`, `if let`) for α-equivalence. -/
 private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Syntax)
-    (holes : List RawAstHole) (localBvars : List NonEmptyText)
+    (holes : List RawAstHole) (localScopes : List (List NonEmptyText))
     (canAbstractHere : Bool) (inExprList : Bool)
-    (memberParams : List (List (NonEmptyText × Bool)) := []) :
+    (memberParams : List (List (NonEmptyText × Bool)) := [])
+    (allowHoles : Bool := true) (inDoSeq : Bool := false) :
     Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
   match srcs, stxs with
   | _, [] => .error .insufficientMembers
@@ -923,14 +981,56 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
     match texts with
     | [] => .error .insufficientMembers
     | t0 :: tRest =>
-      let bareProj0 := match memberParams with | ps0 :: _ => ps0.any fun (p, b) => b && t0.startsWith (p.raw ++ ".") | [] => false
-      let alphaMatch := match memberParams with
-        | ps0 :: _ => (List.range ps0.length).any fun k => match (memberParams.zip texts).mapM (fun (ps, t) => match ps[k]? with
-          | some (p, b) => if t == p.raw then some "" else if !b && t.startsWith (p.raw ++ ".") then some (t.drop p.raw.length).toString else none
-          | none => none) with | some (s0 :: sr) => sr.all (· == s0) | _ => false
+      let bareProj0 :=
+        match memberParams with
+        | ps0 :: _ => ps0.any fun (p, b) => b && t0.startsWith (p.raw ++ ".")
         | [] => false
-      if alphaMatch || (!bareProj0 && tRest.all (· == t0) && (t0.isEmpty == false || first.isMissing ||
-          (match first with | .node _ `null args => args.isEmpty | _ => false))) then
+      let splitHeadSuffix (t : String) : String × String :=
+        match t.splitOn "." with
+        | [] => ("", "")
+        | hd :: tl => (hd, if tl.isEmpty then "" else "." ++ String.intercalate "." tl)
+      let scopeMatch :=
+        match texts.zipIdx.mapM fun (t, j) =>
+          let (hd, suf) := splitHeadSuffix t
+          if hd.isEmpty then none
+          else
+            let bare :=
+              match memberParams[j]? with
+              | some ps => ps.any fun (p, b) => b && p.raw == hd && !suf.isEmpty
+              | none => false
+            if bare then none
+            else (resolveScopeSlot? localScopes j hd).map (·, suf) with
+        | some ((idx0, suf0) :: sRest) => sRest.all fun (idx, suf) => idx == idx0 && suf == suf0
+        | _ => false
+      let anyScopeBound :=
+        texts.zipIdx.any fun (t, j) =>
+          let (hd, _) := splitHeadSuffix t
+          !hd.isEmpty && (resolveScopeSlot? localScopes j hd).isSome
+      let alphaMatch :=
+        match memberParams with
+        | ps0 :: _ =>
+          (List.range ps0.length).any fun k =>
+            match (memberParams.zip texts).mapM (fun (ps, t) =>
+              match ps[k]? with
+              | some (p, b) =>
+                if t == p.raw then some ""
+                else if !b && t.startsWith (p.raw ++ ".") then some (t.drop p.raw.length).toString
+                else none
+              | none => none) with
+            | some (s0 :: sr) => sr.all (· == s0)
+            | _ => false
+        | [] => false
+      let isEmptyOk :=
+        t0.isEmpty == false || first.isMissing ||
+        (match first with
+        | .node _ `null args => args.isEmpty
+        | _ => false)
+      let allIdentsMatch :=
+        scopeMatch || alphaMatch ||
+        (!allowHoles &&
+          (match first with | .ident .. => true | _ => false) &&
+          rest.all fun | .ident .. => true | _ => false)
+      if allIdentsMatch || (!bareProj0 && !anyScopeBound && tRest.all (· == t0) && isEmptyOk) then
         .ok ([], holes, countCstNodes first)
       else
         let atomMatch :=
@@ -940,7 +1040,8 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
         if atomMatch then
           .ok ([], holes, 1)
         else
-          let childRes : Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
+          let childRes :
+              Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
             match hFirst : first with
             | .node info k0 a0 =>
               if isAtomicAstNode k0 then .error .nonPatternHoleApp
@@ -952,19 +1053,35 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
                 if !allSameNode then .error .nonPatternHoleApp
                 else
                   let arity := a0.size
-                  let innerBvars := localBvars ++ directBinderNames first
-                  let folded := (List.range arity).foldl
-                    (init := (Except.ok (([] : List (Nat × Nat × String)), holes, 0) :
-                      Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat))) fun acc i =>
-                      match acc with
-                      | .error e => .error e
-                      | .ok (editsAcc, hs, sharedAcc) =>
-                        match extractAstChildSliceLt i (Syntax.node info k0 a0 :: rest) (by simp) with
+                  let allNodes := Syntax.node info k0 a0 :: rest
+                  let bindIdxs :=
+                    if [``Lean.Parser.Term.basicFun, ``Lean.Parser.Term.matchAlt,
+                        ``Lean.Parser.Term.letrec, ``Lean.Parser.Term.letId].contains k0 then
+                      [0, 1, 2, 3]
+                    else if k0 == ``Lean.Parser.Term.let || k0 == ``Lean.Parser.Term.have then [4]
+                    else if k0 == ``Lean.Parser.Term.letIdDecl then [1, 4]
+                    else if [``Lean.Parser.Term.letPatDecl, ``Lean.Parser.Term.doIdDecl,
+                        ``Lean.Parser.Term.doPatDecl].contains k0 then [0]
+                    else if k0 == `termDepIfThenElse then [1, 5, 7]
+                    else if k0 == `termIfLet then [2, 6]
+                    else []
+                  match (if bindIdxs.isEmpty then some []
+                      else transposeBinderSlots (allNodes.map (binderPatternNames · false))) with
+                  | none => .error .nonPatternHoleApp
+                  | some nodeSlots =>
+                    let folded := (List.range arity).foldl
+                      (init := Except.ok (ε := PolyHoistSkipReason)
+                        (([] : List (Nat × Nat × String)), holes, 0, localScopes))
+                      fun acc i =>
+                      acc.bind fun (editsAcc, hs, sharedAcc, curScopes) =>
+                        match extractAstChildSliceLt i allNodes (by simp) with
                         | none => .error .nonPatternHoleApp
                         | some ⟨colStxs, _hColLt⟩ =>
+                          let childScopes :=
+                            if bindIdxs.contains i then curScopes ++ nodeSlots else curScopes
                           match astSlotPolicy k0 i arity inExprList with
                           | .mustMatch =>
-                            let colTexts := (srcs.zip colStxs).map fun (s, stx) => syntaxText s stx
+                            let colTexts := (srcs.zip colStxs).map fun (s, s') => syntaxText s s'
                             match colTexts with
                             | [] => .error .missingBodyOrSig
                             | ct0 :: ctRest =>
@@ -981,35 +1098,34 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
                                     | .node _ `null bs => bs.isEmpty
                                     | _                => false
                                 | _ => false
-                              if colAtoms || colEmpty || (!ct0.isEmpty && ctRest.all (· == ct0)) then
-                                let colSh := match colStxs with | c0 :: _ => countCstNodes c0 | [] => 0
-                                .ok (editsAcc, hs, sharedAcc + colSh)
+                              if colAtoms || colEmpty ||
+                                  (!ct0.isEmpty && ctRest.all (· == ct0)) then
+                                let colSh :=
+                                  match colStxs with | c0 :: _ => countCstNodes c0 | [] => 0
+                                .ok (editsAcc, hs, sharedAcc + colSh, curScopes)
                               else .error .nonPatternHoleApp
-                          | .structural =>
-                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars false false memberParams with
-                            | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
-                            | .error e          => .error e
-                          | .exprList =>
-                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars false true memberParams with
-                            | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
-                            | .error e          => .error e
-                          | .expr =>
-                            match astAntiUnifyGoMulti srcs colStxs hs innerBvars true false memberParams with
-                            | .ok (ce, hs', cs) => .ok (editsAcc ++ ce, hs', sharedAcc + cs)
-                            | .error e          => .error e
-                  match folded with
-                  | .error e           => .error e
-                  | .ok (es, hs', sh)  => .ok (es, hs', sh + 1)
+                          | pol =>
+                            (astAntiUnifyGoMulti srcs colStxs hs childScopes
+                                (pol == .expr && allowHoles) (pol == .exprList) memberParams
+                                (allowHoles && pol != .pattern) (pol == .doSeqList)).bind
+                              fun (ce, hs', cs) =>
+                              match (if k0 == `null && inDoSeq then
+                                  (transposeBinderSlots
+                                    (colStxs.map (binderPatternNames · true))).map
+                                      (curScopes ++ ·)
+                                else some curScopes) with
+                              | some ns => .ok (editsAcc ++ ce, hs', sharedAcc + cs, ns)
+                              | none    => .error .nonPatternHoleApp
+                    folded.map fun (es, hs', sh, _) => (es, hs', sh + 1)
             | _ => .error .nonPatternHoleApp
           match childRes with
           | .ok r    => .ok r
           | .error _ =>
-            -- Preserve explicit arity errors only if we cannot abstract as a single hole either.
-            tryAbstractAstHole src0 first texts holes localBvars canAbstractHere
+            let firstBvars := localScopes.filterMap (·[0]?)
+            tryAbstractAstHole src0 first texts holes firstBvars (canAbstractHere && allowHoles)
 termination_by sizeOf stxs
 decreasing_by
-  all_goals
-    simpa [hFirst] using _hColLt
+  simpa [hFirst, allNodes] using _hColLt
 
 /-- Extract a unified polymorphic AST template across BOTH member return-type syntaxes AND body
     syntaxes simultaneously (sharing a single hole `pᵢ` whenever the same type/constructor/value
@@ -1044,7 +1160,7 @@ def extractAstTemplateMulti
         else ([], [], [])
       | _, _ => ([], [], [])
     let memberParams := rawNames.map fun ns => ns.zip bareFlags
-    let firstBvars := match rawNames with | n0 :: _ => n0 | [] => []
+    let initScopes := match transposeBinderSlots rawNames with | some s => s | none => []
     -- Step 1: anti-unify return types first when every member provides an explicit typeSpec.
     let retStep : Except PolyHoistSkipReason (String × List RawAstHole × Nat) :=
       match ret0?, pairs.mapM (·.2.2) with
@@ -1069,7 +1185,8 @@ def extractAstTemplateMulti
       | some p0, some q0 =>
         if p0.byteIdx ≥ q0.byteIdx || q0.byteIdx > src0.raw.size then .error .anchorBuildFailed
         else
-          match astAntiUnifyGoMulti srcs bodies holesAfterRet firstBvars true false memberParams with
+          match astAntiUnifyGoMulti srcs bodies holesAfterRet
+              initScopes true false memberParams with
           | .error e => .error e
           | .ok (bEdits, finalHoles, bodyShared) =>
             let totalShared := retShared + bodyShared
