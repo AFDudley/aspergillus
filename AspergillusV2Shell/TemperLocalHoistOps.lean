@@ -50,31 +50,33 @@ open AspergillusV2Shell.TemperPolyHoistOps
     `aesop`) against `preSrc` together with the non-tactic alias patches. -/
 private def tryAliasFallbackTactics (baseEnv : Environment) (fileName : String)
     (origElab : ElabCandidateResult) (preSrc : SourceBytes) (plan : AliasPlanResult)
-    (protectedRoots : List ProtectedRoot) : IO (Option (SourceBytes × ElabCandidateResult)) := do
+    (protectedRoots : List ProtectedRoot) :
+    IO (Option (SourceBytes × ElabCandidateResult) × List NonEmptyText) := do
   let parsed ← parseCommandsWithSpans baseEnv fileName preSrc
   match parsed with
-  | .error _ => return none
+  | .error _ => return (none, [])
   | .ok (_, cmds) =>
     match cmds.find? (fun c =>
       match commandDeclName? c.stx with
       | some nm => nameMatches nm plan.spec.declName
       | none    => false) with
-    | none => return none
+    | none => return (none, [])
     | some cmd =>
       match commandSigAndVal? cmd.stx with
-      | none => return none
+      | none => return (none, [])
       | some (_, val) =>
         match declValSimpleRhs? val with
-        | none => return none
+        | none => return (none, [])
         | some rhs =>
           match mkExactAnchor? preSrc rhs with
-          | none => return none
+          | none => return (none, [])
           | some rhsAnchor =>
             let rhsStart := rhsAnchor.span.startByte.val
             let rhsEnd := rhsAnchor.span.endByte.val
-            -- Keep only alias patches outside the replaced `by ...` RHS (binders, sig substs, callers).
+            -- Keep alias patches outside the replaced `by ...` RHS (binders, sigs, callers).
             let outsidePatches := plan.patches.patches.filter fun p =>
               p.anchor.span.endByte.val ≤ rhsStart || rhsEnd ≤ p.anchor.span.startByte.val
+            let mut diags : List NonEmptyText := []
             for step in TacticFallbackStep.all do
               let replacement := s!"by {step.render.raw}"
               match mkTextPatch? rhsAnchor replacement with
@@ -82,12 +84,13 @@ private def tryAliasFallbackTactics (baseEnv : Environment) (fileName : String)
               | some p =>
                 match applyCommandPatches preSrc (p :: outsidePatches) with
                 | .error e =>
-                  IO.eprintln s!"[aspergillus temper] alias fallback patch failed on '{fileName}': {e}"
+                  let msg := s!"'{fileName}': alias fallback patch failed: {e}"
+                  diags := mkDiag "local-alias: " msg :: diags
                 | .ok patched =>
                   let res ← elaborateCandidate baseEnv fileName patched {} 5000 false
                   if verifyAdapterFreeCandidate origElab res protectedRoots then
-                    return some (patched, res)
-            return none
+                    return (some (patched, res), diags.reverse)
+            return (none, diags.reverse)
 
 /-- Apply `Temper.Local` Cleanup 1 (`reexportWrapperTheorem` deletion) to a single Lean source
     buffer, rolling back on any elaboration, replay, axiom, or `Certificate` refusal. -/
@@ -134,15 +137,12 @@ def applyReexportCleanup (baseEnv : Environment) (fileName : String) (src : Sour
     }
     return .ok (src, emptyPlan, baseElab)
 
-/-- Apply `Temper.Local` Cleanup 2 (`aliasHypothesis` elimination, zero `Eq.ndrec` adapters)
-    across a Lean source buffer in deterministic order. Genuine `v`-indexed inductions fail
-    closed untouched; locally broken subgoals probe `TacticFallbackStep.all` (`rfl`, `simp`,
-    `omega`, `grind`, `aesop`) before rolling back. -/
-def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceBytes)
+private def applyAliasCleanupCore (baseEnv : Environment) (fileName : String) (src : SourceBytes)
     (protectedRoots : List ProtectedRoot)
     (preElab? : Option ElabCandidateResult := none)
     (preCmds? : Option (List ParsedCommand) := none) :
-    IO (Except String (SourceBytes × List AliasPlanResult × ElabCandidateResult)) := do
+    IO (Except String
+      (SourceBytes × List AliasPlanResult × ElabCandidateResult × List NonEmptyText)) := do
   let origElab ←
     match preElab? with
     | some e => pure e
@@ -160,6 +160,7 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
   let mut curElab := origElab
   let mut curCmds := initCmds
   let mut results : List AliasPlanResult := []
+  let mut diags : List NonEmptyText := []
   let orderedNames := topologicalCommandOrder initCmds
   for declNm in orderedNames do
     match curCmds.find? (fun c => commandDeclName? c.stx == some declNm) with
@@ -171,44 +172,63 @@ def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceB
       | spec :: _ =>
         match planAliasElimination curSrc cmd spec curCmds with
         | .error e =>
-          IO.eprintln s!"[aspergillus temper] alias planning failed for '{declNm}' on '{fileName}': {e}"
+          let msg := s!"'{fileName}' ({declNm}): alias planning failed: {e}"
+          diags := mkDiag "local-alias: " msg :: diags
         | .ok plan =>
           match plan.outcome with
           | .failClosedIndexedInduction =>
             results := plan :: results
+            let msg := s!"'{fileName}' ({declNm}): skipped indexed induction"
+            diags := mkDiag "local-alias: " msg :: diags
           | .deleteUnused | .substituteUsed =>
             if plan.patches.patches.isEmpty then
               pure ()
             else
               match applyDisjointPatchesSourceChecked curSrc plan.patches with
               | .error e =>
-                IO.eprintln s!"[aspergillus temper] alias patch apply failed for '{declNm}' on '{fileName}': {e}"
-                | .ok spliced =>
-                  let candElab ← elaborateCandidate baseEnv fileName spliced {} 5000 false
-                  if verifyAdapterFreeCandidate origElab candElab protectedRoots then
-                    curSrc := spliced
-                    curElab := candElab
+                let msg := s!"'{fileName}' ({declNm}): alias patch apply failed: {e}"
+                diags := mkDiag "local-alias: " msg :: diags
+              | .ok spliced =>
+                let candElab ← elaborateCandidate baseEnv fileName spliced {} 5000 false
+                if verifyAdapterFreeCandidate origElab candElab protectedRoots then
+                  curSrc := spliced
+                  curElab := candElab
+                  results := plan :: results
+                  match ← parseCommandsWithSpans baseEnv fileName curSrc with
+                  | .ok (_, nextCmds) => curCmds := nextCmds
+                  | .error _          => pure ()
+                else if candElab.errors.length ≤ 1 then
+                  let (fbRes?, fbDiags) ←
+                    tryAliasFallbackTactics baseEnv fileName origElab curSrc plan protectedRoots
+                  diags := fbDiags.reverse ++ diags
+                  match fbRes? with
+                  | some (fixedSrc, fixedElab) =>
+                    curSrc := fixedSrc
+                    curElab := fixedElab
                     results := plan :: results
                     match ← parseCommandsWithSpans baseEnv fileName curSrc with
                     | .ok (_, nextCmds) => curCmds := nextCmds
                     | .error _          => pure ()
-                  else if candElab.errors.length ≤ 1 then
-                    match ← tryAliasFallbackTactics baseEnv fileName origElab curSrc
-                        plan protectedRoots with
-                    | some (fixedSrc, fixedElab) =>
-                      curSrc := fixedSrc
-                      curElab := fixedElab
-                      results := plan :: results
-                      match ← parseCommandsWithSpans baseEnv fileName curSrc with
-                      | .ok (_, nextCmds) => curCmds := nextCmds
-                      | .error _          => pure ()
-                    | none =>
-                      -- Roll back this alias candidate cleanly.
-                      pure ()
-                  else
-                    -- Multiple errors (e.g. broken callers outside this command): roll back immediately.
-                    pure ()
-  return .ok (curSrc, results.reverse, curElab)
+                  | none =>
+                    let msg := s!"'{fileName}' ({declNm}): rolled back alias after elab failure"
+                    diags := mkDiag "local-alias: " msg :: diags
+                else
+                  let msg := s!"'{fileName}' ({declNm}): rolled back alias (caller/elab errors)"
+                  diags := mkDiag "local-alias: " msg :: diags
+  return .ok (curSrc, results.reverse, curElab, diags.reverse)
+
+/-- Apply `Temper.Local` Cleanup 2 (`aliasHypothesis` elimination, zero `Eq.ndrec` adapters)
+    across a Lean source buffer in deterministic order. Genuine `v`-indexed inductions fail
+    closed untouched; locally broken subgoals probe `TacticFallbackStep.all` (`rfl`, `simp`,
+    `omega`, `grind`, `aesop`) before rolling back. -/
+def applyAliasCleanup (baseEnv : Environment) (fileName : String) (src : SourceBytes)
+    (protectedRoots : List ProtectedRoot)
+    (preElab? : Option ElabCandidateResult := none)
+    (preCmds? : Option (List ParsedCommand) := none) :
+    IO (Except String (SourceBytes × List AliasPlanResult × ElabCandidateResult)) := do
+  match ← applyAliasCleanupCore baseEnv fileName src protectedRoots preElab? preCmds? with
+  | .ok (s, rs, e, _) => return .ok (s, rs, e)
+  | .error err        => return .error err
 
 /-- Apply `Temper.Local` Cleanup 3 (`rawScalarIfChain` → `match` lowering) to a Lean source
     buffer, rolling back on any elaboration, replay, axiom, or `Certificate` refusal. -/
@@ -641,7 +661,9 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
     (preElab? : Option ElabCandidateResult := none)
     (preCmds? : Option (List ParsedCommand) := none)
     (externallyUnfoldedDefs : Std.HashSet Lean.Name := {}) :
-    IO (Except String (SourceBytes × FiniteCount × ElabCandidateResult × List ParsedCommand × Std.HashSet String)) := do
+    IO (Except String
+      (SourceBytes × FiniteCount × ElabCandidateResult × List ParsedCommand ×
+        Std.HashSet String × List NonEmptyText)) := do
   let mut cur := src
   let mut curElab ←
     match preElab? with
@@ -658,6 +680,7 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
       | .error _    => pure []
   let mut edits : Nat := 0
   let mut rewrittenNames : Std.HashSet String := {}
+  let mut diags : List NonEmptyText := []
   let initCmdCount := curCmds.length
   let reparse := fun (sb : SourceBytes) (fallback : List ParsedCommand) => do
     match ← parseCommandsWithSpans baseEnv fileName sb with
@@ -665,16 +688,22 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
     | .error _    => pure fallback
   for _ in List.range (initCmdCount + 1) do
     let start := cur
-    match ← applyReexportCleanup baseEnv fileName cur protectedRoots (some curElab) (some curCmds) with
+    match ← applyReexportCleanup baseEnv fileName cur protectedRoots
+        (some curElab) (some curCmds) with
     | .ok (next, plan, elabRes) =>
+      for nm in plan.skippedProtected do
+        let msg := s!"'{fileName}': skipped protected reexport '{nm}'"
+        diags := mkDiag "local-reexport: " msg :: diags
       if next != cur then
         cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
         edits := edits + plan.deleted.length
         for cs in plan.rewritten do
           rewrittenNames := rewrittenNames.insert cs.callerName.toString
     | .error e => return .error s!"reexport cleanup failed on '{fileName}': {e}"
-    match ← applyAliasCleanup baseEnv fileName cur protectedRoots (some curElab) (some curCmds) with
-    | .ok (next, resList, elabRes) =>
+    match ← applyAliasCleanupCore baseEnv fileName cur protectedRoots
+        (some curElab) (some curCmds) with
+    | .ok (next, resList, elabRes, aliasDiags) =>
+      diags := aliasDiags.reverse ++ diags
       if next != cur then
         cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
         let applied := resList.filter (fun r => r.outcome != .failClosedIndexedInduction)
@@ -682,7 +711,8 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
         for r in applied do
           rewrittenNames := rewrittenNames.insert r.spec.declName.toString
     | .error e => return .error s!"alias cleanup failed on '{fileName}': {e}"
-    match ← applyScalarIfChainLowering baseEnv fileName cur protectedRoots 3 (some curElab) (some curCmds) with
+    match ← applyScalarIfChainLowering baseEnv fileName cur protectedRoots 3
+        (some curElab) (some curCmds) with
     | .ok (next, cands, elabRes) =>
       if next != cur then
         cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
@@ -691,8 +721,26 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
           rewrittenNames := rewrittenNames.insert c.declName.toString
     | .error e => return .error s!"scalar if-chain lowering failed on '{fileName}': {e}"
     if runHoist then
-      match ← applyHoistPass baseEnv moduleName fileName cur protectedRoots availableMods [] (some curElab) (some curCmds) externallyUnfoldedDefs with
+      match ← applyHoistPass baseEnv moduleName fileName cur protectedRoots availableMods []
+          (some curElab) (some curCmds) externallyUnfoldedDefs with
       | .ok (next, rep, elabRes) =>
+        for c in rep.skippedCollisions do
+          let msg := s!"'{fileName}': skipped hoist name collision '{c.raw}'"
+          diags := mkDiag "hoist: " msg :: diags
+        if rep.skippedNoStem.val > 0 then
+          let n := rep.skippedNoStem.val
+          let msg := s!"'{fileName}': skipped {n} candidate(s) with no shared stem"
+          diags := mkDiag "hoist: " msg :: diags
+        if rep.skippedNonShrinking.val > 0 then
+          let n := rep.skippedNonShrinking.val
+          let msg := s!"'{fileName}': skipped {n} non-shrinking candidate(s)"
+          diags := mkDiag "hoist: " msg :: diags
+        if rep.skippedOverlap.val > 0 then
+          let n := rep.skippedOverlap.val
+          let msg := s!"'{fileName}': skipped {n} overlapping candidate(s)"
+          diags := mkDiag "hoist: " msg :: diags
+        for err in rep.skippedErrors do
+          diags := mkDiag "hoist: " s!"'{fileName}': {err.raw}" :: diags
         if next != cur then
           cur := next; curElab := elabRes; curCmds ← reparse cur curCmds
           edits := edits + rep.accepted.length
@@ -702,7 +750,8 @@ def applyLocalAndHoistFixpoint (baseEnv : Environment) (moduleName : NonEmptyTex
       | .error e => return .error s!"hoist pass failed on '{fileName}': {e}"
     if cur == start then
       break
-  return .ok (cur, FiniteCount.saturate edits, curElab, curCmds, rewrittenNames)
+  return .ok (cur, FiniteCount.saturate edits, curElab, curCmds,
+    rewrittenNames, diags.reverse.eraseDups)
 
 /-- Parse a module's current source bytes against a cached `Environment` loader. -/
 private def parseModWithCache (searchPath : Lean.SearchPath)
@@ -745,12 +794,12 @@ def applyCrossModuleDedupeAndHoistPass
     (roots : List ProtectedRoot)
     (protectedClosureNames : List Name)
     (dedupeRep : DedupeReport) :
-    IO (List (System.FilePath × ByteArray)) := do
+    IO (List (System.FilePath × ByteArray) × List NonEmptyText) := do
   if dedupeRep.exactTheoremClones.isEmpty &&
      dedupeRep.exactDefClones.isEmpty &&
      dedupeRep.nearMissClusters.isEmpty &&
      dedupeRep.stitchAbstractions.isEmpty then
-    return []
+    return ([], [])
   let envCache ← IO.mkRef ({} : Std.HashMap String Environment)
   let bufRef ← IO.mkRef ({} : Std.HashMap String SourceBytes)
   let cmdsRef ← IO.mkRef ({} : Std.HashMap String (List ParsedCommand))
@@ -1105,6 +1154,7 @@ def applyCrossModuleDedupeAndHoistPass
   let finalPatchMap ← patchRef.get
   let finalBufMap ← bufRef.get
   let mut out : List (System.FilePath × ByteArray) := []
+  let mut diags : List NonEmptyText := []
   for (modName, ps) in finalPatchMap.toList do
     if !ps.isEmpty then
       match metaMap[modName]?, finalBufMap[modName]? with
@@ -1114,8 +1164,9 @@ def applyCrossModuleDedupeAndHoistPass
           if patched.raw != origBytes then
             out := (fp, patched.raw) :: out
         | .error e =>
-          IO.eprintln s!"[aspergillus hoist] cross-module patch failed for '{modName}': {e}"
+          let msg := s!"'{modName}': cross-module patch failed: {e}"
+          diags := mkDiag "cross-hoist: " msg :: diags
       | _, _ => pure ()
-  return out
+  return (out, diags.reverse)
 
 end AspergillusV2Shell.TemperLocalHoistOps
