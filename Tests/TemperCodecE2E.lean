@@ -38,7 +38,8 @@ def jobs (ctx : E2eCtx) : List (String × IO (Except String Unit)) :=
         pure (countCommandsCstNodes cs, countProofDagNodes (mp.filter ok), sb.size, mp)
     try
       freshCopy ctx.template dir
-      writeRelFile dir.toString f s!"namespace {m}\n{trap}{enums}end {m}\n"
+      let dupUse := "def Dup.sampleTag : String := Dup.toCode .t0\n"
+      writeRelFile dir.toString f s!"namespace {m}\n{trap}{dupUse}{enums}end {m}\n"
       prependRelFile dir.toString "FixtureDomain.lean" "import FixtureDomain.CodecSop\n"
       mustSucceed "codec build0" (← runIn ctx.ops dir "lake" #["build"] ctx.lakeEnv)
       let (bCst, bDag, bBytes, _) ← measure
