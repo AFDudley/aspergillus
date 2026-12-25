@@ -428,4 +428,45 @@ def collectReachable
     | none    => .cont acc' []
     | some ci => .cont acc' (edges cur ci)
 
+/-- Inserting a fresh constant `cur ∈ m` not in `seen ⊆ m` reduces `m.size - seen.size`. -/
+theorem seenCardMeasure_lt (m : Std.HashMap Name ConstantInfo) (seen : Std.HashSet Name)
+    (cur : Name) (hsub : ∀ n ∈ seen, n ∈ m) (hmem : cur ∈ m) (hnot : cur ∉ seen) :
+    m.size - (seen.insert cur).size < m.size - seen.size := by
+  have hnd : seen.toList.Nodup :=
+    (Std.HashSet.distinct_toList (m := seen)).imp fun h => by simpa using h
+  have hlt := visitedCardMeasure_lt m seen.toList cur hnd
+    (fun n hn => hsub n (Std.HashSet.mem_toList.mp hn)) hmem (by simpa using hnot)
+  rw [Std.HashSet.size_insert]
+  simpa [hnot, ← Std.HashSet.length_toList] using hlt
+
+private def collectAlteredTopoOrderGo (constMap : Std.HashMap Name ConstantInfo)
+    (altered : Std.HashSet Name) (seen : Std.HashSet Name) (hsub : ∀ n ∈ seen, n ∈ constMap)
+    (acc : List ConstantInfo) : List (Name × Bool) → List ConstantInfo
+  | [] => acc.reverse
+  | (n, true) :: rest =>
+    let acc' := match constMap[n]? with | some ci => ci :: acc | none => acc
+    collectAlteredTopoOrderGo constMap altered seen hsub acc' rest
+  | (n, false) :: rest =>
+    if _hseen : n ∈ seen then collectAlteredTopoOrderGo constMap altered seen hsub acc rest
+    else match hfind : constMap[n]? with
+      | none => collectAlteredTopoOrderGo constMap altered seen hsub acc rest
+      | some ci =>
+        have hmem : n ∈ constMap := (Std.HashMap.getElem?_eq_some_iff.mp hfind).1
+        have hsub' : ∀ x ∈ seen.insert n, x ∈ constMap := fun x hx =>
+          (Std.HashSet.mem_insert.mp hx).elim (fun h => eq_of_beq h ▸ hmem) (hsub x)
+        let deps := ((usedConstants ci).filter altered.contains).map (·, false)
+        collectAlteredTopoOrderGo constMap altered (seen.insert n) hsub' acc
+          (deps ++ (n, true) :: rest)
+termination_by stk => (constMap.size - seen.size, stk.length)
+decreasing_by
+  all_goals first
+    | exact Prod.Lex.left _ _ (seenCardMeasure_lt constMap seen _ hsub ‹_› ‹_›)
+    | exact Prod.Lex.right _ (Nat.lt_succ_self _)
+
+/-- Dependency-first topological order of `altered` constants reachable from `root` in `constMap`.
+    Terminates structurally on `(constMap.size - seen.size, stk.length)`. Enforces: INV-ARCH-06 -/
+def collectAlteredTopoOrder (constMap : Std.HashMap Name ConstantInfo)
+    (altered : Std.HashSet Name) (root : Name) : List ConstantInfo :=
+  collectAlteredTopoOrderGo constMap altered {} (fun _ h => by simp at h) [] [(root, false)]
+
 end AspergillusV2.KernelEnv

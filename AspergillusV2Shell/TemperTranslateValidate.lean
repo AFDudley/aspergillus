@@ -16,34 +16,31 @@ def verifyExtensionalEquiv (origEnv candEnv : Environment) (origConst candConst 
   let modPairs := match origEnv.getModuleIdxFor? origConst >>= (origEnv.header.moduleData[·]?) with
     | some md => (md.constNames.zip md.constants).toList
     | none => (collectMap2All origEnv.constants.map₂).toList
-  let altered := modPairs.foldl (init := ({} : Std.HashSet Name).insert origConst) fun s (n, ci) =>
-    if (candEnv.find? n).any (constantInfoAlphaEq ci) then s else s.insert n
-  let mut seen : Std.HashSet Name := {}
-  let mut rev : List Declaration := []
-  let mut stk := [(origConst, false)]
-  for _ in [:2 * altered.size * altered.size + 2] do
-    let (n, emit) :: rest := stk | break
-    stk := rest
-    let some ci := origEnv.find? n | continue
-    if !emit && !seen.contains n then
-      seen := seen.insert n
-      let ds := (ci.getUsedConstantsAsSet.toList.filter altered.contains).map (·, false)
-      stk := ds ++ (n, true) :: stk
-    else if emit then
-      match renameConstantInfo altered ci with
-      | .defnInfo v => rev := .defnDecl v :: rev | .thmInfo v => rev := .thmDecl v :: rev
-      | .opaqueInfo v => rev := .opaqueDecl v :: rev | _ => pure ()
+  let alteredMap := modPairs.foldl (init := Std.HashMap.ofList [(origConst, oCi)]) fun m (n, ci) =>
+    if (candEnv.find? n).any (constantInfoAlphaEq ci) then m else m.insert n ci
+  let altered := alteredMap.fold (init := ({} : Std.HashSet Name)) fun s n _ => s.insert n
+  let snapDecls : List Declaration :=
+    (collectAlteredTopoOrder alteredMap altered origConst).filterMap fun ci =>
+    match renameConstantInfo altered ci with
+    | .defnInfo v => some (.defnDecl v)
+    | .thmInfo v => some (.thmDecl v)
+    | .opaqueInfo v => some (.opaqueDecl v)
+    | _ => none
   let lps := cCi.levelParams
   let mkA (nm tgt : Name) (ty : Expr) : Declaration := .defnDecl
     ⟨⟨nm, lps, ty⟩, mkConst tgt (lps.map Level.param), .abbrev, .safe, [nm]⟩
-  let .ok tvEnv := (rev.reverse ++ [mkA `_Tv.cand candConst cCi.type,
+  let .ok tvEnv := (snapDecls ++ [mkA `_Tv.cand candConst cCi.type,
       mkA `_Tv.orig (baseSnapPrefix ++ origConst) (renameExprConsts altered oCi.type)]).foldlM
       (fun e d => e.addDeclCore 0 0 d none) candEnv | return refuse s!"snap add '{candConst}'"
   let lvls := if lps.isEmpty then "" else ".{" ++ ", ".intercalate (lps.map toString) ++ "}"
-  let sp := " ".intercalate ((List.range (peelMData cCi.type).getNumHeadForalls).map (s!"a{·}"))
-  let (b, a, i) := if sp == "" then ("", "", "") else (s!"∀ {sp}, ", s!" {sp}", s!"intro {sp}; ")
-  let src := s!"theorem _Tv.equiv{lvls} : {b}@_Tv.cand{lvls}{a} = @_Tv.orig{lvls}{a} := by {i}" ++
-    "repeat (first | rfl | exact Subsingleton.elim _ _ | funext _)\n"
+  let args := (List.range (peelMData cCi.type).getNumHeadForalls).map (s!"a{·}")
+  let sp := " ".intercalate args
+  let close := "repeat (first | rfl | exact Subsingleton.elim _ _ | funext _)"
+  let split := " <;> ".intercalate (args.map (s!"(try cases {·})") ++ [close])
+  let tac := if args.isEmpty then close else s!"first | ({close}); done | {split}"
+  let src := s!"theorem _Tv.equiv{lvls} : " ++
+    if sp == "" then s!"@_Tv.cand{lvls} = @_Tv.orig{lvls} := by {tac}\n"
+    else s!"∀ {sp}, @_Tv.cand{lvls} {sp} = @_Tv.orig{lvls} {sp} := by intro {sp}; {tac}\n"
   let opts := (({} : Options).setBool `autoImplicit false).set `maxHeartbeats 200000
   let .ok st ← (Elab.IO.processCommands (Parser.mkInputContext src "<tv>")
       {} (Elab.Command.mkState tvEnv {} opts)).toBaseIO | return refuse s!"elab '{candConst}'"
