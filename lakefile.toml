@@ -25,7 +25,22 @@ name = "AspergillusV2Shell"
 
 [[lean_lib]]
 name = "Tests"
-roots = ["Tests.E2eSupport", "Tests.TemperSopE2E", "Tests.TemperCodecE2E", "Tests.TemperTvE2E", "Tests.DoctrineE2E"]
+roots = [
+  "Tests.E2eSupport",
+  "Tests.TemperSopE2E",
+  "Tests.TemperCodecE2E",
+  "Tests.TemperTvE2E",
+  "Tests.DoctrineE2E",
+  "Tests.TemperDeadPrivE2E",
+  "Tests.TemperGatesE2E",
+  "Tests.TemperDiagsE2E",
+  "Tests.TemperUnifiedE2E",
+  "Tests.TemperBundleE2E",
+  "Tests.TemperPolyE2E",
+  "Tests.TemperShrinkE2E",
+  "Tests.TemperFormatE2E",
+  "Tests.TemperCstE2E"
+]
 
 [[lean_exe]]
 name = "aspergillus"

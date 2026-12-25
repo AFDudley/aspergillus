@@ -39,6 +39,15 @@ import Tests.TemperSopE2E
 import Tests.TemperCodecE2E
 import Tests.TemperTvE2E
 import Tests.DoctrineE2E
+import Tests.TemperDeadPrivE2E
+import Tests.TemperGatesE2E
+import Tests.TemperDiagsE2E
+import Tests.TemperUnifiedE2E
+import Tests.TemperBundleE2E
+import Tests.TemperPolyE2E
+import Tests.TemperShrinkE2E
+import Tests.TemperFormatE2E
+import Tests.TemperCstE2E
 
 /-!
   Real-surface end-to-end test suite for `aspergillus` v2 (`Tests.Main`).
@@ -7393,7 +7402,16 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     Tests.TemperSopE2E.jobs e2eCtx ++
     Tests.TemperCodecE2E.jobs e2eCtx ++
     Tests.TemperTvE2E.jobs e2eCtx ++
-    Tests.DoctrineE2E.jobs e2eCtx
+    Tests.DoctrineE2E.jobs e2eCtx ++
+    Tests.TemperDeadPrivE2E.jobs e2eCtx ++
+    Tests.TemperGatesE2E.jobs e2eCtx ++
+    Tests.TemperDiagsE2E.jobs e2eCtx ++
+    Tests.TemperUnifiedE2E.jobs e2eCtx ++
+    Tests.TemperBundleE2E.jobs e2eCtx ++
+    Tests.TemperPolyE2E.jobs e2eCtx ++
+    Tests.TemperShrinkE2E.jobs e2eCtx ++
+    Tests.TemperFormatE2E.jobs e2eCtx ++
+    Tests.TemperCstE2E.jobs e2eCtx
   let allJobs := tagJobs ++ edgeJobs ++ isolationJobs ++ corpusJobs ++ modularJobs
   let selectedJobs :=
     match filter? with
