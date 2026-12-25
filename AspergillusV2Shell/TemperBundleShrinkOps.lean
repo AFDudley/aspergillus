@@ -1055,11 +1055,12 @@ def runShrinkProofPassWithGoalInfos (baseEnv : Environment) (fileName : String) 
   if runPostContraction then
     let endConsts := collectMap2Delta baseEnv.constants.map₂ endState.env.constants.map₂
     let postPhaseBConsts := applyCmdConstDeltas endConsts constDeltas.reverse
-    let rawDeadPrivNames :=
-      AspergillusV2.Machine.Slice0.findDeadPrivateNamesInConsts endState.env postPhaseBConsts
+    let fileMod := NonEmptyText.ofOr "<file>" fileName
+    let deadEntries :=
+      AspergillusV2.Machine.Slice0.findDeadPrivateEntriesInMap endState.env postPhaseBConsts
+        postPhaseBConsts.contains (fun _ => some fileMod) protectedNames
     let deadPrivNames : Std.HashSet String :=
-      rawDeadPrivNames.fold (init := {}) fun s nm =>
-        if protectedNames.contains nm then s else s.insert nm
+      deadEntries.foldl (init := {}) fun s e => s.insert e.userName.raw
     if !deadPrivNames.isEmpty then
       match ← ContractionOps.harvestDeadPrivateEditsWithEnv baseEnv fileName deadPrivNames curSrc with
       | .error e =>

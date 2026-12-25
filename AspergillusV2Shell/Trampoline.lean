@@ -76,8 +76,12 @@ private def runDoctrine (repo : TargetRepo) : IO Event := do
   | .ok (.violations (v :: vs)) => pure (.doctrineViolations ⟨v, vs⟩)
   | .ok (.clean summary) => pure (.doctrineClean summary.toCleanReport)
 
+private def protectedNameSetOf (names : List Lean.Name) : Std.HashSet String :=
+  names.foldl (fun s n => s.insert n.toString) {}
+
 private def buildTemperAuditEvent (loaded : LoadedRepoEnv)
     (targetMods : List NonEmptyText) (protectedRootCount : Nat) (certVerdict : CertVerdict)
+    (protectedClosureNames : List Lean.Name)
     (extraDiags : List NonEmptyText := [])
     (precomputedDedupe? : Option DedupeReport := none) :
     IO Event := do
@@ -103,6 +107,7 @@ private def buildTemperAuditEvent (loaded : LoadedRepoEnv)
       { kind := .duplicateTheorem, target := v.target, detail := v.detail }
   let contractionFindings : List TemperFinding :=
     findDeadPrivateDecls loaded.env targetMods loaded.disc.checkedModules
+      (protectedNameSetOf protectedClosureNames)
   let certFindings : List TemperFinding :=
     match certVerdict with
     | .refused fs =>
@@ -230,31 +235,37 @@ private def runAutoBundlePass (baseEnv preEnv : Lean.Environment)
     (fun e ms cs s ps => AspergillusV2.Temper.Bundle.synthesizePremiseBundleSpecs e ms cs s ps) afterStruct
   return (afterPremise, rwStruct ++ rwPremise, diagsStruct ++ diagsPremise)
 
+private def protectedClosureNamesOf (loaded : LoadedRepoEnv)
+    (targetMods : List NonEmptyText) (roots : List ProtectedRoot)
+    (closure : ProtectedClosure) : List Lean.Name :=
+  let vc := collectProtectedLocalCone loaded.env roots loaded.disc.checkedModules
+  let es := AspergillusV2.Temper.Bundle.collectExternallyDestructuredStructs
+    loaded.env targetMods loaded.disc.checkedModules
+  (AspergillusV2.Temper.BundleShrinkSupport.splitProtectedDefNames
+    loaded.env (closure.members ++ vc) es).1
+
 private def computeProtectedClosureNames (loaded : LoadedRepoEnv)
     (targetMods : List NonEmptyText) (enforcesNames : List Lean.Name) : List Lean.Name :=
   let rs := collectProtectedRoots loaded.env enforcesNames
   let cl := computeProtectedClosure loaded.env rs
-  let vc := collectProtectedLocalCone loaded.env rs loaded.disc.checkedModules
-  let es := AspergillusV2.Temper.Bundle.collectExternallyDestructuredStructs
-    loaded.env targetMods loaded.disc.checkedModules
-  (AspergillusV2.Temper.BundleShrinkSupport.splitProtectedDefNames loaded.env (cl.members ++ vc) es).1
+  protectedClosureNamesOf loaded targetMods rs cl
 
 private def recordPostTemperStamps
     (cacheCtx? : Option (System.FilePath × ContentDigest × ContentDigest × ContentDigest))
     (postLoaded : LoadedRepoEnv)
     (selectedMods : List NonEmptyText)
     (targetMods : List NonEmptyText)
-    (enforcesNames : List Lean.Name)
+    (postProtNames : List Lean.Name)
     (curMetaMap : Std.HashMap String (String × System.FilePath × Array Lean.Import × ByteArray))
     (processedMods : List String) : IO (List NonEmptyText × Option DedupeReport) := do
   if processedMods.isEmpty then
     return ([], none)
   let some (cacheDir, binDig, tcDig, glossDig) := cacheCtx?
     | return ([], none)
-  let postProtNames := computeProtectedClosureNames postLoaded targetMods enforcesNames
   let postProtDigest := AspergillusV2.Temper.CacheKey.computeProtectedRootsDigest
     (postProtNames.map (·.toString))
-  let postDeadEntries := findDeadPrivateDeclEntries postLoaded.env selectedMods postLoaded.disc.checkedModules
+  let postDeadEntries := findDeadPrivateDeclEntries postLoaded.env selectedMods
+    postLoaded.disc.checkedModules (protectedNameSetOf postProtNames)
   let postDeadMods : Std.HashSet String :=
     postDeadEntries.foldl (fun s e => s.insert e.moduleName.raw) {}
   let postDedupe := analyzeDedupe postLoaded.env selectedMods
@@ -647,7 +658,9 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
           (NonEmptyText.ofLiteral "pass a module belonging to a pure library of this repository"))
       | none => pure req
   -- Single authoritative static analysis from `preLoaded.env` (zero extra `importModules` calls).
-  let deadEntries := findDeadPrivateDeclEntries preLoaded.env selectedMods preLoaded.disc.checkedModules
+  let protectedNameSet := protectedNameSetOf protectedClosureNames
+  let deadEntries := findDeadPrivateDeclEntries preLoaded.env selectedMods
+    preLoaded.disc.checkedModules protectedNameSet
   let deadPrivMods : Std.HashSet String :=
     deadEntries.foldl (fun s e => s.insert e.moduleName.raw) {}
   let dedupeRep := analyzeDedupe preLoaded.env selectedMods
@@ -815,7 +828,8 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
                   updatedMeta := updatedMeta.insert m.raw (relPath, fp, newImports, newRaw)
                 | .error e =>
                   diags := diags ++ [mkDiag "cross-refresh-read: " s!"'{relPath}': {e}"]
-            let newDead := findDeadPrivateDeclEntries postCross.env selectedMods postCross.disc.checkedModules
+            let newDead := findDeadPrivateDeclEntries postCross.env selectedMods
+              postCross.disc.checkedModules protectedNameSet
             let newDeadMods : Std.HashSet String := newDead.foldl (fun s e => s.insert e.moduleName.raw) {}
             let newDedupe := analyzeDedupe postCross.env selectedMods
             let newHoistMods :=
@@ -1046,7 +1060,8 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
         | .refused _ => pure ()
         let reuseDedupe? :=
           if selectedMods.length == targetMods.length then some curDedupeRep else none
-        let ev ← buildTemperAuditEvent curLoaded targetMods roots.length certVerdict diags reuseDedupe?
+        let ev ← buildTemperAuditEvent curLoaded targetMods roots.length certVerdict
+          protectedClosureNames diags reuseDedupe?
         match pkgScope, modSel, ev with
         | .repoRoot, .allModules, .temperClean summary =>
           match summary.certVerdict with
@@ -1103,9 +1118,11 @@ private def runTemperApply (repoRoot : System.FilePath) (preLoaded : LoadedRepoE
               s!"post-temper Certificate refused protected closure; rolled back all edits: {detail}"
               (NonEmptyText.ofLiteral "protected roots must remain unchanged or carry a verified bridge"))
           | .unchangedExact | .entailedByBridge _ =>
-            let (stampDiags, postDedupe?) ← recordPostTemperStamps cacheCtx? postLoaded selectedMods targetMods enforcesNames
-              curMetaMap uncachedActiveOrdered
-            let ev ← buildTemperAuditEvent postLoaded targetMods roots.length certVerdict (diags ++ stampDiags) postDedupe?
+            let postProtNames := computeProtectedClosureNames postLoaded targetMods enforcesNames
+            let (stampDiags, postDedupe?) ← recordPostTemperStamps cacheCtx? postLoaded selectedMods
+              targetMods postProtNames curMetaMap uncachedActiveOrdered
+            let ev ← buildTemperAuditEvent postLoaded targetMods roots.length certVerdict
+              postProtNames (diags ++ stampDiags) postDedupe?
             match pkgScope, modSel, ev with
             | .repoRoot, .allModules, .temperClean summary =>
               match summary.certVerdict with
@@ -1161,8 +1178,10 @@ private def runTemperAudit (tMode : TemperMode) (modSel : ModuleSelection)
         let (enforcesNames, enforcesDiags) ← readEnforcesNames loaded
         let roots := collectProtectedRoots loaded.env enforcesNames
         let closure := computeProtectedClosure loaded.env roots
+        let protectedClosureNames := protectedClosureNamesOf loaded targetMods roots closure
         let certVerdict := verifyProtectedClosure loaded.env loaded.env closure
-        buildTemperAuditEvent loaded targetMods roots.length certVerdict enforcesDiags
+        buildTemperAuditEvent loaded targetMods roots.length certVerdict
+          protectedClosureNames enforcesDiags
 
 private def runCstBudget (baseDir targetDir : NonEmptyText) (cap : FiniteCount) : IO Event := do
   let remedy := NonEmptyText.ofLiteral
