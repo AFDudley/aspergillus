@@ -6044,6 +6044,9 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
     let afterOrd := (← IO.FS.readBinFile (dir / ordF)).size
     if !(afterVal < beforeVal) then return .error s!"expected strict shrink ({beforeVal} -> {afterVal})"
     if !(afterOrd < beforeOrd) then return .error s!"expected Ord-only module strict shrink ({beforeOrd} -> {afterOrd})"
+    let normWs (s : String) : String :=
+      String.intercalate " " ((s.splitToList Char.isWhitespace).filter (!·.isEmpty))
+    let valANorm := normWs valA
     for needle in [
         indexedDecl, "private structure SopRefinedEquiv",
         "rIso_MyToken", "rIso_MyTag", "rIso_MyKey", "rIso_MySeal", "rIso_MyBadge",
@@ -6051,17 +6054,24 @@ private def runTemperGenericSopArbitraryNamesE2E (ops : HarnessOps) (bin templat
         "instance : Hashable MyToken := rHash rIso_MyToken",
         "instance : LawfulHashable MyToken := rLHash rIso_MyToken",
         "instance : Ord MyToken := rOrd rIso_MyToken",
-        "def checkToken (raw : ByteArray) : Except ArbErr MyToken := rParse rIso_MyToken ArbErr.badToken raw",
-        "@[simp] theorem alpha_law (t : MyToken) : checkToken t.payload = .ok t := rParse_self rIso_MyToken ArbErr.badToken t",
-        "theorem gamma_law {raw : ByteArray} {t : MyToken} (h : checkToken raw = .ok t) : t.payload = raw := rParse_ok rIso_MyToken ArbErr.badToken h",
+        "def checkToken (raw : ByteArray) : Except ArbErr MyToken :=" ++
+          " rParse rIso_MyToken ArbErr.badToken raw",
+        "@[simp] theorem alpha_law (t : MyToken) : checkToken t.payload = .ok t :=" ++
+          " rParse_self rIso_MyToken ArbErr.badToken t",
+        "theorem gamma_law {raw : ByteArray} {t : MyToken} (h : checkToken raw = .ok t) :" ++
+          " t.payload = raw := rParse_ok rIso_MyToken ArbErr.badToken h",
         "instance : DecidableEq MyTag := rBaDecEq rIso_MyTag",
         "instance : Hashable MyTag := rHash rIso_MyTag",
         "instance : LawfulHashable MyTag := rLHash rIso_MyTag",
         "instance : Ord MyTag := rOrd rIso_MyTag",
-        "def checkTag (raw : ByteArray) : Except ArbErr MyTag := rParse rIso_MyTag ArbErr.badTag raw",
-        "@[simp] theorem beta_law (t : MyTag) : checkTag t.payload = .ok t := rParse_self rIso_MyTag ArbErr.badTag t",
-        "theorem delta_law (raw : ByteArray) (t : MyTag) (h : checkTag raw = .ok t) : t.payload = raw := rParse_ok rIso_MyTag ArbErr.badTag h"] do
-      if !hasSub valA needle then return .error s!"missing '{needle}' in arbitrary-name tempered output:\n{valA}"
+        "def checkTag (raw : ByteArray) : Except ArbErr MyTag :=" ++
+          " rParse rIso_MyTag ArbErr.badTag raw",
+        "@[simp] theorem beta_law (t : MyTag) : checkTag t.payload = .ok t :=" ++
+          " rParse_self rIso_MyTag ArbErr.badTag t",
+        "theorem delta_law (raw : ByteArray) (t : MyTag) (h : checkTag raw = .ok t) :" ++
+          " t.payload = raw := rParse_ok rIso_MyTag ArbErr.badTag h"] do
+      if !hasSub valANorm (normWs needle) then
+        return .error s!"missing '{needle}' in arbitrary-name tempered output:\n{valA}"
     if hasSub valA "rIso_IndexedTag" then return .error s!"indexed family was factored:\n{valA}"
     for needle in [
         "private structure SopRefinedEquiv",
