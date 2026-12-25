@@ -12,10 +12,6 @@ namespace AspergillusV2.Temper.GenericSop
 
 open Lean Types.Values KernelEnv SyntaxPatch ShellSupport
 
-private def peelLam : Expr → Expr
-  | .lam _ _ b _ | .mdata _ b => peelLam b
-  | e => e
-
 /-- Plan `EnumCodec` factoring for `>= 2` flat nullary-constructor enums in `m`. -/
 def planCodecSop (env : Environment) (m : String) (src : SourceBytes) (cst : Nat)
     (cs : List SopInductiveCode) (res : List (ParsedCommand × Name × Name × ConstantInfo))
@@ -43,10 +39,10 @@ private abbrev EnumCodec.rt {T} (c : (T → String) × (String → Option T)) x
       let .defnInfo edv := ci | none
       let .forallE _ (.const dom _) (.const ``String _) _ := peelMData edv.type | none
       guard (dom.toString == c.typeName.raw)
-      let args := (peelLam edv.value).getAppArgs
+      let args := (stripLams edv.value).getAppArgs
       guard (args.size == 2 + k)
       let tags ← (args.toList.drop 2).mapM fun br =>
-        match peelLam br with | .lit (.strVal s) => some s | _ => none
+        match stripLams br with | .lit (.strVal s) => some s | _ => none
       guard (tags.eraseDups.length == k)
       some (cm, ns, nm, dom, tags)
     let domE := mkConst dom
