@@ -2697,11 +2697,12 @@ private def csimpInModulesViolations (env : Environment) (mods : Std.HashSet Str
         s!"{kind} module '{mn}' declares `@[csimp]` rewriting '{e.fromDeclName}' to '{e.toDeclName}'")
     else none
 
-/-- Definitions rewritten by a `@[csimp]` theorem of a non-sysroot module. -/
-private def untrustedCsimpSources (env : Environment) (sysrootModules : Std.HashSet Name) :
+/-- Definitions rewritten by a `@[csimp]` theorem declared outside `trustedCsimpModules`
+    (verified sysroot and pinned/guarded read-only external `.olean` modules). -/
+private def untrustedCsimpSources (env : Environment) (trustedCsimpModules : Std.HashSet Name) :
     Std.HashSet Name :=
   (allCsimpEntries env).foldl (init := {}) fun s (mn, e) =>
-    if sysrootModules.contains mn then s else s.insert e.fromDeclName
+    if trustedCsimpModules.contains mn then s else s.insert e.fromDeclName
 
 /-- Module entries of a `KeyedDeclsAttribute` (`@[macro]`, `@[term_elab]`, `@[command_elab]`,
     `@[tactic]`) read directly from `.olean` module entries (populated under `loadExts := false`). -/
@@ -3511,12 +3512,12 @@ private def directPurityViolations (env : Environment) (constMap : Std.HashMap N
     exact pure root. Trusting a module requires verified unshadowed sysroot `.olean` provenance
     (`sysrootModules`). -/
 private def checkTransitivePureSafetyBatch (env : Environment) (constMap : Std.HashMap Name ConstantInfo)
-    (sysrootModules : Std.HashSet Name)
+    (sysrootModules trustedCsimpModules : Std.HashSet Name)
     (provedCoreTargets : Std.HashSet Name) (certProofTheorems : Std.HashSet Name)
     (pureDecls : List (Name × ConstantInfo × Bool)) : List ViolationKind :=
   let directViols := pureDecls.flatMap fun (root, info, _) =>
     directPurityViolations env constMap provedCoreTargets certProofTheorems root info
-  let csimpSources := untrustedCsimpSources env sysrootModules
+  let csimpSources := untrustedCsimpSources env trustedCsimpModules
   let marked := pureDecls.map fun (root, _, allowLean) => (root, (root, allowLean))
   let seeds := pureDecls.flatMap fun (root, info, allowLean) =>
     (usedConstants info).map fun c => (c, (root, allowLean))
@@ -3578,7 +3579,8 @@ private def checkTransitivePureSafetyBatch (env : Environment) (constMap : Std.H
     Enforces: INV-ARCH-02, INV-ARCH-03 -/
 def checkEnvironment (env : Environment) (sysrootModules : Std.HashSet Name)
     (domainPureMods : List NonEmptyText) (inspectionPureMods : List NonEmptyText)
-    (allowedValuesPrefixes : List NonEmptyText) : DoctrineReport :=
+    (allowedValuesPrefixes : List NonEmptyText)
+    (trustedCsimpModules : Std.HashSet Name := sysrootModules) : DoctrineReport :=
   let constMap := envConstMap env
   let domainSet : Std.HashSet String := domainPureMods.foldl (fun s m => s.insert m.raw) {}
   let inspSet : Std.HashSet String := inspectionPureMods.foldl (fun s m => s.insert m.raw) {}
@@ -3615,7 +3617,7 @@ def checkEnvironment (env : Environment) (sysrootModules : Std.HashSet Name)
     violations := v ++
       csimpInModulesViolations env allPureSet "pure" ++
       compilerExtViolationsInModules env allPureSet "pure" ++
-      checkTransitivePureSafetyBatch env constMap sysrootModules provedCoreTargets certProofTheorems p ++
+      checkTransitivePureSafetyBatch env constMap sysrootModules trustedCsimpModules provedCoreTargets certProofTheorems p ++
       checkReachableAxiomsBatch env a }
 
 private def isDirectSpawnOrArgsConst (n : Name) : Bool :=

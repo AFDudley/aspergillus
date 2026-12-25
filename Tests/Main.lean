@@ -6517,6 +6517,8 @@ private def runGuardedSubtreeDepE2E (ops : HarnessOps) (bin template scratch : S
       "namespace GuardedLib\n" ++
       "structure GuardedRaw where\n  rawN : Nat\n" ++
       "def guardedId (α : Type) (x : α) : α := x\n" ++
+      "def guardedIdFast (α : Type) (x : α) : α := x\n" ++
+      "@[csimp] theorem guardedId_eq_fast : @guardedId = @guardedIdFast := rfl\n" ++
       "end GuardedLib\n"
     let appDomainSrc :=
       "import GuardedLib\nnamespace AppDomain\n" ++
@@ -6542,12 +6544,13 @@ private def runGuardedSubtreeDepE2E (ops : HarnessOps) (bin template scratch : S
     mustSucceed "build guarded_lib" (← runIn ops guardDir "lake" #["--offline", "build"] env)
     mustSucceed "update app_pkg" (← runIn ops appDir "lake" #["update"] env)
     mustSucceed "build app_pkg" (← runIn ops appDir "lake" #["--offline", "build"] env)
-    -- Direct inspection of --package guarded_lib MUST still inspect it locally and catch GuardedRaw.
+    -- Direct inspection of --package guarded_lib MUST still inspect it locally and catch GuardedRaw + @[csimp].
     match ← checkPkg "guarded_lib" with
     | .error e => return .error e
     | .ok v =>
-      if !(v.exitCode != 0 && !v.ok && !v.tags.isEmpty && hasSub v.raw "GuardedRaw") then
-        return .error s!"direct --package guarded_lib did not flag GuardedRaw:\n{v.raw}"
+      if !(v.exitCode != 0 && !v.ok && !v.tags.isEmpty &&
+          hasSub v.raw "GuardedRaw" && hasSub v.raw "guardedId_eq_fast") then
+        return .error s!"direct --package guarded_lib did not flag GuardedRaw & @[csimp]:\n{v.raw}"
     -- Remove GuardedLib.setup.json to confirm guarded_lib is exempt from local .setup.json checks.
     let guardSetup := guardDir / ".lake" / "build" / "ir" / "GuardedLib.setup.json"
     if (← guardSetup.pathExists) then IO.FS.removeFile guardSetup

@@ -1919,7 +1919,8 @@ private def inspectLoadedLeanEnvCore (ops : DoctrineOps) (xr : IO.Ref (List Syst
       if let some err := firstErr then
         throw (mkRefusal "kernel-replay: " err envRemedy)
 
-  let rep := checkEnvironment env sysrootModules bg.domainPureModules bg.inspectionPureModules bg.valuesModulePrefixes
+  let rep := checkEnvironment env sysrootModules bg.domainPureModules bg.inspectionPureModules
+    bg.valuesModulePrefixes trustedBaseModules
   let shellAndMetaMods := dedupNonEmpty (bg.shellAndExeModules ++ bg.metaModules)
   let shellProcViols := checkShellSubprocessConfinement env sysrootModules shellAndMetaMods bg.authorizedToolModules
     bg.pureModules bg.valuesModulePrefixes
