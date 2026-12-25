@@ -157,7 +157,7 @@ structure PolyHoleSpec where
   binderName : NonEmptyText
   typeText   : NonEmptyText
   deps       : List PolyHoleId
-  boundVars  : List NonEmptyText
+  boundVars  : List (List NonEmptyText)
   argTexts   : List NonEmptyText
   deriving Repr, DecidableEq
 
@@ -613,9 +613,20 @@ def renderPolyDelegationCall (hoistedName : NonEmptyText)
   let (prefHoles, suffHoles) := splitPolyHolesAroundBase termHoles
   let fmtArg (h : PolyHoleSpec) (a : NonEmptyText) : NonEmptyText :=
     if h.boundVars.isEmpty then a
-    else NonEmptyText.ofOr "_" s!"fun {String.intercalate " " (h.boundVars.map fun bv =>
-      let m := match (firstBaseNames.idxOf? bv).bind (baseArgs[·]?) with | some b => b.raw | none => bv.raw
-      if identUsedInExprText m a.raw then m else "_")} => {a.raw}"
+    else
+      let rawBinders := h.boundVars.map fun slot =>
+        match slot[memberIdx]? with
+        | some b => b.raw
+        | none =>
+          match slot[0]? with
+          | some bv0 =>
+            match (firstBaseNames.idxOf? bv0).bind (baseArgs[·]?) with
+            | some b => b.raw
+            | none   => bv0.raw
+          | none => "_"
+      let lamBinders := rawBinders.zipIdx.map fun (m, k) =>
+        if (rawBinders.drop (k + 1)).contains m || !identUsedInExprText m a.raw then "_" else m
+      NonEmptyText.ofOr "_" s!"fun {String.intercalate " " lamBinders} => {a.raw}"
   let explicitArgs (hs : List PolyHoleSpec) : List NonEmptyText :=
     hs.filterMap fun h =>
       match h.visibility with
@@ -629,7 +640,7 @@ def renderPolyDelegationCall (hoistedName : NonEmptyText)
 structure RawAstHole where
   paramName : NonEmptyText
   argTexts  : List NonEmptyText
-  boundVars : List NonEmptyText
+  boundVars : List (List NonEmptyText)
   deriving Repr, BEq, DecidableEq
 
 /-- Result of lockstep source-AST anti-unification across a member cluster (covering return type
@@ -749,7 +760,9 @@ private def isNeverAbstractAstNode (k : Lean.SyntaxNodeKind) : Bool :=
   k == ``Lean.Parser.Term.doExpr || k == ``Lean.Parser.Term.doLet ||
   k == ``Lean.Parser.Term.doHave || k == ``Lean.Parser.Term.doLetRec ||
   k == ``Lean.Parser.Term.doIdDecl || k == ``Lean.Parser.Term.doPatDecl ||
-  k == ``Lean.Parser.Term.doLetArrow ||
+  k == ``Lean.Parser.Term.doLetArrow || k == ``Lean.Parser.Term.doMatch ||
+  k == ``Lean.Parser.Term.doIf || k == ``Lean.Parser.Term.doIfProp ||
+  k == ``Lean.Parser.Term.doIfLet ||
   k == ``Lean.Parser.Term.structInstFields || k == ``Lean.Parser.Term.structInstField ||
   k == ``Lean.Parser.Term.structInstLVal || k == ``Lean.Parser.Term.structInstFieldDef ||
   k == ``Lean.Parser.Term.optEllipsis || k == ``Lean.Parser.Term.namedArgument ||
@@ -781,9 +794,11 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
   else if k == ``Lean.Parser.Term.letRecDecl then
     if i == 2 then .structural else .mustMatch
   else if k == ``Lean.Parser.Term.letIdDecl then
-    if i == 0 || i == 1 then .pattern else if i == 2 then .mustMatch else .expr
+    if i == 0 || i == 1 then .pattern else if i == 2 then .structural else .expr
   else if k == ``Lean.Parser.Term.letPatDecl then
     if i == 0 then .pattern else if i == 4 then .expr else .mustMatch
+  else if k == ``Lean.Parser.Term.typeSpec then
+    if i == 1 then .expr else .mustMatch
   else if k == ``Lean.Parser.Term.fun then
     if i == 1 then .structural else .expr
   else if k == ``Lean.Parser.Term.basicFun then
@@ -794,10 +809,16 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
       k == ``Lean.Parser.Term.doSeqIndent || k == ``Lean.Parser.Term.doSeqBracketed ||
       k == ``Lean.Parser.Term.doSeqItem || k == ``Lean.Parser.Term.doLet ||
       k == ``Lean.Parser.Term.doHave || k == ``Lean.Parser.Term.doLetRec ||
-      k == ``Lean.Parser.Term.doLetArrow then .structural
+      k == ``Lean.Parser.Term.doLetArrow || k == ``Lean.Parser.Term.doMatch ||
+      k == ``Lean.Parser.Term.doIf then .structural
+  else if k == ``Lean.Parser.Term.doIfProp then
+    if i == 0 then .pattern else .expr
+  else if k == ``Lean.Parser.Term.doIfLet then
+    if i == 1 then .pattern else .structural
   else if k == ``Lean.Parser.Term.doExpr then .expr
   else if k == ``Lean.Parser.Term.doIdDecl then
-    if i == 0 then .pattern else if i + 1 == arity then .expr else .mustMatch
+    if i == 0 then .pattern else if i == 1 then .structural
+    else if i + 1 == arity then .expr else .mustMatch
   else if k == ``Lean.Parser.Term.doPatDecl then
     if i == 0 then .pattern else if i == 3 then .expr else .mustMatch
   else if k == ``Lean.Parser.Term.structInst then
@@ -820,12 +841,12 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
 /-- Reuse an existing `RawAstHole` when the concrete argument tuple matches verbatim, or allocate
     a fresh `p{holes.length}` respecting `maxPolyHoleArity` (`10`). -/
 private def internAstHole (texts : List String) (holes : List RawAstHole)
-    (bvars : List NonEmptyText) :
+    (bvars : List (List NonEmptyText)) :
     Except PolyHoistSkipReason (NonEmptyText × List RawAstHole) :=
   if texts.any (·.isEmpty) then .error .missingBodyOrSig
   else
     let wrapped := texts.map (NonEmptyText.ofOr "0")
-    match holes.find? (fun h => h.argTexts == wrapped) with
+    match holes.find? (fun h => h.argTexts == wrapped && h.boundVars == bvars) with
     | some existing => .ok (existing.paramName, holes)
     | none =>
       if holes.length ≥ maxPolyHoleArity then .error .arityExceeded
@@ -844,20 +865,82 @@ private def applyAstByteEdits (src : SourceBytes) (rootStart rootEnd : Nat)
     else (out ++ sliceSourceUtf8 src pos s ++ repl, e)
   (acc ++ sliceSourceUtf8 src cursor rootEnd).trimAscii.toString
 
-/-- True iff `texts` contains any locally bound identifier name from `localBvars` (used to enforce
-    Pfenning's pattern restriction when introducing a hole under a binder). -/
-private def collectCapturedLocalNames (stx : Lean.Syntax) (localBvars : List NonEmptyText) :
-    List NonEmptyText :=
-  if localBvars.isEmpty then []
-  else
-    let idents := (collectAllIdentNames stx).map (·.toString)
-    localBvars.filter fun bv => idents.any fun id => id == bv.raw || id.startsWith (bv.raw ++ ".")
+/-- Collect identifier head names in expression positions of `stx`, skipping dot-identifiers,
+    projection field names, named-argument labels, and plain literals. -/
+private def collectExprIdentHeads (stx : Lean.Syntax) : List String :=
+  match stx with
+  | .ident _ _ nm _ => if nm.isAnonymous then [] else [nm.getRoot.toString]
+  | .node _ k args =>
+    let go (idx : Nat) :=
+      match args.attach[idx]? with
+      | some ⟨a, _⟩ => collectExprIdentHeads a
+      | none => []
+    if k == ``Lean.Parser.Term.dotIdent then []
+    else if k == ``Lean.Parser.Term.proj then go 0
+    else if k == ``Lean.Parser.Term.namedArgument then go 3
+    else if k == ``Lean.Parser.Term.structInstField then
+      match (args[1]? : Option Lean.Syntax) with
+      | some a => if a.getArgs.isEmpty then go 0 else go 1
+      | none => go 0
+    else (args.attach.toList.map fun ⟨a, _⟩ => collectExprIdentHeads a).flatten
+  | _ => []
+termination_by sizeOf stx
+decreasing_by
+  all_goals
+    have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf
+    omega
 
 /-- Resolve `hd` to its innermost (largest) slot index in outermost-to-innermost `scopes`. -/
-private def resolveScopeSlot? (scopes : List (List NonEmptyText)) (j : Nat) (hd : String) :
+def resolveScopeSlot? (scopes : List (List NonEmptyText)) (j : Nat) (hd : String) :
     Option Nat :=
   scopes.zipIdx.foldl (init := none) fun best (slot, idx) =>
     if (slot[j]?.map (·.raw)) == some hd then some idx else best
+
+/-- Collect all outermost-to-innermost captured binder scope slots referenced by any cluster
+    member in `stxs`, resolving each identifier head to its innermost binding in `scopes`.
+    Returns `none` (fail-closed) if any captured slot is shadowed in member 0. -/
+def collectCapturedScopeSlots (stxs : List Lean.Syntax)
+    (scopes : List (List NonEmptyText)) : Option (List (List NonEmptyText)) :=
+  if scopes.isEmpty then some []
+  else
+    let usedIdxs : List Nat :=
+      stxs.zipIdx.flatMap fun (stx, j) =>
+        (collectExprIdentHeads stx).filterMap (resolveScopeSlot? scopes j)
+    let kept : List (List NonEmptyText × Nat) :=
+      scopes.zipIdx.filter fun (_, idx) => usedIdxs.contains idx
+    if kept.all fun (slot, idx) =>
+        match slot[0]? with
+        | some nm0 => resolveScopeSlot? scopes 0 nm0.raw == some idx
+        | none     => false then
+      some (kept.map (·.1))
+    else none
+
+/-- Kernel theorem: empty binder scope captures zero slots. -/
+theorem collectCapturedScopeSlots_empty (stxs : List Lean.Syntax) :
+    collectCapturedScopeSlots stxs [] = some [] := rfl
+
+/-- Kernel theorem: every captured slot returned by `collectCapturedScopeSlots` comes from
+    `scopes` (no fabricated binder slots). -/
+theorem collectCapturedScopeSlots_subset (stxs : List Lean.Syntax)
+    (scopes caps : List (List NonEmptyText))
+    (h : collectCapturedScopeSlots stxs scopes = some caps) :
+    ∀ slot ∈ caps, slot ∈ scopes := by
+  unfold collectCapturedScopeSlots at h
+  split at h
+  · injection h with hNil
+    subst hNil
+    intro _ hMem
+    cases hMem
+  · dsimp only at h
+    split at h
+    · injection h with hEq
+      subst hEq
+      intro slot hMem
+      rcases List.mem_map.mp hMem with ⟨⟨s, idx⟩, hKept, rfl⟩
+      have hZ := List.mem_zipIdx (List.mem_filter.mp hKept).1
+      exact hZ.2.2 ▸ List.getElem_mem (by omega)
+    · cases h
 
 /-- Collect locally bound variable names from any Lean 4 binder, pattern, `let`/`have`/`do`
     declaration, or `if h :`/`if let` binding form. When `allIdents` is `false` on `letIdDecl`,
@@ -886,7 +969,9 @@ private def binderPatternNames (stx : Lean.Syntax) (allIdents : Bool) : List Non
         ``Lean.Parser.Term.strictImplicitBinder, ``Lean.Parser.Term.instBinder,
         ``Lean.Parser.Term.doLetRec, ``Lean.Parser.Term.letrec,
         `termDepIfThenElse].contains k then go 1 true
-    else if k == ``Lean.Parser.Term.matchAlt then go 1 false
+    else if k == ``Lean.Parser.Term.matchAlt || k == ``Lean.Parser.Term.doIfLet then go 1 false
+    else if k == ``Lean.Parser.Term.doIf then go 1 false
+    else if k == ``Lean.Parser.Term.doIfProp then go 0 true
     else if k == ``Lean.Parser.Term.namedPattern then go 0 true ++ go 2 false
     else if [``Lean.Parser.Term.basicFun, ``Lean.Parser.Term.letEqnsDecl,
         ``Lean.Parser.Term.doIdDecl, ``Lean.Parser.Term.doSeqItem].contains k then go 0 true
@@ -922,7 +1007,7 @@ private def transposeBinderSlots (perMember : List (List NonEmptyText)) :
 
 /-- True iff `stx` contains a `by` tactic block (never abstracted as a hole — zero proof-term
     decompilation). -/
-private def containsByTacticAst (stx : Lean.Syntax) : Bool :=
+def containsByTacticAst (stx : Lean.Syntax) : Bool :=
   match stx with
   | .node _ k args =>
     k == ``Lean.Parser.Term.byTactic || args.attach.any fun ⟨a, _⟩ => containsByTacticAst a
@@ -933,36 +1018,48 @@ decreasing_by
   simp_wf
   omega
 
-/-- Abstract a differing AST site into a `RawAstHole`, rejecting non-pattern local captures
-    (`.nonPatternHoleApp`), tactic blocks, and arity overflow (`.arityExceeded`). -/
-private def tryAbstractAstHole (src0 : SourceBytes) (first : Lean.Syntax)
-    (texts : List String) (holes : List RawAstHole) (localBvars : List NonEmptyText)
+/-- Kernel theorem: every `by` tactic block is unconditionally detected and kept fail-closed. -/
+theorem containsByTacticAst_byTactic (info : SourceInfo) (args : Array Lean.Syntax) :
+    containsByTacticAst (.node info ``Lean.Parser.Term.byTactic args) = true := by
+  simp [containsByTacticAst]
+
+/-- Abstract a differing AST site into a `RawAstHole`, taking the union of captured scope slots
+    across all members and rejecting shadowed captures, tactic blocks, and arity overflow. -/
+private def tryAbstractAstHole (src0 : SourceBytes) (stxs : List Lean.Syntax)
+    (texts : List String) (holes : List RawAstHole) (localScopes : List (List NonEmptyText))
     (canAbstractHere : Bool) :
     Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
-  if !canAbstractHere then .error .nonPatternHoleApp
-  else if containsByTacticAst first then .error .nonPatternHoleApp
-  else
-    let okNode :=
-      match first with
-      | .node _ k _ => !isNeverAbstractAstNode k
-      | .ident ..   => true
-      | .missing    => false
-      | .atom ..    => false
-    if !okNode then .error .nonPatternHoleApp
+  match stxs with
+  | [] => .error .insufficientMembers
+  | first :: _ =>
+    if !canAbstractHere then .error .nonPatternHoleApp
+    else if stxs.any containsByTacticAst then .error .nonPatternHoleApp
     else
-      match first.getPos?, first.getTailPos? with
-      | some p, some q =>
-        if p.byteIdx < q.byteIdx && q.byteIdx ≤ src0.raw.size then
-          let captured := collectCapturedLocalNames first localBvars
-          match internAstHole texts holes captured with
-          | .error e => .error e
-          | .ok (pName, hs') =>
-            let repl :=
-              if captured.isEmpty then pName.raw
-              else s!"({pName.raw} {String.intercalate " " (captured.map (·.raw))})"
-            .ok ([(p.byteIdx, q.byteIdx, repl)], hs', 0)
-        else .error .anchorBuildFailed
-      | _, _ => .error .anchorBuildFailed
+      let okNodes := stxs.all fun
+        | .node _ k _ => !isNeverAbstractAstNode k
+        | .ident ..   => true
+        | .missing    => false
+        | .atom ..    => false
+      if !okNodes then .error .nonPatternHoleApp
+      else
+        match first.getPos?, first.getTailPos? with
+        | some p, some q =>
+          if p.byteIdx < q.byteIdx && q.byteIdx ≤ src0.raw.size then
+            match collectCapturedScopeSlots stxs localScopes with
+            | none => .error .nonPatternHoleApp
+            | some capturedSlots =>
+              let firstCaptured := capturedSlots.filterMap (·[0]?)
+              if firstCaptured.length != capturedSlots.length then .error .nonPatternHoleApp
+              else
+                match internAstHole texts holes capturedSlots with
+                | .error e => .error e
+                | .ok (pName, hs') =>
+                  let repl :=
+                    if firstCaptured.isEmpty then pName.raw
+                    else s!"({pName.raw} {String.intercalate " " (firstCaptured.map (·.raw))})"
+                  .ok ([(p.byteIdx, q.byteIdx, repl)], hs', 0)
+          else .error .anchorBuildFailed
+        | _, _ => .error .anchorBuildFailed
 
 /-- General lockstep recursive AST anti-unifier over ANY `Lean.Syntax.node kind args`.
     Tracks parallel per-member local binder scope slots across all Lean 4 binding forms
@@ -1002,10 +1099,12 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
             else (resolveScopeSlot? localScopes j hd).map (·, suf) with
         | some ((idx0, suf0) :: sRest) => sRest.all fun (idx, suf) => idx == idx0 && suf == suf0
         | _ => false
-      let anyScopeBound :=
-        texts.zipIdx.any fun (t, j) =>
-          let (hd, _) := splitHeadSuffix t
-          !hd.isEmpty && (resolveScopeSlot? localScopes j hd).isSome
+      let scopeAligned :=
+        localScopes.isEmpty ||
+        (collectExprIdentHeads first).all fun hd =>
+          let s0 := resolveScopeSlot? localScopes 0 hd
+          (List.range texts.length).all fun j =>
+            resolveScopeSlot? localScopes j hd == s0
       let alphaMatch :=
         match memberParams with
         | ps0 :: _ =>
@@ -1030,7 +1129,7 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
         (!allowHoles &&
           (match first with | .ident .. => true | _ => false) &&
           rest.all fun | .ident .. => true | _ => false)
-      if allIdentsMatch || (!bareProj0 && !anyScopeBound && tRest.all (· == t0) && isEmptyOk) then
+      if allIdentsMatch || (!bareProj0 && scopeAligned && tRest.all (· == t0) && isEmptyOk) then
         .ok ([], holes, countCstNodes first)
       else
         let atomMatch :=
@@ -1044,7 +1143,8 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
               Except PolyHoistSkipReason (List (Nat × Nat × String) × List RawAstHole × Nat) :=
             match hFirst : first with
             | .node info k0 a0 =>
-              if isAtomicAstNode k0 then .error .nonPatternHoleApp
+              if isAtomicAstNode k0 && k0 != ``Lean.Parser.Term.typeSpec then
+                .error .nonPatternHoleApp
               else
                 let allSameNode :=
                   rest.all fun
@@ -1056,7 +1156,8 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
                   let allNodes := Syntax.node info k0 a0 :: rest
                   let bindIdxs :=
                     if [``Lean.Parser.Term.basicFun, ``Lean.Parser.Term.matchAlt,
-                        ``Lean.Parser.Term.letrec, ``Lean.Parser.Term.letId].contains k0 then
+                        ``Lean.Parser.Term.letrec, ``Lean.Parser.Term.doLetRec,
+                        ``Lean.Parser.Term.letId].contains k0 then
                       [0, 1, 2, 3]
                     else if k0 == ``Lean.Parser.Term.let || k0 == ``Lean.Parser.Term.have then [4]
                     else if k0 == ``Lean.Parser.Term.letIdDecl then [1, 4]
@@ -1064,6 +1165,10 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
                         ``Lean.Parser.Term.doPatDecl].contains k0 then [0]
                     else if k0 == `termDepIfThenElse then [1, 5, 7]
                     else if k0 == `termIfLet then [2, 6]
+                    else if k0 == ``Lean.Parser.Term.doIf then
+                      match (a0[1]? : Option Lean.Syntax) with
+                      | some (.node _ ``Lean.Parser.Term.doIfProp _) => [3, 5]
+                      | _ => [3]
                     else []
                   match (if bindIdxs.isEmpty then some []
                       else transposeBinderSlots (allNodes.map (binderPatternNames · false))) with
@@ -1121,8 +1226,7 @@ private def astAntiUnifyGoMulti (srcs : List SourceBytes) (stxs : List Lean.Synt
           match childRes with
           | .ok r    => .ok r
           | .error _ =>
-            let firstBvars := localScopes.filterMap (·[0]?)
-            tryAbstractAstHole src0 first texts holes firstBvars (canAbstractHere && allowHoles)
+            tryAbstractAstHole src0 stxs texts holes localScopes (canAbstractHere && allowHoles)
 termination_by sizeOf stxs
 decreasing_by
   simpa [hFirst, allNodes] using _hColLt
@@ -1446,16 +1550,40 @@ mutual
       match appE.getAppFn.consumeMData, (t.splitOn " ").filter (!·.isEmpty) with
       | .const fnNm _, hd :: rest =>
         let leaf := leafOf fnNm
-        let restOk := rest.all fun tok => appE.getAppArgs.any fun a =>
-          match a.consumeMData with | .const an _ => leafOf an == tok || an.toString == tok | _ => false
+        let isLitOrConst (a : Expr) (tok : String) : Bool :=
+          match a.consumeMData with
+          | .const an _ => leafOf an == tok || an.toString == tok
+          | .lit _ => sourceLiteralExpr? tok == some a.consumeMData
+          | _ => false
+        let restOk := rest.all fun tok =>
+          exprMatchesProjText env scope idx arg0 tok ||
+          isLitOrConst arg0 tok ||
+          exprSpineHasArg env scope idx fn0 tok
         if hd.endsWith ("." ++ leaf) then
           let pfx := (hd.dropEnd (leaf.length + 1)).toString
-          (exprMatchesProjText env scope idx arg0 pfx || exprSpineHasProj env scope idx fn0 pfx) && restOk
+          (exprMatchesProjText env scope idx arg0 pfx ||
+            exprSpineHasProj env scope idx fn0 pfx) && restOk
         else hd == leaf && !rest.isEmpty && restOk
       | _, _ => false
     | _ => false
-  private def exprSpineHasProj (env : Environment) (scope : List PureLocalDecl) (idx : Nat) (e : Expr) (pfx : String) : Bool :=
-    match e with | .app f a => exprMatchesProjText env scope idx a pfx || exprSpineHasProj env scope idx f pfx | _ => false
+  private def exprSpineHasProj (env : Environment) (scope : List PureLocalDecl) (idx : Nat)
+      (e : Expr) (pfx : String) : Bool :=
+    match e with
+    | .app f a =>
+      exprMatchesProjText env scope idx a pfx || exprSpineHasProj env scope idx f pfx
+    | _ => false
+  private def exprSpineHasArg (env : Environment) (scope : List PureLocalDecl) (idx : Nat)
+      (e : Expr) (tok : String) : Bool :=
+    match e with
+    | .app f a =>
+      let leafOf : Name → String | .str _ s => s | nm => nm.toString
+      exprMatchesProjText env scope idx a tok ||
+      (match a.consumeMData with
+       | .const an _ => leafOf an == tok || an.toString == tok
+       | .lit _ => sourceLiteralExpr? tok == some a.consumeMData
+       | _ => false) ||
+      exprSpineHasArg env scope idx f tok
+    | _ => false
 end
 
 /-- Whole-identifier token replacement (pure, total, well-founded; zero regex). -/
