@@ -2200,10 +2200,12 @@ def runDoctrineCheckWith (ops : DoctrineOps) (repoRoot : System.FilePath)
   let some disc ← discoverBuildGraphWith ops repoRoot pkgScope | return .clean (.empty .unnamed)
   if let v :: vs := checkBuildGraphSnapshot disc.snapshot then return .violations (v :: vs)
   if disc.checkedModules.isEmpty then return .clean (.empty disc.snapshot.packageName)
-  let (ir, ol) := (disc.buildDir / "ir", disc.buildDir / "lib" / "lean")
+  let ir := disc.buildDir / "ir"
+  let ol := disc.buildDir / "lib" / "lean"
   let slot? ← runE do
     let bin ← IO.FS.realPath (← IO.appPath)
-    let (md, lk) := (← bin.metadata, ← IO.FS.realPath ⟨← ops.resolveLakeBin⟩)
+    let md ← bin.metadata
+    let lk ← IO.FS.realPath ⟨← ops.resolveLakeBin⟩
     let ps := disc.checkedModules.flatMap (fun m => modArts ir ol m.raw) ++
       [disc.repoRoot / "subtrees.tsv", disc.repoRoot / "docs/invariants.md"] ++
       (["lakefile.toml", "lean-toolchain", "lake-manifest.json", ".lake/package-overrides.json",
