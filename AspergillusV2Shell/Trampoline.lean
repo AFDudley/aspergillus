@@ -76,9 +76,6 @@ private def runDoctrine (repo : TargetRepo) : IO Event := do
   | .ok (.violations (v :: vs)) => pure (.doctrineViolations ⟨v, vs⟩)
   | .ok (.clean summary) => pure (.doctrineClean summary.toCleanReport)
 
-private def protectedNameSetOf (names : List Lean.Name) : Std.HashSet String :=
-  names.foldl (fun s n => s.insert n.toString) {}
-
 private def buildTemperAuditEvent (loaded : LoadedRepoEnv)
     (targetMods : List NonEmptyText) (protectedRootCount : Nat) (certVerdict : CertVerdict)
     (protectedClosureNames : List Lean.Name)

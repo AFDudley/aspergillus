@@ -250,6 +250,10 @@ private def hasInstanceStatePrefix (insts : Lean.Meta.Instances) : Lean.Name →
   | nm@(.str p _) => insts.instanceNames.contains nm || hasInstanceStatePrefix insts p
   | nm@(.num p _) => insts.instanceNames.contains nm || hasInstanceStatePrefix insts p
 
+/-- Build the string lookup set of protected declaration names for dead-private analysis. -/
+def protectedNameSetOf (names : List Lean.Name) : Std.HashSet String :=
+  names.foldl (fun s n => s.insert n.toString) {}
+
 /-- True iff `nm` (by user name or exact kernel name) belongs to `protectedNames`. -/
 private def isProtectedDecl (protectedNames : Std.HashSet String) (nm : Lean.Name) : Bool :=
   protectedNames.contains (KernelEnv.userName nm).toString ||
