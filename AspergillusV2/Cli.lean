@@ -27,11 +27,11 @@ inductive OutputMode where
   | json
   deriving Repr, BEq, DecidableEq
 
-/-- Closed CLI subcommands. -/
+/-- Closed CLI subcommands (strictly read-only verification & extraction). -/
 inductive CliSubcommand where
   | check
-  | temper
   | budget
+  | themes
   deriving Repr, BEq, DecidableEq
 
 /-- Backward-compatible alias for `CliSubcommand`. -/
@@ -45,17 +45,10 @@ inductive GlobalFlag where
   | json
   deriving Repr, BEq, DecidableEq
 
-/-- Closed subcommand flags accepted by `check` (`--package` is also accepted by `temper`). -/
+/-- Closed subcommand flags accepted by `check` (`--package` is also accepted by `themes`). -/
 inductive CheckFlag where
   | package
   | replayExternal
-  deriving Repr, BEq, DecidableEq
-
-/-- Closed subcommand flags accepted by `temper`. -/
-inductive TemperFlag where
-  | check
-  | module
-  | noRebuild
   deriving Repr, BEq, DecidableEq
 
 /-- Closed subcommand flags accepted by `budget`. -/
@@ -65,45 +58,17 @@ inductive BudgetFlag where
   | cap
   deriving Repr, BEq, DecidableEq
 
-/-- Closed execution mode for `temper`. -/
-inductive TemperMode where
-  | checkOnly
-  | apply
-  deriving Repr, BEq, DecidableEq
-
-/-- Optional single-module or comma-separated batch target for `temper`. -/
-inductive ModuleSelection where
-  | allModules
-  | single (moduleName : NonEmptyText)
-  | batch  (moduleNames : NonEmpty NonEmptyText)
-  deriving Repr, BEq, DecidableEq
-
-namespace ModuleSelection
-
-def toList : ModuleSelection → List NonEmptyText
-  | .allModules => []
-  | .single m   => [m]
-  | .batch ms   => ms.toList
-
-end ModuleSelection
-
-/-- Whether mutating `temper` runs the final repo-wide `lake build` and `Certificate` check. -/
-inductive RebuildPolicy where
-  | rebuildAndVerify
-  | skipRebuild
-  deriving Repr, BEq, DecidableEq
-
 namespace CliSubcommand
 
 def token : CliSubcommand → String
   | .check  => "check"
-  | .temper => "temper"
   | .budget => "budget"
+  | .themes => "themes"
 
 def summary : CliSubcommand → String
   | .check  => "Run TypeDoctrine over a repository (default: current directory)"
-  | .temper => "Audit or deterministically temper a repository (use --check for read-only audit)"
   | .budget => "Measure added Lean CST nodes between --base-dir and --target-dir against a cap"
+  | .themes => "Extract coupled (def + theorem) and repeated closed-have themes (read-only)"
 
 end CliSubcommand
 
@@ -130,24 +95,10 @@ def token : CheckFlag → String
   | .replayExternal => "--replay-external"
 
 def description : CheckFlag → String
-  | .package        => "Check or temper a single workspace package subdirectory (relative path)"
+  | .package        => "Check or inspect a single workspace package subdirectory (relative path)"
   | .replayExternal => "Also kernel-replay cached pinned external dependencies"
 
 end CheckFlag
-
-namespace TemperFlag
-
-def token : TemperFlag → String
-  | .check     => "--check"
-  | .module    => "--module"
-  | .noRebuild => "--no-rebuild"
-
-def description : TemperFlag → String
-  | .check     => "Read-only audit over Dedupe, contraction candidates, and Certificate (exit 1 if findings exist)"
-  | .module    => "Run temper on a single module or comma-separated batch (isolated worker / targeted pass)"
-  | .noRebuild => "Skip repo-wide lake build and Certificate reload (used by parent-orchestrated workers)"
-
-end TemperFlag
 
 namespace BudgetFlag
 
@@ -163,7 +114,7 @@ def description : BudgetFlag → String
 
 end BudgetFlag
 
-def allSubcommands : List CliSubcommand := [.check, .temper, .budget]
+def allSubcommands : List CliSubcommand := [.check, .budget, .themes]
 
 @[simp] theorem mem_allSubcommands (c : CliSubcommand) : c ∈ allSubcommands := by
   cases c <;> simp [allSubcommands]
@@ -183,13 +134,6 @@ def allCheckFlags : List CheckFlag := [.package, .replayExternal]
   cases f <;> simp [allCheckFlags]
 
 theorem allCheckFlags_nodup : allCheckFlags.Nodup := by decide
-
-def allTemperFlags : List TemperFlag := [.check, .module, .noRebuild]
-
-@[simp] theorem mem_allTemperFlags (f : TemperFlag) : f ∈ allTemperFlags := by
-  cases f <;> simp [allTemperFlags]
-
-theorem allTemperFlags_nodup : allTemperFlags.Nodup := by decide
 
 def allBudgetFlags : List BudgetFlag := [.baseDir, .targetDir, .cap]
 
@@ -224,26 +168,23 @@ theorem lookupToken_eq_none {α : Type} {tokenOf : α → String} {table : List 
     lookupToken CheckFlag.token allCheckFlags f.token = some f := by
   cases f <;> decide
 
-@[simp] theorem lookupToken_temperFlag (f : TemperFlag) :
-    lookupToken TemperFlag.token allTemperFlags f.token = some f := by
-  cases f <;> decide
-
 @[simp] theorem lookupToken_budgetFlag (f : BudgetFlag) :
     lookupToken BudgetFlag.token allBudgetFlags f.token = some f := by
   cases f <;> decide
 
 /-- `--help` text, derived directly from `allSubcommands`, `allGlobalFlags`, `allCheckFlags`,
-    `allTemperFlags`, and `allBudgetFlags`. -/
+    and `allBudgetFlags`. -/
 def helpText : String :=
   String.intercalate "\n" (
-    [ "aspergillus v2 — pure Lean 4.35.0 doctrine checker & deterministic temperer"
+    [ "aspergillus v2 — pure Lean 4.35.0 doctrine checker, CST budget oracle & theme extractor"
     , ""
     , "Usage:"
     , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.check.token} [{CheckFlag.package.token} SUBDIR] [{CheckFlag.replayExternal.token}] [REPO_PATH]"
-    , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.temper.token} [{TemperFlag.check.token}] [{TemperFlag.module.token} MODULE] [{TemperFlag.noRebuild.token}] [{CheckFlag.package.token} SUBDIR] [REPO_PATH]"
     , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.budget.token} " ++
       s!"{BudgetFlag.baseDir.token} DIR {BudgetFlag.targetDir.token} DIR " ++
       s!"[{BudgetFlag.cap.token} N]"
+    , s!"  aspergillus [{GlobalFlag.json.token}] {CliSubcommand.themes.token} " ++
+      s!"[{CheckFlag.package.token} SUBDIR] [REPO_PATH]"
     , s!"  aspergillus {GlobalFlag.helpLong.token}"
     , ""
     , "Commands:" ]
@@ -252,8 +193,6 @@ def helpText : String :=
     ++ allGlobalFlags.map (fun f => s!"  {f.token}  {f.description}")
     ++ ["", "Check flags:"]
     ++ allCheckFlags.map (fun f => s!"  {f.token}  {f.description}")
-    ++ ["", "Temper flags:"]
-    ++ allTemperFlags.map (fun f => s!"  {f.token}  {f.description}")
     ++ ["", "Budget flags:"]
     ++ allBudgetFlags.map (fun f => s!"  {f.token}  {f.description}"))
 
@@ -281,7 +220,7 @@ def raw : CliArg → String
 
 end CliArg
 
-/-- Repository selected for `check`. -/
+/-- Repository selected for `check` or `themes`. -/
 inductive RepoSelection where
   | currentDir
   | explicit (path : NonEmptyText)
@@ -298,9 +237,8 @@ end RepoSelection
 inductive CliCommand where
   | help
   | check  (pkgScope : PackageScope) (replayExternal : ExternalReplayPolicy) (repo : RepoSelection)
-  | temper (temperMode : TemperMode) (modSel : ModuleSelection) (rebuild : RebuildPolicy)
-      (pkgScope : PackageScope) (repo : RepoSelection)
   | budget (baseDir : NonEmptyText) (targetDir : NonEmptyText) (cap : FiniteCount)
+  | themes (pkgScope : PackageScope) (repo : RepoSelection)
   deriving Repr, BEq, DecidableEq
 
 structure CliInvocation where
@@ -313,7 +251,6 @@ inductive CliParseError where
   | unknownToken (token : NonEmptyText)
   | unexpectedExtraArgs (extra : NonEmptyText)
   | emptyRepoPath
-  | missingModuleName
   | missingPackageSubDir
   | invalidPackageSubDir (detail : NonEmptyText)
   | missingBaseDir
@@ -330,7 +267,6 @@ def render : CliParseError → String
   | .unknownToken t          => s!"unrecognized argument '{t.raw}'"
   | .unexpectedExtraArgs t   => s!"unexpected extra argument '{t.raw}'"
   | .emptyRepoPath           => "repository path must not be empty"
-  | .missingModuleName       => "flag '--module' requires a non-empty module name or comma-separated batch"
   | .missingPackageSubDir    => "flag '--package' requires a relative subdirectory path"
   | .invalidPackageSubDir d  => s!"invalid '--package' subdirectory: {d.raw}"
   | .missingBaseDir          => "flag '--base-dir' requires a non-empty directory path"
@@ -383,51 +319,6 @@ def parseCheckTail (mode : OutputMode) (pkgScope : PackageScope)
         | .currentDir =>
           match NonEmptyText.parse a with
           | .ok p    => parseCheckTail mode pkgScope replayExternal (.explicit p) rest
-          | .error _ => .error .emptyRepoPath
-
-/-- Parse a `--module` value into `.single m` or `.batch ms`, rejecting empty names or segments. -/
-def parseModuleSelection (raw : String) : Except CliParseError ModuleSelection :=
-  let parts := raw.splitOn ","
-  match parts.mapM (fun s => NonEmptyText.parse s.trimAscii.toString) with
-  | .error _      => .error .missingModuleName
-  | .ok []        => .error .missingModuleName
-  | .ok [m]       => .ok (.single m)
-  | .ok (m :: ms) => .ok (.batch ⟨m, ms⟩)
-
-/-- Arguments after `temper`: optional `--check`, `--module <Name[,Name...]>`, `--no-rebuild`,
-    `--package <SUBDIR>`, `--json` anywhere, at most one repository path. -/
-def parseTemperTail (mode : OutputMode) (tMode : TemperMode)
-    (modSel : ModuleSelection) (rebuild : RebuildPolicy) (pkgScope : PackageScope)
-    (repo : RepoSelection) :
-    List String → Except CliParseError CliInvocation
-  | []        => .ok ⟨mode, .temper tMode modSel rebuild pkgScope repo⟩
-  | a :: rest =>
-    if a = GlobalFlag.json.token then
-      parseTemperTail .json tMode modSel rebuild pkgScope repo rest
-    else if a = CheckFlag.package.token then
-      match rest with
-      | []         => .error .missingPackageSubDir
-      | s :: rest' =>
-        match parsePackageSubDirArg s with
-        | .ok scope => parseTemperTail mode tMode modSel rebuild scope repo rest'
-        | .error e  => .error e
-    else
-      match lookupToken TemperFlag.token allTemperFlags a with
-      | some .check => parseTemperTail mode .checkOnly modSel rebuild pkgScope repo rest
-      | some .noRebuild => parseTemperTail mode tMode modSel .skipRebuild pkgScope repo rest
-      | some .module =>
-        match rest with
-        | [] => .error .missingModuleName
-        | m :: rest' =>
-          match parseModuleSelection m with
-          | .ok ms => parseTemperTail mode tMode ms rebuild pkgScope repo rest'
-          | .error e => .error e
-      | none =>
-        match repo with
-        | .explicit _ => .error (refuseWith .unexpectedExtraArgs a)
-        | .currentDir =>
-          match NonEmptyText.parse a with
-          | .ok p    => parseTemperTail mode tMode modSel rebuild pkgScope (.explicit p) rest
           | .error _ => .error .emptyRepoPath
 
 /-- Parse a `--cap` value strictly into a validated `FiniteCount`. -/
@@ -487,6 +378,28 @@ def parseBudgetTail (mode : OutputMode) (baseDir? targetDir? : Option NonEmptyTe
             | .error e => .error e
       | none => .error (refuseWith .unknownToken a)
 
+/-- Arguments after `themes`: optional `--package <SUBDIR>`, `--json` anywhere, and at most one
+    repository path. -/
+def parseThemesTail (mode : OutputMode) (pkgScope : PackageScope) (repo : RepoSelection) :
+    List String → Except CliParseError CliInvocation
+  | []        => .ok ⟨mode, .themes pkgScope repo⟩
+  | a :: rest =>
+    if a = GlobalFlag.json.token then parseThemesTail .json pkgScope repo rest
+    else if a = CheckFlag.package.token then
+      match rest with
+      | []         => .error .missingPackageSubDir
+      | s :: rest' =>
+        match parsePackageSubDirArg s with
+        | .ok scope => parseThemesTail mode scope repo rest'
+        | .error e  => .error e
+    else
+      match repo with
+      | .explicit _ => .error (refuseWith .unexpectedExtraArgs a)
+      | .currentDir =>
+        match NonEmptyText.parse a with
+        | .ok p    => parseThemesTail mode pkgScope (.explicit p) rest
+        | .error _ => .error .emptyRepoPath
+
 /-- Dispatch on the leading token via the closed tables. -/
 def parseFrom (mode : OutputMode) : List String → Except CliParseError CliInvocation
   | []         => .ok ⟨mode, .help⟩
@@ -499,14 +412,14 @@ def parseFrom (mode : OutputMode) : List String → Except CliParseError CliInvo
     | none =>
       match lookupToken CliSubcommand.token allSubcommands tok with
       | some .check  => parseCheckTail mode .repoRoot .localOnly .currentDir rest
-      | some .temper => parseTemperTail mode .apply .allModules .rebuildAndVerify .repoRoot .currentDir rest
       | some .budget => parseBudgetTail mode none none none rest
+      | some .themes => parseThemesTail mode .repoRoot .currentDir rest
       | none         => .error (refuseWith .unknownToken tok)
 
 /-- Total pure parser: `[]`, `-h`, `--help`, `help`,
     `[--json] check [--package SUBDIR] [--replay-external] [REPO_PATH]`,
-    `[--json] temper [--check] [--module MODULE] [--no-rebuild] [--package SUBDIR] [REPO_PATH]`,
-    `[--json] budget --base-dir DIR --target-dir DIR [--cap N]`.
+    `[--json] budget --base-dir DIR --target-dir DIR [--cap N]`,
+    `[--json] themes [--package SUBDIR] [REPO_PATH]`.
     Enforces: INV-CONTRACT-01 -/
 def parseArgs (args : List String) : Except CliParseError CliInvocation :=
   parseFrom .text args

@@ -419,7 +419,7 @@ private def topConstAttributions (e : Expr) (maxTop : Nat) : List UnfoldedConstA
 
 /-- Collect `MatcherInfo` for every matcher registered in `.olean` module entries of `env`
     across `modSet` (`loadExts := false`-safe). -/
-private def collectMatcherInfoMap (env : Environment) (modSet : Std.HashSet String) :
+def collectMatcherInfoMap (env : Environment) (modSet : Std.HashSet String) :
     Std.HashMap Name Lean.Meta.MatcherInfo :=
   env.header.moduleNames.toList.zipIdx.foldl (init := {}) fun acc (mn, idx) =>
     if modSet.contains mn.toString then
@@ -1562,6 +1562,16 @@ def defaultMinProofBloatNodes : Nat := 500
 /-- Default cap on Channel C1 `proofBloatHotspots`. -/
 def defaultMaxProofBloatHotspots : Nat := 25
 
+/-- Lower one computational definition into its `parametricIR` using precomputed `constMap`
+    and `matcherMap` (O(1) amortised setup across whole-repository scans). -/
+def lowerCompDefParametricPrepared
+    (constMap : Std.HashMap Name ConstantInfo)
+    (matcherMap : Std.HashMap Name Lean.Meta.MatcherInfo)
+    (nm : Name) (dv : DefinitionVal) : DedupeIR :=
+  let body := recoverDefBody constMap nm dv
+  let selfRecMap := buildSelfRecMap constMap nm dv
+  (lowerExpr constMap matcherMap .compDef .parametric false selfRecMap {} body).1
+
 /-- Lower one computational definition into its `parametricIR` (erasing `.implicit`/`.strictImplicit`
     type args and folding `s!"..."` `HAppend`/`ToString` chains into atomic `.interpStr` nodes). -/
 def lowerCompDefParametric (env : Environment) (targetModules : List NonEmptyText)
@@ -1569,9 +1579,7 @@ def lowerCompDefParametric (env : Environment) (targetModules : List NonEmptyTex
   let constMap := envConstMap env
   let modSet : Std.HashSet String := targetModules.foldl (fun s m => s.insert m.raw) {}
   let matcherMap := collectMatcherInfoMap env modSet
-  let body := recoverDefBody constMap nm dv
-  let selfRecMap := buildSelfRecMap constMap nm dv
-  (lowerExpr constMap matcherMap .compDef .parametric false selfRecMap {} body).1
+  lowerCompDefParametricPrepared constMap matcherMap nm dv
 
 private def exactDefGroupLe (a b : ExactDefCloneGroup) : Bool :=
   let aFirst := match a.members with | m :: _ => (m.moduleName.raw, m.declName.raw) | [] => ("", "")

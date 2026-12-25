@@ -18,7 +18,7 @@ import AspergillusV2.Types.Values.Count
 import AspergillusV2.Types.Domain
 import AspergillusV2.ShellSupport
 import AspergillusV2.WorkspaceLayout
-import AspergillusV2.Temper.CacheKey
+import AspergillusV2.CacheKey
 
 /-!
   Parameterized Lake build-graph + `Lean.Environment` loader and `AspergillusV2.TypeDoctrine` /
@@ -49,7 +49,7 @@ open AspergillusV2.Types.Domain
 open AspergillusV2.TypeDoctrine
 open AspergillusV2.ShellSupport
 open AspergillusV2.WorkspaceLayout
-open AspergillusV2.Temper.CacheKey (computeCheckVerdictKey)
+open AspergillusV2.CacheKey (computeCheckVerdictKey)
 
 export AspergillusV2.ShellSupport (CleanSummary CheckOutcome)
 
@@ -1812,7 +1812,7 @@ private def inspectLoadedLeanEnvCore (ops : DoctrineOps) (xr : IO.Ref (List Syst
       let oleanPath := moduleArtifactPath pDir mn.toString ".olean"
       let h ← tryIO "kernel-replay: " envRemedy (Lake.computeBinFileHash oleanPath)
       payload := payload ++ s!"{mn.toString}\x00{h}\x00"
-    let digest := AspergillusV2.Temper.CacheKey.sha256 payload.toUTF8
+    let digest := AspergillusV2.CacheKey.sha256 payload.toUTF8
     let cacheDir ← liftIOExcept "kernel-replay: "
       (NonEmptyText.ofLiteral "set XDG_STATE_HOME or HOME to an absolute writable directory")
       (ops.resolveXdgStateSubdir "external-replay-cache")
@@ -1848,7 +1848,7 @@ private def inspectLoadedLeanEnvCore (ops : DoctrineOps) (xr : IO.Ref (List Syst
             let some d := modDigests.get? imp.module
               | throw (mkRefusal "kernel-replay: " s!"missing dep '{imp.module}'" envRemedy)
             depDs := d :: depDs
-        modDigests := modDigests.insert mn (AspergillusV2.Temper.CacheKey.computeReplayModuleKey
+        modDigests := modDigests.insert mn (AspergillusV2.CacheKey.computeReplayModuleKey
           Lean.versionString mn.toString (toString oh) depDs).raw
     let localCacheDir ← liftIOExcept "kernel-replay: " envRemedy
       (ops.resolveXdgStateSubdir "local-replay-cache")

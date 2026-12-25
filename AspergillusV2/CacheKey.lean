@@ -2,27 +2,19 @@ import AspergillusV2.Types.Values
 import AspergillusV2.Types.Values.Digest
 
 /-!
-  Pure content-addressed cache key engine (`AspergillusV2.Temper.CacheKey`).
+  Pure content-addressed SHA-256 cache key engine (`AspergillusV2.CacheKey`).
 
   Implements:
   - Total pure FIPS 180-4 SHA-256 returning a proof-carrying `ContentDigest` (zero `IO`, zero
     `Lean.Json`, zero `partial`, zero `unsafe`, zero `sorry`, zero hardcoded fuel, zero `!`,
     zero `getD`/`headD`/`getLastD`/`getDM`/`panic*`).
-  - Closed domain cache-input records (`DeclCacheRole`, `DepDigestEntry`, `ModuleCacheInputs`,
-    `DeclCacheInputs`) with zero raw primitives.
-  - Canonical length-prefixed injective preimage framing using base-128 self-delimiting varints
-    with deterministic sorting of `depDigests` and explicit domain-separation tags.
-  - Kernel-proved theorems:
-    - `encodeVarNat_append_injective`
-    - `encodeFieldBytes_append_injective`
-    - `encodeFramedFields_injective`
-    - `encodeModuleCachePreimage_injective`
-    - `encodeDeclCachePreimage_injective`
-    - `encodeModule_ne_decl`
-    - `sha256_empty` & `sha256_abc` (NIST FIPS 180-4 test vectors).
+  - Canonical length-prefixed injective preimage framing using base-128 self-delimiting varints.
+  - Per-module Merkle kernel-replay cache keys (`computeReplayModuleKey`) and check-verdict cache
+    keys (`computeCheckVerdictKey`) with kernel-proved preimage injectivity and NIST FIPS 180-4
+    test vectors (`sha256_empty`, `sha256_abc`).
 -/
 
-namespace AspergillusV2.Temper.CacheKey
+namespace AspergillusV2.CacheKey
 
 open AspergillusV2.Types.Values
 
@@ -235,70 +227,6 @@ def sha256 (bs : ByteArray) : ContentDigest :=
       rw [String.toList_ofList]
       exact bytesToHexChars_all_hex rawBytes⟩
 
-/-! ### Section 2: Closed Domain Cache Key Input Types (Zero Raw Primitives) -/
-
-/-- Closed role classification for declaration-level fixpoint caching. -/
-inductive DeclCacheRole where
-  | regular
-  | protectedDecl
-  | rewrittenOrBloated
-  deriving Repr, BEq, DecidableEq
-
-namespace DeclCacheRole
-
-/-- Exhaustive list of all `DeclCacheRole` constructors. -/
-def all : List DeclCacheRole := [.regular, .protectedDecl, .rewrittenOrBloated]
-
-/-- Canonical non-empty wire/framing tag for each `DeclCacheRole`. -/
-def code : DeclCacheRole → NonEmptyText
-  | .regular            => NonEmptyText.ofLiteral "regular"
-  | .protectedDecl      => NonEmptyText.ofLiteral "protected"
-  | .rewrittenOrBloated => NonEmptyText.ofLiteral "rewrittenOrBloated"
-
-theorem mem_all (r : DeclCacheRole) : r ∈ all := by
-  cases r <;> simp [all]
-
-theorem all_nodup : all.Nodup := by decide
-
-theorem code_injective {a b : DeclCacheRole} (h : a.code = b.code) : a = b := by
-  cases a <;> cases b <;> first | rfl | (exfalso; revert h; decide)
-
-end DeclCacheRole
-
-/-- Content digest of a single upstream imported module's `.olean` artifact. -/
-structure DepDigestEntry where
-  moduleName  : NonEmptyText
-  oleanDigest : ContentDigest
-  deriving Repr, BEq, DecidableEq
-
-/-- Full closed input record for content-addressed module-level fixpoint caching. -/
-structure ModuleCacheInputs where
-  aspergillusBinDigest     : ContentDigest
-  leanToolchainDigest      : ContentDigest
-  depDigests               : List DepDigestEntry
-  moduleSourceDigest       : ContentDigest
-  protectedRootsDigest     : ContentDigest
-  rewrittenOrBloatedDigest : ContentDigest
-  glossaryDigest           : ContentDigest
-  deriving Repr, BEq, DecidableEq
-
-/-- Full closed input record for content-addressed declaration-level fixpoint caching. -/
-structure DeclCacheInputs where
-  moduleEnvDigest  : ContentDigest
-  declName         : NonEmptyText
-  declSourceDigest : ContentDigest
-  declRole         : DeclCacheRole
-  deriving Repr, BEq, DecidableEq
-
-/-- Full closed input record for content-addressed repo-level fixpoint caching. -/
-structure RepoCacheKeyInputs where
-  aspergillusBinDigest : ContentDigest
-  leanToolchainDigest  : ContentDigest
-  lakefileDigest       : ContentDigest
-  invariantsDigest     : ContentDigest
-  glossaryDigest       : ContentDigest
-  sourceFiles          : List (NonEmptyText × ContentDigest)
-  deriving Repr, BEq, DecidableEq
 
 /-! ### Section 3: Canonical Length-Prefixed Injective Preimage Framing -/
 
@@ -401,115 +329,6 @@ private theorem strToBytes_injective {a b : String} (h : strToBytes a = strToByt
   rw [String.toUTF8_eq_toByteArray, String.toUTF8_eq_toByteArray] at hba
   exact String.toByteArray_inj.mp hba
 
-private theorem nonEmptyText_bytes_injective {a b : NonEmptyText}
-    (h : strToBytes a.raw = strToBytes b.raw) : a = b := by
-  rcases a with ⟨ra, ha⟩
-  rcases b with ⟨rb, hb⟩
-  have heq := strToBytes_injective h
-  subst heq
-  rfl
-
-private theorem contentDigest_bytes_injective {a b : ContentDigest}
-    (h : strToBytes a.raw = strToBytes b.raw) : a = b :=
-  ContentDigest.ext (strToBytes_injective h)
-
-private def depDigestEntryLe (a b : DepDigestEntry) : Bool :=
-  a.moduleName.raw < b.moduleName.raw ||
-  (a.moduleName.raw == b.moduleName.raw && a.oleanDigest.raw ≤ b.oleanDigest.raw)
-
-/-- Deterministically sort upstream module dependency digests by `(moduleName, oleanDigest)`. -/
-def sortDepDigests (deps : List DepDigestEntry) : List DepDigestEntry :=
-  deps.mergeSort depDigestEntryLe
-
-/-- Normalize `ModuleCacheInputs` by canonically sorting `depDigests`. -/
-def normalizeModuleCacheInputs (inp : ModuleCacheInputs) : ModuleCacheInputs :=
-  { inp with depDigests := sortDepDigests inp.depDigests }
-
-private def moduleDomainTag : List UInt8 := strToBytes "aspergillus-temper-mod-v1"
-private def declDomainTag : List UInt8 := strToBytes "aspergillus-temper-decl-v1"
-private def repoDomainTag : List UInt8 := strToBytes "aspergillus.temper.repo.v1"
-
-private def repoSourceEntryLe (a b : NonEmptyText × ContentDigest) : Bool :=
-  a.1.raw < b.1.raw || (a.1.raw == b.1.raw && a.2.raw ≤ b.2.raw)
-
-/-- Deterministically sort repo source file entries by `(relativePath, contentDigest)`. -/
-def sortRepoSourceFiles (files : List (NonEmptyText × ContentDigest)) :
-    List (NonEmptyText × ContentDigest) :=
-  files.mergeSort repoSourceEntryLe
-
-/-- Normalize `RepoCacheKeyInputs` by canonically sorting `sourceFiles`. -/
-def normalizeRepoCacheKeyInputs (inp : RepoCacheKeyInputs) : RepoCacheKeyInputs :=
-  { inp with sourceFiles := sortRepoSourceFiles inp.sourceFiles }
-
-private def encodeRepoSourcesBytes (files : List (NonEmptyText × ContentDigest)) : List UInt8 :=
-  encodeFramedFields (files.flatMap fun (p, d) => [strToBytes p.raw, strToBytes d.raw])
-
-private theorem repoSourcePairList_injective :
-    ∀ {xs ys : List (NonEmptyText × ContentDigest)},
-      xs.flatMap (fun (p, d) => [strToBytes p.raw, strToBytes d.raw]) =
-      ys.flatMap (fun (p, d) => [strToBytes p.raw, strToBytes d.raw]) →
-      xs = ys
-  | [], [], _ => rfl
-  | (xp, xd) :: xs, (yp, yd) :: ys, h => by
-    simp only [List.flatMap_cons, List.cons_append, List.nil_append, List.cons.injEq] at h
-    have hp := nonEmptyText_bytes_injective h.1
-    have hd := contentDigest_bytes_injective h.2.1
-    have hxs := repoSourcePairList_injective h.2.2
-    rw [hp, hd, hxs]
-
-private theorem encodeRepoSourcesBytes_injective {xs ys : List (NonEmptyText × ContentDigest)}
-    (h : encodeRepoSourcesBytes xs = encodeRepoSourcesBytes ys) : xs = ys :=
-  repoSourcePairList_injective (encodeFramedFields_injective h)
-
-private def encodeDepsBytes (deps : List DepDigestEntry) : List UInt8 :=
-  encodeFramedFields (deps.flatMap fun d => [strToBytes d.moduleName.raw, strToBytes d.oleanDigest.raw])
-
-private theorem depPairList_injective :
-    ∀ {xs ys : List DepDigestEntry},
-      xs.flatMap (fun d => [strToBytes d.moduleName.raw, strToBytes d.oleanDigest.raw]) =
-      ys.flatMap (fun d => [strToBytes d.moduleName.raw, strToBytes d.oleanDigest.raw]) →
-      xs = ys
-  | [], [], _ => rfl
-  | x :: xs, y :: ys, h => by
-    simp only [List.flatMap_cons, List.cons_append, List.nil_append, List.cons.injEq] at h
-    have hm := nonEmptyText_bytes_injective h.1
-    have hd := contentDigest_bytes_injective h.2.1
-    have hxs := depPairList_injective h.2.2
-    rcases x with ⟨xm, xd⟩; rcases y with ⟨ym, yd⟩
-    dsimp only at hm hd
-    rw [hm, hd, hxs]
-
-private theorem encodeDepsBytes_injective {xs ys : List DepDigestEntry}
-    (h : encodeDepsBytes xs = encodeDepsBytes ys) : xs = ys :=
-  depPairList_injective (encodeFramedFields_injective h)
-
-private def moduleCacheFields (inp : ModuleCacheInputs) : List (List UInt8) :=
-  let norm := normalizeModuleCacheInputs inp
-  [ moduleDomainTag
-  , strToBytes norm.aspergillusBinDigest.raw
-  , strToBytes norm.leanToolchainDigest.raw
-  , encodeDepsBytes norm.depDigests
-  , strToBytes norm.moduleSourceDigest.raw
-  , strToBytes norm.protectedRootsDigest.raw
-  , strToBytes norm.rewrittenOrBloatedDigest.raw
-  , strToBytes norm.glossaryDigest.raw ]
-
-private def declCacheFields (inp : DeclCacheInputs) : List (List UInt8) :=
-  [ declDomainTag
-  , strToBytes inp.moduleEnvDigest.raw
-  , strToBytes inp.declName.raw
-  , strToBytes inp.declSourceDigest.raw
-  , strToBytes inp.declRole.code.raw ]
-
-private def repoCacheFields (inp : RepoCacheKeyInputs) : List (List UInt8) :=
-  let norm := normalizeRepoCacheKeyInputs inp
-  [ repoDomainTag
-  , strToBytes norm.aspergillusBinDigest.raw
-  , strToBytes norm.leanToolchainDigest.raw
-  , strToBytes norm.lakefileDigest.raw
-  , strToBytes norm.invariantsDigest.raw
-  , strToBytes norm.glossaryDigest.raw
-  , encodeRepoSourcesBytes norm.sourceFiles ]
 
 private theorem list_toByteArray_injective {xs ys : List UInt8}
     (h : xs.toByteArray = ys.toByteArray) : xs = ys := by
@@ -517,105 +336,8 @@ private theorem list_toByteArray_injective {xs ys : List UInt8}
     congrArg (fun b : ByteArray => b.data.toList) h
   simpa using hd
 
-/-- Canonical length-prefixed preimage bytes for a module-level cache key. -/
-def encodeModuleCachePreimage (inp : ModuleCacheInputs) : ByteArray :=
-  (encodeFramedFields (moduleCacheFields inp)).toByteArray
 
-/-- Canonical length-prefixed preimage bytes for a declaration-level cache key. -/
-def encodeDeclCachePreimage (inp : DeclCacheInputs) : ByteArray :=
-  (encodeFramedFields (declCacheFields inp)).toByteArray
-
-/-- Canonical length-prefixed preimage bytes for a repo-level fixpoint cache key. -/
-def encodeRepoCachePreimage (inp : RepoCacheKeyInputs) : ByteArray :=
-  (encodeFramedFields (repoCacheFields inp)).toByteArray
-
-/-- Injectivity of `encodeModuleCachePreimage` up to `normalizeModuleCacheInputs`:
-    if two inputs encode to the same bytes, every normalized field is identical. -/
-theorem encodeModuleCachePreimage_injective {a b : ModuleCacheInputs}
-    (h : encodeModuleCachePreimage a = encodeModuleCachePreimage b) :
-    normalizeModuleCacheInputs a = normalizeModuleCacheInputs b := by
-  have hfields := encodeFramedFields_injective (list_toByteArray_injective h)
-  simp only [moduleCacheFields, List.cons.injEq, and_true, true_and] at hfields
-  have hbin := contentDigest_bytes_injective hfields.1
-  have htc  := contentDigest_bytes_injective hfields.2.1
-  have hdep := encodeDepsBytes_injective hfields.2.2.1
-  have hsrc := contentDigest_bytes_injective hfields.2.2.2.1
-  have hprt := contentDigest_bytes_injective hfields.2.2.2.2.1
-  have hrew := contentDigest_bytes_injective hfields.2.2.2.2.2.1
-  have hglo := contentDigest_bytes_injective hfields.2.2.2.2.2.2
-  cases na : normalizeModuleCacheInputs a
-  cases nb : normalizeModuleCacheInputs b
-  simp only [na, nb] at hbin htc hdep hsrc hprt hrew hglo
-  simp [hbin, htc, hdep, hsrc, hprt, hrew, hglo]
-
-/-- Unconditional injectivity of `encodeDeclCachePreimage`. -/
-theorem encodeDeclCachePreimage_injective {a b : DeclCacheInputs}
-    (h : encodeDeclCachePreimage a = encodeDeclCachePreimage b) : a = b := by
-  have hfields := encodeFramedFields_injective (list_toByteArray_injective h)
-  simp only [declCacheFields, List.cons.injEq, and_true, true_and] at hfields
-  have henv := contentDigest_bytes_injective hfields.1
-  have hnm  := nonEmptyText_bytes_injective hfields.2.1
-  have hsrc := contentDigest_bytes_injective hfields.2.2.1
-  have hrol := DeclCacheRole.code_injective (nonEmptyText_bytes_injective hfields.2.2.2)
-  cases a; cases b
-  dsimp only at henv hnm hsrc hrol
-  rw [henv, hnm, hsrc, hrol]
-
-/-- Domain separation: no module-level cache preimage ever collides with a declaration-level one. -/
-theorem encodeModule_ne_decl (m : ModuleCacheInputs) (d : DeclCacheInputs) :
-    encodeModuleCachePreimage m ≠ encodeDeclCachePreimage d := by
-  intro h
-  have hfields := encodeFramedFields_injective (list_toByteArray_injective h)
-  simp only [moduleCacheFields, declCacheFields, List.cons.injEq] at hfields
-  exact absurd hfields.1 (by decide)
-
-/-- Injectivity of `encodeRepoCachePreimage` up to `normalizeRepoCacheKeyInputs`:
-    if two inputs encode to the same bytes, every normalized field is identical. -/
-theorem encodeRepoCachePreimage_injective {a b : RepoCacheKeyInputs}
-    (h : encodeRepoCachePreimage a = encodeRepoCachePreimage b) :
-    normalizeRepoCacheKeyInputs a = normalizeRepoCacheKeyInputs b := by
-  have hfields := encodeFramedFields_injective (list_toByteArray_injective h)
-  simp only [repoCacheFields, List.cons.injEq, and_true, true_and] at hfields
-  have hbin := contentDigest_bytes_injective hfields.1
-  have htc  := contentDigest_bytes_injective hfields.2.1
-  have hlk  := contentDigest_bytes_injective hfields.2.2.1
-  have hinv := contentDigest_bytes_injective hfields.2.2.2.1
-  have hglo := contentDigest_bytes_injective hfields.2.2.2.2.1
-  have hsrc := encodeRepoSourcesBytes_injective hfields.2.2.2.2.2
-  cases na : normalizeRepoCacheKeyInputs a
-  cases nb : normalizeRepoCacheKeyInputs b
-  simp only [na, nb] at hbin htc hlk hinv hglo hsrc
-  simp [hbin, htc, hlk, hinv, hglo, hsrc]
-
-/-- Domain separation: no repo-level cache preimage ever collides with a module-level one. -/
-theorem encodeRepo_ne_module (r : RepoCacheKeyInputs) (m : ModuleCacheInputs) :
-    encodeRepoCachePreimage r ≠ encodeModuleCachePreimage m := by
-  intro h
-  have hfields := encodeFramedFields_injective (list_toByteArray_injective h)
-  simp only [repoCacheFields, moduleCacheFields, List.cons.injEq] at hfields
-  exact absurd hfields.1 (by decide)
-
-/-- Domain separation: no repo-level cache preimage ever collides with a declaration-level one. -/
-theorem encodeRepo_ne_decl (r : RepoCacheKeyInputs) (d : DeclCacheInputs) :
-    encodeRepoCachePreimage r ≠ encodeDeclCachePreimage d := by
-  intro h
-  have hfields := encodeFramedFields_injective (list_toByteArray_injective h)
-  simp only [repoCacheFields, declCacheFields, List.cons.injEq] at hfields
-  exact absurd hfields.1 (by decide)
-
-/-! ### Section 4: Cache Key Computation & Stamp Layout Constants -/
-
-/-- Compute the content-addressed SHA-256 cache key for a module fixpoint check. -/
-def computeModuleCacheKey (inp : ModuleCacheInputs) : ContentDigest :=
-  sha256 (encodeModuleCachePreimage inp)
-
-/-- Compute the content-addressed SHA-256 cache key for a declaration fixpoint check. -/
-def computeDeclCacheKey (inp : DeclCacheInputs) : ContentDigest :=
-  sha256 (encodeDeclCachePreimage inp)
-
-/-- Compute the content-addressed SHA-256 cache key for a repo-level fixpoint check. -/
-def computeRepoCacheKey (inp : RepoCacheKeyInputs) : ContentDigest :=
-  sha256 (encodeRepoCachePreimage inp)
+/-! ### Section 3: Replay & Check-Verdict Cache Keys -/
 
 /-- Canonical length-prefixed preimage bytes for a per-module Merkle kernel-replay cache key. -/
 def encodeReplayModulePreimage (leanVersion modName oleanHash : String)
@@ -655,62 +377,7 @@ theorem encodeCheckVerdictPreimage_injective {a b c d e f g h i j : String} {x y
 def computeCheckVerdictKey (b v l s r : String) (e : List String) : ContentDigest :=
   sha256 (encodeCheckVerdictPreimage b v l s r e)
 
-/-- Hash a canonically sorted list of strings using injective length-prefixed framing. -/
-def digestSortedStrings (xs : List String) : ContentDigest :=
-  let sorted := xs.mergeSort (· ≤ ·)
-  sha256 (encodeFramedFields (sorted.map strToBytes)).toByteArray
-
-/-- Hash sorted protected closure declaration names into a canonical `ContentDigest`. -/
-def computeProtectedRootsDigest (protectedNames : List String) : ContentDigest :=
-  digestSortedStrings protectedNames
-
-/-- Hash per-module hoist/bundle flags together with sorted bloat hotspot names. -/
-def computeRewrittenOrBloatedDigest (hasHoist hasBundle : Bool)
-    (bloatHotspots : List String) : ContentDigest :=
-  let flags := [
-    if hasHoist then "hoist=1" else "hoist=0",
-    if hasBundle then "bundle=1" else "bundle=0"
-  ]
-  digestSortedStrings (flags ++ bloatHotspots)
-
-/-- Hash the module-level environment inputs shared by all declaration-level cache keys. -/
-def computeModuleEnvDigest (binDigest tcDigest glossaryDigest : ContentDigest)
-    (depDigests : List DepDigestEntry) : ContentDigest :=
-  let sortedDeps := sortDepDigests depDigests
-  let depFields := sortedDeps.flatMap fun d =>
-    [strToBytes d.moduleName.raw, strToBytes d.oleanDigest.raw]
-  let allFields :=
-    [strToBytes "aspergillus-temper-modenv-v1",
-     strToBytes binDigest.raw,
-     strToBytes tcDigest.raw,
-     strToBytes glossaryDigest.raw] ++ depFields
-  sha256 (encodeFramedFields allFields).toByteArray
-
-/-- Subdirectory under Lake's decoded `buildDir` holding temper cache stamps. -/
-def temperCacheSubdirName : String := "aspergillus-temper-cache"
-
-/-- Format tag for the fast `aspergillus` binary identity tuple digest. -/
-def selfBinaryDigestFormatVersion : String := "aspergillus-bin-id-v1"
-
-/-- True iff `nm` belongs to a Lean sysroot library (`Init`, `Std`, `Lean`, `Lake`), already
-    uniquely determined by `leanToolchainDigest`. -/
-def isSysrootModuleName (nm : Lean.Name) : Bool :=
-  let r := nm.getRoot
-  r == `Init || r == `Std || r == `Lean || r == `Lake
-
-/-- Stamp filename for a module-level cache key. -/
-def moduleStampFileName (key : ContentDigest) : String :=
-  s!"mod-{key.raw}.stamp"
-
-/-- Stamp filename for a declaration-level cache key. -/
-def declStampFileName (key : ContentDigest) : String :=
-  s!"decl-{key.raw}.stamp"
-
-/-- Stamp filename for a repo-level fixpoint summary JSON cache entry. -/
-def repoStampFileName (key : ContentDigest) : String :=
-  s!"repo-{key.raw}.json"
-
-/-! ### Section 5: Kernel-Verified NIST FIPS 180-4 SHA-256 Test Vectors -/
+/-! ### Section 4: Kernel-Verified NIST FIPS 180-4 SHA-256 Test Vectors -/
 
 private theorem expand_add (a b idx : Nat) (w : Array UInt32) :
     expandSchedule (a + b) idx w = expandSchedule b (idx + a) (expandSchedule a idx w) := by
@@ -1292,4 +959,4 @@ def maxRepoScanDepth : Nat := 64
 def isSkippedRepoDir (name : String) : Bool :=
   name == ".lake" || name == ".git" || name == ".scratch"
 
-end AspergillusV2.Temper.CacheKey
+end AspergillusV2.CacheKey

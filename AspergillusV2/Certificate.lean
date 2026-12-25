@@ -94,11 +94,6 @@ def isAccepted : CertVerdict → Bool
   | .entailedByBridge _ => true
   | .refused _          => false
 
-def code : CertVerdict → String
-  | .unchangedExact     => "unchangedExact"
-  | .entailedByBridge _ => "entailedByBridge"
-  | .refused _          => "refused"
-
 end CertVerdict
 
 /-- Input supplying a Tier-2 strong-form entailment bridge proving `Cand.T → _BaseSnap.T`. -/

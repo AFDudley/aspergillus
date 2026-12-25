@@ -1,8 +1,9 @@
 # Agent context (`aspergillus` v2 — Pure Lean 4.35.0)
 
-This branch (`v2`) is the standalone `AspergillusV2` Lean 4.35.0 repository unifying
-`aspergillus`, `AspergillusV2`, `lean-temper`, and `lean-mend` under one pure core,
-operated strictly under `docs/process.md`.
+This branch (`v2`) is the standalone `AspergillusV2` Lean 4.35.0 pure verifier, doctrine
+checker, CST budget oracle, statement certificate, and theme extractor (`check`, `budget`,
+`themes`), operated strictly under `docs/process.md`. Rewriting lives in `exophial`, never
+in `aspergillus`.
 
 ## Mandatory reading BEFORE editing
 

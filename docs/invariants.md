@@ -120,12 +120,6 @@ Contraction, and `ExprCompression` invariants end-to-end through the compiled
 - **INV-TEMP-05** (`machine-clause`, rung: `Proof`, Contraction & ChangeSet Monotonicity):
   `Every contraction is terminating and shrinks a cst-node.`
   *(`Contraction.runContraction` terminates by well-founded rank with zero fuel, never increases `sourceBytes`, and preserves the oracle predicate; `SyntaxPatch.DisjointPatches` preserves exact byte-length accounting and `SyntaxPatch.ChangeSet` enforces strict lexicographic monotonicity.)*
-- **INV-TEMP-06** (`machine-clause`, rung: `Construction + Proof + Check`, Local Mechanical Cleanups & Combinator Hoisting):
-  `Every local-temper emits a disjoint-spans and preserves a statement-certificate.`
-  *(`AspergillusV2.Temper.Local` preserves `Certificate` protected roots across reexport deletion, emits strictly disjoint `DisjointPatches`, never emits `Eq.ndrec`/`Eq.rec`/beta-redex rebinding adapters during `aliasHypothesis` elimination, and lowers `rawScalarIfChain` ladders to `match`; `AspergillusV2.Temper.Hoist` selects pairwise non-overlapping Channel A clusters, derives collision-free longest-shared-stem identifiers, and accepts hoists strictly when both DAG and CST nodes decrease.)*
-- **INV-TEMP-07** (`machine-clause`, rung: `Proof`, Temper Fixpoint Termination & Proof-Shrink Soundness):
-  `Every temper-loop is terminating and evaluates a shrink-gate.`
-  *(The combined `Contraction → Local → Hoist → Bundle → ShrinkProof` outer loop carries a kernel well-founded lexicographic termination proof `temperFixpoint_terminates` over `(openFindingsAndClusters, totalCstNodes, totalSourceBytes)`, and `Temper.ShrinkProof.evaluateShrinkGate` accepts candidate proof replacements strictly on standard axioms, CST shrink, non-increasing proof-DAG nodes, and heartbeats within `1.10x` of baseline.)*
 
 ## 6. Formal Double Loop: Inner-Loop & Outer-Loop E2E Invariants (`process.md` §8.0, §8.4, §8.8)
 
