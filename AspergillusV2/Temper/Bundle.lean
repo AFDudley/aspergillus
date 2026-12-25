@@ -2212,4 +2212,126 @@ theorem synthesizePremiseBundleSpecs_cardinalities
     2 ≤ spec.fields.length ∧ 2 ≤ spec.members.length :=
   synthesizePremiseFromConcepts_cardinalities _ _ protectedRoots _ {} 0 _ spec hSpec
 
+/-! ### Section 6: `InfoTree` Lifted-Projection Co-Rewriting (Snelting & Tip 2000) -/
+
+/-- Target rewrite metadata for one lifted `Child.field` projection constant removed when
+    `Child` is rewritten to `extends Parent`. -/
+structure LiftedProjTarget where
+  childStruct : Lean.Name
+  parentProj  : Lean.Name
+  fieldName   : NonEmptyText
+  deriving Repr, BEq
+
+/-- Collect lifted `Child.field` constant names and parent rewrite targets across all planned
+    `extendsStruct` bundles. -/
+def collectLiftedProjTargets (specs : List ConceptBundleSpec) (results : List BundleResult) :
+    Std.HashMap Lean.Name LiftedProjTarget :=
+  .ofList <| (specs.zip results).flatMap fun
+    | (spec, .planned plan) =>
+      spec.members.flatMap fun m =>
+        match m.rewrite with
+        | .extendsStruct _ _ _ =>
+          spec.fields.map fun f =>
+            (m.declName.str f.fieldName.raw,
+              ⟨m.declName, plan.structName.str f.fieldName.raw, f.fieldName⟩)
+        | _ => []
+    | _ => []
+
+section ProjCoRewrite
+
+variable (targets : Std.HashMap Lean.Name LiftedProjTarget) (src : SourceBytes)
+
+/-- Classify one `InfoTree` node against lifted projection targets: leaves dot-notation
+    (`identProj`) and binders untouched, co-rewrites original `ident`/`explicit` references in
+    term or `simp`/`dsimp`/`simp_all`/`unfold` tactic-list position, and fails closed on
+    non-original macro spans or synthetic projection nodes. -/
+def stepProjInfo (parentKind : Lean.SyntaxNodeKind) (info : Lean.Elab.Info)
+    (acc : List RawSpanPatch) : Except String (List RawSpanPatch) := do
+  let .ofTermInfo ti := info | return acc
+  if ti.isBinder then return acc
+  let .const nm _ := KernelEnv.peelMData ti.expr | return acc
+  let some target := targets[nm]? | return acc
+  let k := ti.stx.getKind
+  if k == `Lean.Parser.Term.identProj || k == ``Lean.Parser.Term.paren ||
+     k == ``Lean.Parser.Term.typeAscription ||
+     (k == `ident && parentKind == ``Lean.Parser.Term.explicit) then
+    return acc
+  if k != `ident && k != ``Lean.Parser.Term.explicit then
+    throw "synthetic lifted projection reference"
+  if (ti.stx.getPos? true).isNone || (ti.stx.getTailPos? true).isNone then
+    throw "non-original macro span for lifted projection"
+  let some anchor := ShellSupport.mkExactAnchor? src ti.stx
+    | throw "out-of-bounds lifted projection span"
+  let txt :=
+    if k == `ident && (parentKind == ``Lean.Parser.Tactic.simp ||
+        parentKind == ``Lean.Parser.Tactic.simpAll ||
+        parentKind == ``Lean.Parser.Tactic.dsimp ||
+        parentKind == ``Lean.Parser.Tactic.unfold) then
+      s!"_root_.{target.parentProj}"
+    else
+      s!"(fun x : _root_.{target.childStruct} => x.{target.fieldName.raw})"
+  return ⟨anchor, ← SourceBytes.parse txt.toUTF8⟩ :: acc
+
+mutual
+private def collectProjRefsNode (parentKind : Lean.SyntaxNodeKind)
+    (node : Lean.PersistentArrayNode Lean.Elab.InfoTree) (acc : List RawSpanPatch) :
+    Except String (List RawSpanPatch) :=
+  match node with
+  | .node cs => cs.attach.foldlM (fun a ⟨c, _⟩ => collectProjRefsNode parentKind c a) acc
+  | .leaf vs => vs.attach.foldlM (fun a ⟨t, _⟩ => collectProjRefsTree parentKind t a) acc
+termination_by sizeOf node
+decreasing_by all_goals (have := Array.sizeOf_lt_of_mem ‹_›; simp_wf; omega)
+
+private def collectProjRefsTree (parentKind : Lean.SyntaxNodeKind) (tree : Lean.Elab.InfoTree)
+    (acc : List RawSpanPatch) : Except String (List RawSpanPatch) :=
+  match tree with
+  | .context _ inner => collectProjRefsTree parentKind inner acc
+  | .hole _ => .ok acc
+  | .node info children => do
+    let childParent :=
+      match info with
+      | .ofTacticInfo ti => ti.stx.getKind
+      | .ofTermInfo ti => if ti.stx.getKind == `ident then parentKind else ti.stx.getKind
+      | _ => parentKind
+    let acc' ← collectProjRefsNode childParent children.root
+      (← stepProjInfo targets src parentKind info acc)
+    children.tail.attach.foldlM (fun a ⟨t, _⟩ => collectProjRefsTree childParent t a) acc'
+termination_by sizeOf tree
+decreasing_by
+  all_goals
+    (try cases children)
+    (try have h := Array.sizeOf_lt_of_mem ‹_›; dsimp only at h)
+    simp_wf; omega
+end
+
+/-- Structurally walk elaborated `InfoTree`s (zero string/regex scanning, zero fuel, zero
+    `partial`) to plan verified `DisjointPatches` co-rewriting every explicit lifted `Child.field`
+    reference while leaving dot-notation untouched and failing closed on non-original spans. -/
+def planLiftedProjCoRewrites (trees : List Lean.Elab.InfoTree) : Except String DisjointPatches := do
+  let ps ← trees.foldlM (fun a t => collectProjRefsTree targets src .anonymous t a) []
+  DisjointPatches.fromList ps.eraseDups
+
+variable (parentKind : Lean.SyntaxNodeKind) (ti : Lean.Elab.TermInfo) (acc : List RawSpanPatch)
+
+/-- Dot-notation (`Lean.Parser.Term.identProj`) leaves the patch accumulator untouched. -/
+theorem stepProjInfo_identProj_untouched (hProj : ti.stx.getKind = `Lean.Parser.Term.identProj) :
+    stepProjInfo targets src parentKind (.ofTermInfo ti) acc = .ok acc := by
+  simp only [stepProjInfo]
+  split <;> try rfl
+  split <;> try rfl
+  split <;> try rfl
+  simp [hProj]; rfl
+
+/-- A non-original macro `ident` span referencing a lifted projection always fails closed. -/
+theorem stepProjInfo_nonOriginal_blocks (nm : Lean.Name) (lvls : List Lean.Level)
+    (tgt : LiftedProjTarget) (hNotBinder : ti.isBinder = false)
+    (hExpr : KernelEnv.peelMData ti.expr = .const nm lvls) (hMem : targets[nm]? = some tgt)
+    (hIdent : ti.stx.getKind = `ident) (hNotExp : parentKind ≠ ``Lean.Parser.Term.explicit)
+    (hNonOrig : ti.stx.getPos? true = none) :
+    ∃ err, stepProjInfo targets src parentKind (.ofTermInfo ti) acc = .error err := by
+  simp only [stepProjInfo, hNotBinder, hExpr, hMem, hIdent, beq_false_of_ne hNotExp, hNonOrig]
+  exact ⟨_, rfl⟩
+
+end ProjCoRewrite
+
 end AspergillusV2.Temper.Bundle

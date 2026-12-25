@@ -58,7 +58,8 @@ private def collectTargetEnv (baseEnv : Environment) (fileName : String) (src : 
     - Reuses Di-Cosmo-isomorphic existing structures in `baseEnv`.
     - Otherwise matches `glossaryText` or synthesizes a PascalCase compound (zero `_1` gensym).
     - Emits the bundled `structure` + `@[simp]` projections + `@[ext]` lemma, rewrites members
-      in topological order, elaborates in-process, and replays through the Lean kernel. -/
+      in topological order, co-rewrites lifted `Child.field` projections via Lean 4 `InfoTree`,
+      elaborates in-process, and replays through the Lean kernel. -/
 def runBundlePass (baseEnv : Environment) (fileName : String) (src : SourceBytes)
     (specs : List ConceptBundleSpec)
     (glossaryText : String := "")
@@ -71,7 +72,22 @@ def runBundlePass (baseEnv : Environment) (fileName : String) (src : SourceBytes
   let nameSpecs := specs.map (·.nameSpec)
   let resolutions := resolveConceptNames existingSigs existingNames glossary targetNamespace nameSpecs
   let results := (resolutions.zip specs).map fun (res, spec) => planConceptBundle res spec
-  let allPatches := results.flatMap BundleResult.allPatches
+  let liftedTargets := collectLiftedProjTargets specs results
+  let projPatches ←
+    if liftedTargets.isEmpty then pure []
+    else
+      let some srcStr := String.fromUTF8? src.raw | return .error "invalid UTF-8"
+      let inputCtx := Lean.Parser.mkInputContext srcStr fileName
+      let .ok (_, pSt, hdrMsgs) ← (Lean.Parser.parseHeader inputCtx).toBaseIO
+        | return .error "parseHeader failed"
+      let .ok st ← (Elab.IO.processCommands inputCtx pSt
+        (Elab.Command.mkState baseEnv {} {})).toBaseIO | return .error "InfoTree elab failed"
+      if hdrMsgs.hasErrors || st.commandState.messages.hasErrors then
+        return .error "baseline InfoTree elab failed"
+      match planLiftedProjCoRewrites liftedTargets src st.commandState.infoState.trees.toList with
+      | .error e => return .error e
+      | .ok dp => pure dp.patches
+  let allPatches := results.flatMap BundleResult.allPatches ++ projPatches
   let rewrittenDecls := results.flatMap fun
     | .planned p => p.rewrittenDecls
     | .skipped _ _ _ => []
