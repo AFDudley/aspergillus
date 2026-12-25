@@ -50,7 +50,7 @@ open AspergillusV2.Temper.Hoist
 
 /-- Closed refactoring family handled by the datatype-generic SOP pass. -/
 inductive SopFamilyKind where
-  | refinedWrapper | beqSop
+  | refinedWrapper | beqSop | codecSop
   deriving Repr, BEq, DecidableEq
 
 namespace SopFamilyKind
@@ -58,6 +58,7 @@ namespace SopFamilyKind
 def code : SopFamilyKind → NonEmptyText
   | .refinedWrapper => NonEmptyText.ofLiteral "refinedWrapper"
   | .beqSop         => NonEmptyText.ofLiteral "beqSop"
+  | .codecSop       => .ofLiteral "codecSop"
 
 end SopFamilyKind
 
@@ -176,6 +177,10 @@ inductive RefinedEditForm where
   | beqSopInst (wrapperLeaf : NonEmptyText) (visibility : DeclVisibility) (typeName : NonEmptyText)
   | beqSopEqOfBeqThm (wrapperLeaf : NonEmptyText) (header : TheoremHeader)
       (lhs rhs : QuantBinder) (hypName : NonEmptyText)
+  | codecEncode (wrapperLeaf : NonEmptyText) (visibility : DeclVisibility) (fnName : NonEmptyText)
+  | codecDecode (wrapperLeaf : NonEmptyText) (visibility : DeclVisibility) (fnName : NonEmptyText)
+  | codecRoundTrip (wrapperLeaf : NonEmptyText) (header : TheoremHeader)
+      (encFn decFn : NonEmptyText)
   deriving Repr, BEq
 
 namespace RefinedEditForm
@@ -183,7 +188,8 @@ namespace RefinedEditForm
 def wrapperLeaf : RefinedEditForm → NonEmptyText
   | .hashableInst leaf .. | .lawfulHashableInst leaf .. | .ordInst leaf ..
   | .byteArrayDecEqInst leaf .. | .refinedParse leaf .. | .parseSelfThm leaf ..
-  | .parseOkValThm leaf .. | .beqSopInst leaf .. | .beqSopEqOfBeqThm leaf .. => leaf
+  | .parseOkValThm leaf .. | .beqSopInst leaf .. | .beqSopEqOfBeqThm leaf ..
+  | .codecEncode leaf .. | .codecDecode leaf .. | .codecRoundTrip leaf .. => leaf
 
 def isoSymbolName (form : RefinedEditForm) : NonEmptyText :=
   refinedIsoSymbol form.wrapperLeaf
@@ -199,6 +205,9 @@ def combinatorName : RefinedEditForm → NonEmptyText
   | .parseOkValThm ..      => NonEmptyText.ofLiteral "rParse_ok"
   | .beqSopInst ..         => NonEmptyText.ofLiteral "sBeq"
   | .beqSopEqOfBeqThm ..   => NonEmptyText.ofLiteral "sEq"
+  | .codecEncode ..        => .ofLiteral "Prod.fst"
+  | .codecDecode ..        => .ofLiteral "Prod.snd"
+  | .codecRoundTrip ..     => .ofLiteral "EnumCodec.rt"
 
 /-- Declaration text of `form` up to (excluding) `:=`. -/
 def signatureText : RefinedEditForm → String
@@ -221,6 +230,9 @@ def signatureText : RefinedEditForm → String
     hd.render ++ lhs.render ++ " " ++ rhs.render ++ " (" ++ h.raw ++ " : (" ++
       lhs.varName.raw ++ " == " ++ rhs.varName.raw ++ ") = true) : " ++
       lhs.varName.raw ++ " = " ++ rhs.varName.raw
+  | .codecEncode _ vis fn | .codecDecode _ vis fn => vis.prefixText ++ "def " ++ fn.raw
+  | .codecRoundTrip _ hd encFn decFn =>
+    hd.render ++ "x : " ++ decFn.raw ++ " (" ++ encFn.raw ++ " x) = some x"
 
 /-- Combinator arguments following the `rIso_<wrapperLeaf>` argument. -/
 def trailingArgs : RefinedEditForm → String
@@ -228,8 +240,9 @@ def trailingArgs : RefinedEditForm → String
   | .refinedParse _ _ _ param _ _ _ err => " " ++ sopParenTy err.raw ++ " " ++ param.raw
   | .parseSelfThm _ _ x _ _ err         => " " ++ sopParenTy err.raw ++ " " ++ x.varName.raw
   | .parseOkValThm _ _ _ _ h _ _ err    => " " ++ sopParenTy err.raw ++ " " ++ h.raw
-  | .beqSopInst ..                      => ""
+  | .beqSopInst .. | .codecEncode .. | .codecDecode .. => ""
   | .beqSopEqOfBeqThm _ _ _ _ h         => " " ++ h.raw
+  | .codecRoundTrip ..                  => " x"
 
 def render (form : RefinedEditForm) : NonEmptyText :=
   NonEmptyText.ofLiteral
@@ -252,6 +265,8 @@ def slots : RefinedEditForm → List NonEmptyText
   | .beqSopInst leaf _ ty => [leaf, ty]
   | .beqSopEqOfBeqThm leaf hd lhs rhs h =>
     [leaf, hd.thmName, lhs.varName, lhs.varType, rhs.varName, rhs.varType, h]
+  | .codecEncode leaf _ fn | .codecDecode leaf _ fn => [leaf, fn]
+  | .codecRoundTrip leaf hd encFn decFn => [leaf, hd.thmName, encFn, decFn]
 
 end RefinedEditForm
 
@@ -362,11 +377,13 @@ def disjointPatchesOfPlans (plans : List GenericSopPlan) : Except String Disjoin
     `rIso_<wrapperLeaf>`. -/
 theorem sopEdit_targets_iso (e : SopRewriteEdit) :
     ∃ pre comb args : String,
-      comb ∈ ["rHash","rLHash","rOrd","rBaDecEq","rParse","rParse_self","rParse_ok","sBeq","sEq"] ∧
+      comb ∈ ["rHash", "rLHash", "rOrd", "rBaDecEq", "rParse", "rParse_self", "rParse_ok",
+        "sBeq", "sEq", "Prod.fst", "Prod.snd", "EnumCodec.rt"] ∧
       e.replacement.raw =
         (pre ++ " := " ++ comb ++ " rIso_" ++ e.form.wrapperLeaf.raw ++ args).toUTF8 := by
   have hcomb : e.form.combinatorName.raw ∈
-      ["rHash","rLHash","rOrd","rBaDecEq","rParse","rParse_self","rParse_ok","sBeq","sEq"] := by
+      ["rHash", "rLHash", "rOrd", "rBaDecEq", "rParse", "rParse_self", "rParse_ok",
+        "sBeq", "sEq", "Prod.fst", "Prod.snd", "EnumCodec.rt"] := by
     cases e.form <;> simp only [RefinedEditForm.combinatorName,
       NonEmptyText.ofLiteral, List.mem_cons, true_or, or_true]
   rw [e.rendered, show " rIso_" = " " ++ "rIso_" by decide]
@@ -406,7 +423,8 @@ theorem refinedEditForm_render_no_match_arm (form : RefinedEditForm)
       simp_all [RefinedEditForm.render, RefinedEditForm.slots, RefinedEditForm.signatureText,
         RefinedEditForm.combinatorName, RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
         RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral]
-  | refinedParse | parseSelfThm | parseOkValThm | beqSopInst | beqSopEqOfBeqThm =>
+  | refinedParse | parseSelfThm | parseOkValThm | beqSopInst | beqSopEqOfBeqThm
+  | codecEncode | codecDecode | codecRoundTrip =>
     simp_all [RefinedEditForm.render, RefinedEditForm.slots, RefinedEditForm.signatureText,
       RefinedEditForm.combinatorName, RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
       RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral, TheoremHeader.render,

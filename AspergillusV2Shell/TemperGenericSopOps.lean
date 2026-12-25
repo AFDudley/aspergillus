@@ -12,6 +12,7 @@ import AspergillusV2.Temper.GenericSop.Reflect
 import AspergillusV2.Temper.GenericSop.RefinedLib
 import AspergillusV2.Temper.GenericSop.RefinedPlan
 import AspergillusV2.Temper.GenericSop.BeqSop
+import AspergillusV2.Temper.GenericSop.CodecSop
 import AspergillusV2Shell.TemperOps
 import AspergillusV2Shell.TemperTranslateValidate
 
@@ -147,9 +148,9 @@ def applyGenericSopPass
       refinedHelperLibSrc (group.flatMap (·.needs)).eraseDups
   let (refinedPlans, rPlanSkips) := assembleRefined refinedCands
   let mkBeq := planBeqSop preEnv modName src totalBeforeCst flatCodes resolvedCmds defGuard
-  let beqPlans := mkBeq {}
+  let mkCodec := planCodecSop preEnv modName src totalBeforeCst flatCodes resolvedCmds defGuard
   let allSkips := idxSkips ++ wrapSkips ++ refinedSkips ++ rPlanSkips
-  let allPlans := refinedPlans.reverse ++ beqPlans.reverse
+  let allPlans := refinedPlans.reverse ++ (mkBeq {}).reverse ++ (mkCodec {}).reverse
   if allPlans.isEmpty then
     return .ok (src, mkGenericSopReport [] allSkips src.size src.size totalBeforeCst totalBeforeCst)
   let baseConsts := moduleConstsFromEnv preEnv modName
@@ -190,7 +191,9 @@ def applyGenericSopPass
         mkGenericSopReport allPlans allSkips src.size finalSrc.size totalBeforeCst afterCst)
     | .tvRefused refusedDecls err =>
       let filteredCands := filterRefusedSopCandidates refusedDecls refinedCands
-      let retryPlans := (assembleRefined filteredCands).1.reverse ++ (mkBeq refusedDecls).reverse
+      let retryPlans :=
+        (assembleRefined filteredCands).1.reverse ++ (mkBeq refusedDecls).reverse ++
+          (mkCodec refusedDecls).reverse
       if !retryPlans.isEmpty then
         match ← tryPlans retryPlans with
         | .accepted retrySrc retryCst =>
