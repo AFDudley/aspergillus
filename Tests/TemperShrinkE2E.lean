@@ -97,8 +97,59 @@ private def runShrinkGrindLemmasE2E (ctx : E2eCtx) : IO (Except String Unit) := 
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+private def shrinkInfoTreeNoopFixture : String :=
+r##"namespace FixtureDomain.ShrinkInfoTreeNoop
+
+theorem higher_order_witness (P : (Nat → Nat) → Prop)
+    (hId : ∀ f : Nat → Nat, (∀ x, f x = x) → P f) :
+    ∃ f : Nat → Nat, P f := by
+  try rfl
+  have hDead : 1 + 1 = 2 := rfl
+  have : 2 + 2 = 4 := rfl
+  have hLive : P (fun x => x) := hId (fun x => x) (fun _ => rfl)
+  exact ⟨fun x => x, hLive⟩
+
+end FixtureDomain.ShrinkInfoTreeNoop
+"##
+
+private def runShrinkInfoTreeNoopE2E (ctx : E2eCtx) : IO (Except String Unit) := do
+  let dir := ctx.scratch / s!"shrink-infotree-noop-{← IO.monoNanosNow}"
+  let relFile := "FixtureDomain/ShrinkInfoTreeNoop.lean"
+  let modName := `FixtureDomain.ShrinkInfoTreeNoop
+  let runTemper := ctx.ops.runCmd ctx.bin #["--json", "temper", dir.toString] "." ctx.lakeEnv
+  try
+    freshCopy ctx.template dir
+    writeRelFile dir.toString relFile shrinkInfoTreeNoopFixture
+    prependRelFile dir.toString "FixtureDomain.lean" "import FixtureDomain.ShrinkInfoTreeNoop\n"
+    mustSucceed "baseline build" (← runIn ctx.ops dir "lake" #["build"] ctx.lakeEnv)
+    IO.ofExcept ((← runCheck ctx dir).bind expectClean)
+    let beforeCst ← measureCst ctx dir relFile modName
+    let r1 ← runTemper
+    IO.ofExcept (checkTemperOk "run1" r1.stdout r1.exitCode)
+    let after ← IO.FS.readFile (dir / relFile)
+    if hasSub after "try rfl" || hasSub after "have hDead" || hasSub after "have :" then
+      return .error s!"expected no-op step and dead have bindings removed:\n{after}"
+    if !hasSub after "have hLive" then
+      return .error s!"expected live have binding preserved:\n{after}"
+    mustSucceed "post-temper build" (← runIn ctx.ops dir "lake" #["build"] ctx.lakeEnv)
+    IO.ofExcept ((← runCheck ctx dir).bind expectClean)
+    let afterCst ← measureCst ctx dir relFile modName
+    if afterCst ≥ beforeCst then
+      return .error s!"expected strict CST shrink, got {beforeCst} -> {afterCst}"
+    let r2 ← runTemper
+    IO.ofExcept (checkTemperOk "run2" r2.stdout r2.exitCode)
+    if (← IO.FS.readFile (dir / relFile)) != after then
+      return .error "Run 2 was not byte-identical"
+    return .ok ()
+  catch e =>
+    return .error s!"{e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 def jobs (ctx : E2eCtx) : List (String × IO (Except String Unit)) :=
   [("shrink-grind-lemmas / grind with subproofUsedLemmas collapses domain proof & idempotence",
-    runShrinkGrindLemmasE2E ctx)]
+    runShrinkGrindLemmasE2E ctx),
+   ("shrink-infotree-noop / InfoTree removes no-op & dead have, preserves live have",
+    runShrinkInfoTreeNoopE2E ctx)]
 
 end Tests.TemperShrinkE2E
