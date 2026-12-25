@@ -1615,14 +1615,12 @@ private def splitAppTokens (s : String) : List String :=
   let (cur, _, _, acc) :=
     s.foldl (init := ("", (0 : Nat), false, ([] : List String))) fun (cur, d, inStr, acc) c =>
       if inStr then (cur.push c, d, c != '"', acc)
-      else match c with
-      | '"' => (cur.push c, d, true, acc)
-      | '(' | '[' | '{' | '⟨' => (cur.push c, d + 1, false, acc)
-      | ')' | ']' | '}' | '⟩' => (cur.push c, d - 1, false, acc)
-      | _ =>
-        if c.isWhitespace && d == 0 then
-          ("", 0, false, if cur.isEmpty then acc else cur :: acc)
-        else (cur.push c, d, false, acc)
+      else if c == '"' then (cur.push c, d, true, acc)
+      else if "([{⟨".contains c then (cur.push c, d + 1, false, acc)
+      else if ")]}⟩".contains c then (cur.push c, d - 1, false, acc)
+      else if c.isWhitespace && d == 0 then
+        ("", 0, false, if cur.isEmpty then acc else cur :: acc)
+      else (cur.push c, d, false, acc)
   (if cur.isEmpty then acc else cur :: acc).reverse
 
 /-- True iff `fid` is bound in `scope` with macro-scope-erased name `tok` at member `idx`. -/
