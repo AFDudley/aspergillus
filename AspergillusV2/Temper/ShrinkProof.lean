@@ -10,7 +10,8 @@ import AspergillusV2.ShellSupport
   - Correct-by-construction tactic planner (`planGoalTactics`) derived strictly from each closed
     single-goal `TacticSnapshot.goalClass` (`ReflexiveHeadClass`, `GoalGroundness`,
     `ArithPresence`, `TacticSpanRole`, `UnusedLetState`, `subproofUsedLemmas`) and command CST size:
-    `rfl`, `decide`, `simp only [<subproof-used-lemmas>]`, `simp`, `simp_all`, `omega`, `grind`, `aesop`.
+    `rfl`, `decide`, `simp only [<subproof-used-lemmas>]`, `simp`, `simp_all`, `omega`, `grind`,
+    `grind [<subproof-used-lemmas>]`, `aesop`.
   - Witnessed goal/branch selection (`selectWitnessedGoalSpans`) restricting candidates strictly
     to closed, metavariable-contained `goalRoot`/`branchRoot` spans carrying a structural
     `ShrinkTargetWitness` (zero string-scraping heuristics, zero `nestedStep` probing).
@@ -47,6 +48,7 @@ inductive ShrinkTactic where
   | simpAllTac
   | omegaTac
   | grindTac
+  | grindWithLemmasTac (usedLemmas : List NonEmptyText)
   | aesopTac
   deriving Repr, BEq, DecidableEq
 
@@ -54,14 +56,15 @@ namespace ShrinkTactic
 
 /-- Strict deterministic cost rank of each lattice entry. -/
 def costRank : ShrinkTactic → Nat
-  | .rflTac        => 0
-  | .decideTac     => 1
-  | .simpOnlyTac _ => 2
-  | .simpTac       => 3
-  | .simpAllTac    => 4
-  | .omegaTac      => 5
-  | .grindTac      => 6
-  | .aesopTac      => 7
+  | .rflTac               => 0
+  | .decideTac            => 1
+  | .simpOnlyTac _        => 2
+  | .simpTac              => 3
+  | .simpAllTac           => 4
+  | .omegaTac             => 5
+  | .grindTac             => 6
+  | .grindWithLemmasTac _ => 7
+  | .aesopTac             => 8
 
 /-- Render the exact surface tactic syntax for in-process candidate probing. -/
 def render : ShrinkTactic → NonEmptyText
@@ -74,6 +77,9 @@ def render : ShrinkTactic → NonEmptyText
   | .simpAllTac    => NonEmptyText.ofLiteral "simp_all"
   | .omegaTac      => NonEmptyText.ofLiteral "omega"
   | .grindTac      => NonEmptyText.ofLiteral "grind"
+  | .grindWithLemmasTac ls =>
+    let body := String.intercalate ", " (ls.map (·.raw))
+    NonEmptyText.ofOr "grind" s!"grind [{body}]"
   | .aesopTac      => NonEmptyText.ofLiteral "aesop"
 
 /-- Correct-by-construction tactic plan derived strictly from `snap.goalClass` and `cmdCstNodes`,
@@ -85,7 +91,8 @@ def render : ShrinkTactic → NonEmptyText
     - `.simpAllTac` on `goalRoot`/`branchRoot`.
     - `.omegaTac` iff `arithPresence == .hasLinearArith`.
     - `.grindTac` on `goalRoot`/`branchRoot` (no CST size cap; tightly heartbeat-capped by
-      `probeHeartbeatCap`); `.aesopTac` strictly when `gc.aesop == .aesopImported` as well. -/
+      `probeHeartbeatCap`), followed by `.grindWithLemmasTac subproofUsedLemmas` iff
+      `!subproofUsedLemmas.isEmpty`; `.aesopTac` strictly when `gc.aesop == .aesopImported`. -/
 def planGoalTactics (snap : TacticSnapshot) (_cmdCstNodes : Nat) : List ShrinkTactic :=
   let gc := snap.goalClass
   let isRoot := gc.spanRole == .goalRoot || gc.spanRole == .branchRoot
@@ -100,10 +107,11 @@ def planGoalTactics (snap : TacticSnapshot) (_cmdCstNodes : Nat) : List ShrinkTa
   let omegaPart := if gc.arithPresence == .hasLinearArith then [ShrinkTactic.omegaTac] else []
   let heavyPart :=
     if isRoot then
-      if gc.aesop == .aesopImported then
-        [ShrinkTactic.grindTac, ShrinkTactic.aesopTac]
-      else
-        [ShrinkTactic.grindTac]
+      ShrinkTactic.grindTac ::
+        ((if !gc.subproofUsedLemmas.isEmpty then
+            [ShrinkTactic.grindWithLemmasTac gc.subproofUsedLemmas]
+          else []) ++
+         (if gc.aesop == .aesopImported then [ShrinkTactic.aesopTac] else []))
     else []
   rflPart ++ decidePart ++ simpOnlyPart ++ simpPart ++ simpAllPart ++ omegaPart ++ heavyPart
 
@@ -131,25 +139,39 @@ theorem planGoalTactics_cost_sorted (snap : TacticSnapshot) (cmdCstNodes : Nat) 
       (fun a b => a.costRank < b.costRank) := by split <;> simp
   have h4 : (if gc.arithPresence == .hasLinearArith then [ShrinkTactic.omegaTac] else []).Pairwise
       (fun a b => a.costRank < b.costRank) := by split <;> simp
-  have h5 : (if isRoot then
-      (if gc.aesop == .aesopImported then [ShrinkTactic.grindTac, ShrinkTactic.aesopTac]
-       else [ShrinkTactic.grindTac]) else []).Pairwise
-      (fun a b => a.costRank < b.costRank) := by
+  let heavy :=
+    if isRoot then
+      ShrinkTactic.grindTac ::
+        ((if !gc.subproofUsedLemmas.isEmpty then
+            [ShrinkTactic.grindWithLemmasTac gc.subproofUsedLemmas]
+          else []) ++
+         (if gc.aesop == .aesopImported then [ShrinkTactic.aesopTac] else []))
+    else []
+  have h5 : heavy.Pairwise (fun a b => a.costRank < b.costRank) := by
+    dsimp only [heavy]
     split
-    · split <;> simp [ShrinkTactic.costRank]
+    · refine List.pairwise_cons.mpr ⟨?_, ?_⟩
+      · intro b hb
+        rcases List.mem_append.mp hb with hb | hb <;>
+          (split at hb <;> simp_all [ShrinkTactic.costRank])
+      · refine pairwise_append_strict _ (by split <;> simp) (by split <;> simp) ?_
+        intro a ha b hb
+        split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank]
     · simp
   have h01 := pairwise_append_strict _ h0 h1 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
   have h23 := pairwise_append_strict _ h2 h3 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
   have h3a4 := pairwise_append_strict _ h3a h4 (by intro a ha b hb; split at ha <;> split at hb <;> simp_all [ShrinkTactic.costRank])
+  have hHeavyGe : ∀ b ∈ heavy, 6 ≤ b.costRank := by
+    intro b hb
+    dsimp only [heavy] at hb
+    split at hb <;> simp_all
+    rcases hb with rfl | ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> simp [ShrinkTactic.costRank]
   have h3a45 := pairwise_append_strict _ h3a4 h5 (by
     intro a ha b hb
     have haLt : a.costRank ≤ 5 := by
       rcases List.mem_append.mp ha with ha | ha <;>
         (split at ha <;> simp_all [ShrinkTactic.costRank])
-    have hbGe : 6 ≤ b.costRank := by
-      split at hb <;> simp_all
-      split at hb <;> simp_all [ShrinkTactic.costRank]
-      rcases hb with rfl | rfl <;> decide
+    have hbGe := hHeavyGe b hb
     omega)
   have h0123 := pairwise_append_strict _ h01 h23 (by
     intro a ha b hb
@@ -164,9 +186,7 @@ theorem planGoalTactics_cost_sorted (snap : TacticSnapshot) (cmdCstNodes : Nat) 
       rcases List.mem_append.mp hb with hb | hb
       · rcases List.mem_append.mp hb with hb | hb <;>
           (split at hb <;> simp_all [ShrinkTactic.costRank])
-      · split at hb <;> simp_all
-        split at hb <;> simp_all [ShrinkTactic.costRank]
-        rcases hb with rfl | rfl <;> decide
+      · have := hHeavyGe b hb; omega
     omega)
   simpa only [List.append_assoc] using hAll
 
@@ -188,7 +208,7 @@ theorem planGoalTactics_no_rfl_of_nonReflexive (snap : TacticSnapshot) (cmdCstNo
   · exact not_mem_ite_list (by simp) h3
   · exact not_mem_ite_list (by simp) h3a
   · exact not_mem_ite_list (by simp) h4
-  · exact not_mem_ite_list (by split <;> simp) h5
+  · exact not_mem_ite_list (by simp) h5
 
 /-- Open goals with free variables or metavariables never receive `.decideTac`.
     Enforces: INV-TEMP-07 -/
@@ -204,7 +224,7 @@ theorem planGoalTactics_no_decide_of_open (snap : TacticSnapshot) (cmdCstNodes :
   · exact not_mem_ite_list (by simp) h3
   · exact not_mem_ite_list (by simp) h3a
   · exact not_mem_ite_list (by simp) h4
-  · exact not_mem_ite_list (by split <;> simp) h5
+  · exact not_mem_ite_list (by simp) h5
 
 /-- Non-arithmetic goals (with no arithmetic local hypotheses) never receive `.omegaTac`.
     Enforces: INV-TEMP-07 -/
@@ -220,17 +240,19 @@ theorem planGoalTactics_no_omega_of_nonArith (snap : TacticSnapshot) (cmdCstNode
   · exact not_mem_ite_list (by simp) h3
   · exact not_mem_ite_list (by simp) h3a
   · exact not_mem_ite_list (by simp) h4
-  · exact not_mem_ite_list (by split <;> simp) h5
+  · exact not_mem_ite_list (by simp) h5
 
-/-- Heavy search tactics (`.grindTac`, `.aesopTac`) are never planned for `nestedStep` spans.
+/-- Heavy search tactics (`.grindTac`, `.grindWithLemmasTac _`, `.aesopTac`) are never planned
+    for `nestedStep` spans.
     Enforces: INV-TEMP-07 -/
 theorem planGoalTactics_no_heavy_on_nested (snap : TacticSnapshot) (cmdCstNodes : Nat)
     (h : snap.goalClass.spanRole = .nestedStep) :
     ShrinkTactic.grindTac ∉ planGoalTactics snap cmdCstNodes ∧
+    (∀ ls, ShrinkTactic.grindWithLemmasTac ls ∉ planGoalTactics snap cmdCstNodes) ∧
     ShrinkTactic.aesopTac ∉ planGoalTactics snap cmdCstNodes := by
   have hG : (snap.goalClass.spanRole == .goalRoot) = false := by rw [h]; rfl
   have hB : (snap.goalClass.spanRole == .branchRoot) = false := by rw [h]; rfl
-  constructor <;>
+  refine ⟨?_, fun ls => ?_, ?_⟩ <;>
   · simp only [planGoalTactics, hG, hB, Bool.false_or, Bool.false_eq_true,
       ↓reduceIte, List.append_nil, List.mem_append]
     rintro ((((h1 | h2) | h3) | h4) | h5)
@@ -240,13 +262,40 @@ theorem planGoalTactics_no_heavy_on_nested (snap : TacticSnapshot) (cmdCstNodes 
     · exact not_mem_ite_list (by simp) h4
     · exact not_mem_ite_list (by simp) h5
 
+/-- `.grindWithLemmasTac` is never planned when `subproofUsedLemmas` is empty.
+    Enforces: INV-TEMP-07 -/
+theorem planGoalTactics_no_grindWithLemmas_of_empty (snap : TacticSnapshot) (cmdCstNodes : Nat)
+    (ls : List NonEmptyText) (h : snap.goalClass.subproofUsedLemmas = []) :
+    ShrinkTactic.grindWithLemmasTac ls ∉ planGoalTactics snap cmdCstNodes := by
+  simp only [planGoalTactics, h, List.isEmpty_nil, Bool.not_true, Bool.false_eq_true,
+    ↓reduceIte, List.nil_append, List.mem_append]
+  rintro ((((((hm | hm) | hm) | hm) | hm) | hm) | hm)
+  all_goals first | exact List.not_mem_nil hm | exact not_mem_ite_list (by simp) hm
+
+/-- Root/branch spans with non-empty `subproofUsedLemmas` receive `.grindWithLemmasTac`.
+    Enforces: INV-TEMP-07 -/
+theorem planGoalTactics_has_grindWithLemmas_of_root_nonEmpty (snap : TacticSnapshot)
+    (cmdCstNodes : Nat)
+    (hRoot : snap.goalClass.spanRole = .goalRoot ∨ snap.goalClass.spanRole = .branchRoot)
+    (hNonEmpty : snap.goalClass.subproofUsedLemmas ≠ []) :
+    ShrinkTactic.grindWithLemmasTac snap.goalClass.subproofUsedLemmas ∈
+      planGoalTactics snap cmdCstNodes := by
+  have hIsRoot :
+      (snap.goalClass.spanRole == .goalRoot || snap.goalClass.spanRole == .branchRoot) = true := by
+    rcases hRoot with h | h <;> rw [h] <;> rfl
+  have hNe : (!snap.goalClass.subproofUsedLemmas.isEmpty) = true := by
+    cases hLs : snap.goalClass.subproofUsedLemmas with
+    | nil => exact absurd hLs hNonEmpty
+    | cons _ _ => rfl
+  simp [planGoalTactics, hIsRoot, hNe]
+
 /-- Environments that do not import `Aesop` never receive `.aesopTac`.
     Enforces: INV-TEMP-07 -/
 theorem planGoalTactics_no_aesop_of_unimported (snap : TacticSnapshot) (cmdCstNodes : Nat)
     (h : snap.goalClass.aesop = .noAesop) :
     ShrinkTactic.aesopTac ∉ planGoalTactics snap cmdCstNodes := by
   have hNo : (snap.goalClass.aesop == .aesopImported) = false := by rw [h]; rfl
-  simp only [planGoalTactics, hNo, Bool.false_eq_true, ↓reduceIte, List.mem_append]
+  simp only [planGoalTactics, hNo, Bool.false_eq_true, ↓reduceIte, List.append_nil, List.mem_append]
   rintro ((((((h1 | h2) | h3) | h3a) | h4) | h5) | h6)
   · exact not_mem_ite_list (by simp) h1
   · exact not_mem_ite_list (by simp) h2
@@ -257,11 +306,12 @@ theorem planGoalTactics_no_aesop_of_unimported (snap : TacticSnapshot) (cmdCstNo
   · exact not_mem_ite_list (by simp) h6
 
 /-- Strict deterministic per-tactic heartbeat cap for candidate probing:
-    cheap tactics get up to `max 25000 (origHb * 2)`, while heavy search tactics (`grind`, `aesop`)
-    are tightly capped at `min 35000 (max 10000 (origHb * 11 / 10 + 2000))`. -/
+    cheap tactics get up to `max 25000 (origHb * 2)`, while heavy search tactics
+    (`grind`, `grind [...]`, `aesop`) are tightly capped at
+    `min 35000 (max 10000 (origHb * 11 / 10 + 2000))`. -/
 def probeHeartbeatCap (tac : ShrinkTactic) (origHb maxHeartbeatsPerProbe : Nat) : Nat :=
   match tac with
-  | .grindTac | .aesopTac =>
+  | .grindTac | .grindWithLemmasTac _ | .aesopTac =>
     Nat.min 35000 (Nat.max 10000 ((origHb * 11) / 10 + 2000))
   | .rflTac | .decideTac | .simpOnlyTac _ | .simpTac | .simpAllTac | .omegaTac =>
     Nat.min maxHeartbeatsPerProbe (Nat.max 25000 (origHb * 2))

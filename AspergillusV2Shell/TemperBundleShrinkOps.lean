@@ -213,20 +213,54 @@ private def checkCmdAxiomsAndReplay (baseEnv : Environment)
     let introduced ← checkAxiomsSubset rEnv beforeAxioms
     return if introduced.isEmpty then .standardOnly else .nonStandard introduced
 
+/-- Register one non-instance, non-redundant theorem or definition unfolding lemma into
+    `params.extra` for `grind [...]` probing; returns `none` when skipped or unpatternable. -/
+private def addGrindLemmaParam (env : Environment) (params : Meta.Grind.Params)
+    (lemmaText : NonEmptyText) : MetaM (Option Meta.Grind.Params) := do
+  let rawNm := parseDottedName lemmaText.raw
+  let nm := if env.contains rawNm then rawNm else Lean.mkPrivateName env rawNm
+  if !env.contains nm || (← Meta.Grind.grindExt.isEMatchTheorem nm) then
+    return none
+  match env.find? nm with
+  | some (.thmInfo _) =>
+    try
+      let thm ← Meta.Grind.mkEMatchTheoremAndSuggest .missing nm params.symPrios false
+        (isParam := true)
+      return some { params with extra := params.extra.push thm }
+    catch _ =>
+      return none
+  | some (.defnInfo _) =>
+    if ← Meta.isInstance nm then
+      return none
+    try
+      match ← Meta.Grind.mkEMatchEqTheoremsForDef? nm with
+      | some thms =>
+        if thms.isEmpty then return none
+        return some { params with extra := thms.foldl (·.push ·) params.extra }
+      | none => return none
+    catch _ =>
+      return none
+  | _ =>
+    return none
+
 /-- Direct `MetaM` subgoal pre-filter executed against the exact `TacticInfo` `(mctxBefore,
-    goalMVarId)` snapshot. Returns `(closed, deltaHb)` where `closed = true` iff the candidate
-    tactic closes `goalMVarId` in `MetaM` with zero remaining subgoals, and `deltaHb` is the
-    exact deterministic raw heartbeats consumed (charged against `cmdHbBudget`). -/
+    goalMVarId)` snapshot. Returns `(closed, deltaHb, refinedLemmas?)` where `closed = true` iff
+    the candidate tactic closes `goalMVarId` in `MetaM` with zero remaining subgoals, `deltaHb` is
+    the exact deterministic raw heartbeats consumed (charged against `cmdHbBudget`), and
+    `refinedLemmas?` carries the valid E-match lemmas for `.grindWithLemmasTac`. -/
 private def probeGoalInMetaM (fileName : String) (env : Environment)
-    (goalCtx : GoalProbeContext) (tac : ShrinkTactic) (origHb hbCap : Nat) : IO (Bool × Nat) := do
+    (goalCtx : GoalProbeContext) (tac : ShrinkTactic) (origHb hbCap : Nat) :
+    IO (Bool × Nat × Option (List NonEmptyText)) := do
   if (goalCtx.mctxBefore.findDecl? goalCtx.goalMVarId).isNone then
-    return (false, 0)
+    return (false, 0, none)
   let g := goalCtx.goalMVarId
   let hb0 ← IO.getNumHeartbeats
   let rawHbLimit :=
     match tac with
-    | .grindTac | .aesopTac => Nat.min (hbCap * 1000) (Nat.max 2000000 (origHb * 2))
-    | _                     => Nat.min (hbCap * 1000) (Nat.max 2000000 (origHb * 4))
+    | .grindTac | .grindWithLemmasTac _ | .aesopTac =>
+      Nat.min (hbCap * 1000) (Nat.max 2000000 (origHb * 2))
+    | _ =>
+      Nat.min (hbCap * 1000) (Nat.max 2000000 (origHb * 4))
   let coreCtx : Core.Context := {
     fileName       := fileName
     fileMap        := FileMap.ofString ""
@@ -237,6 +271,7 @@ private def probeGoalInMetaM (fileName : String) (env : Environment)
   }
   let coreState : Core.State := { env := env }
   let metaState : Meta.State := { mctx := goalCtx.mctxBefore }
+  let refinedRef ← IO.mkRef (none : Option (List NonEmptyText))
   let action : MetaM Bool := do
     match tac with
     | .aesopTac =>
@@ -314,12 +349,30 @@ private def probeGoalInMetaM (fileName : String) (env : Environment)
         return res.failure?.isNone
       catch _ =>
         return false
+    | .grindWithLemmasTac ls =>
+      try
+        let mut params ← Meta.Grind.mkDefaultParams {}
+        let mut validRev : List NonEmptyText := []
+        for lemmaText in ls do
+          if let some nextParams ← addGrindLemmaParam env params lemmaText then
+            params := nextParams
+            validRev := lemmaText :: validRev
+        if validRev.isEmpty then
+          return false
+        let res ← Meta.Grind.main g params
+        if res.failure?.isNone then
+          refinedRef.set (some validRev.reverse)
+          return true
+        return false
+      catch _ =>
+        return false
   let res ← (action.toIO coreCtx coreState {} metaState).toBaseIO
   let hb1 ← IO.getNumHeartbeats
   let deltaHb := hb1 - hb0
+  let refined? ← refinedRef.get
   match res with
-  | .ok (closed, _, _) => return (closed, deltaHb)
-  | .error _ => return (false, deltaHb)
+  | .ok (closed, _, _) => return (closed, deltaHb, refined?)
+  | .error _ => return (false, deltaHb, none)
 
 /-- Elaborate a single command slice in-process via `Lean.Elab.IO.processCommands` (zero
     `elabCommandTopLevel`, zero `evalTactic`, zero `runParserCategory`, 100% `check`-clean)
@@ -386,8 +439,22 @@ private def tryProbeCommandLattice (fileName : String)
     if curHbUsed ≥ hbBudget then
       break
     let hbCap := ShrinkTactic.probeHeartbeatCap tac origHb maxHeartbeatsPerProbe
+    let mut effTac := tac
+    -- Direct `MetaM` subgoal pre-filter: reject failing probes in microseconds without
+    -- re-elaborating the entire theorem command via `Elab.IO.processCommands`, charging the
+    -- exact consumed raw heartbeats against `curHbUsed`.
+    let metaPreChecked := match tac with | .grindWithLemmasTac _ => true | _ => false
+    if metaPreChecked then
+      if let some goalCtx := goalCtx? then
+        let (metaOk, metaHb, refined?) ←
+          probeGoalInMetaM fileName preCmdState.env goalCtx tac origHb hbCap
+        curHbUsed := curHbUsed + metaHb
+        if !metaOk then
+          continue
+        if let some ls := refined? then
+          effTac := .grindWithLemmasTac ls
     let patch ←
-      match parseSpanPatch snap.span tac.render.raw with
+      match parseSpanPatch snap.span effTac.render.raw with
       | .ok p => pure p
       | .error _ => continue
     let candSrc ←
@@ -402,16 +469,14 @@ private def tryProbeCommandLattice (fileName : String)
     let candCstNodes := countSyntaxNodes candStx
     if !(candCstNodes < curMetrics.cstNodes.val) then
       continue
-    -- Direct `MetaM` subgoal pre-filter: reject failing probes in microseconds without
-    -- re-elaborating the entire theorem command via `Elab.IO.processCommands`, charging the
-    -- exact consumed raw heartbeats against `curHbUsed`.
-    match goalCtx? with
-    | some goalCtx =>
-      let (metaOk, metaHb) ← probeGoalInMetaM fileName preCmdState.env goalCtx tac origHb hbCap
-      curHbUsed := curHbUsed + metaHb
-      if !metaOk then
-        continue
-    | none => pure ()
+    if !metaPreChecked then
+      match goalCtx? with
+      | some goalCtx =>
+        let (metaOk, metaHb, _) ← probeGoalInMetaM fileName preCmdState.env goalCtx tac origHb hbCap
+        curHbUsed := curHbUsed + metaHb
+        if !metaOk then
+          continue
+      | none => pure ()
     -- Since `ShrinkGateHolds` unconditionally rejects candidates > `1.10 × origHb`, cap the
     -- command re-elaboration right above `1.20 × origHb` (`maxHeartbeats` is in thousands).
     let cmdElabHbCap := Nat.min hbCap (Nat.max 500 ((origHb * 12) / 10000 + 200))
@@ -439,12 +504,12 @@ private def tryProbeCommandLattice (fileName : String)
     | .accepted =>
       if hGate : ShrinkGateHolds curMetrics afterMetrics then
         let replBytes :=
-          match SourceBytes.parse tac.render.raw.toUTF8 with
+          match SourceBytes.parse effTac.render.raw.toUTF8 with
           | .ok sb => sb
           | .error _ => SourceBytes.empty
         let accItem : AcceptedShrink := {
           span        := snap.span
-          tactic      := tac
+          tactic      := effTac
           replacement := replBytes
           before      := curMetrics
           after       := afterMetrics
@@ -454,7 +519,7 @@ private def tryProbeCommandLattice (fileName : String)
     | .rejected rs =>
       rejected := {
         span    := snap.span
-        tactic  := tac
+        tactic  := effTac
         before  := curMetrics
         after   := afterMetrics
         reasons := rs
