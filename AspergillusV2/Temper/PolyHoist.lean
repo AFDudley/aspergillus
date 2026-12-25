@@ -817,8 +817,10 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
     if i == 1 then .pattern else .structural
   else if k == ``Lean.Parser.Term.doExpr then .expr
   else if k == ``Lean.Parser.Term.doIdDecl then
-    if i == 0 then .pattern else if i == 1 then .structural
-    else if i + 1 == arity then .expr else .mustMatch
+    match i with
+    | 0 => .pattern
+    | 1 => .structural
+    | _ => if i + 1 == arity then .expr else .mustMatch
   else if k == ``Lean.Parser.Term.doPatDecl then
     if i == 0 then .pattern else if i == 3 then .expr else .mustMatch
   else if k == ``Lean.Parser.Term.structInst then
