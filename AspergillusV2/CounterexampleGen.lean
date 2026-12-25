@@ -413,6 +413,10 @@ private def counterexamplePlanSpec (snap : BuildGraphSnapshot) :
       "set_option maxHeartbeats override in pure core root module"
       [mkEdit (pureFile snap) .appendFile
         "\nset_option maxHeartbeats 4000000 in\ndef aspCeBigBudget : Nat := 1\n"]
+  | .compressedGolfSyntax =>
+    mkBinarySpec "same-line semicolon-chained let in pure core root module"
+      [mkEdit (pureFile snap) .appendFile
+        "\ndef aspCeGolfLet (n : Nat) : Nat :=\n  let x := n + 1; let y := x + 2; x + y\n"]
   | .unanchoredEmitter =>
     mkBinarySpec
       "unproved recursive AST emitter in pure core root module"

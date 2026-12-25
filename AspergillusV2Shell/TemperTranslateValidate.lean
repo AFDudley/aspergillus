@@ -18,7 +18,8 @@ def verifyExtensionalEquiv (origEnv candEnv : Environment) (origConst candConst 
     | none => (collectMap2All origEnv.constants.map₂).toList
   let altered := modPairs.foldl (init := ({} : Std.HashSet Name).insert origConst) fun s (n, ci) =>
     if (candEnv.find? n).any (constantInfoAlphaEq ci) then s else s.insert n
-  let mut (seen, rev) : Std.HashSet Name × List Declaration := ({}, [])
+  let mut seen : Std.HashSet Name := {}
+  let mut rev : List Declaration := []
   let mut stk := [(origConst, false)]
   for _ in [:2 * altered.size * altered.size + 2] do
     let (n, emit) :: rest := stk | break

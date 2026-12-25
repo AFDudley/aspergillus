@@ -56,6 +56,7 @@ inductive ModuleSourceRole where
 inductive SourceFindingKind where
   | budgetOverride
   | disallowedCommand
+  | compressedGolfSyntax
   deriving Repr, BEq, DecidableEq
 
 /-- Structured source-level doctrine finding (zero raw primitives). -/
@@ -67,11 +68,12 @@ structure SourceFinding where
 
 /-- Project a `SourceFinding` into `TypeDoctrine.ViolationKind` using caller-supplied tags for
     resource-budget overrides vs. other disallowed commands. -/
-def SourceFinding.toViolationWithTags (budgetTag evalTag : TypeDoctrine.ViolationTag)
+def SourceFinding.toViolationWithTags (budgetTag evalTag golfTag : TypeDoctrine.ViolationTag)
     (f : SourceFinding) : TypeDoctrine.ViolationKind :=
   match f.kind with
   | .budgetOverride    => { tag := budgetTag, target := f.modName, detail := f.detail }
   | .disallowedCommand => { tag := evalTag,   target := f.modName, detail := f.detail }
+  | .compressedGolfSyntax => { tag := golfTag, target := f.modName, detail := f.detail }
 
 /-! ### Section 2: Option & Command Classification Policy -/
 
@@ -300,7 +302,7 @@ private def inspectCommandSyntax (role : ModuleSourceRole) (modName : NonEmptyTe
         | some .disallowedCommand =>
           [mkFinding .disallowedCommand modName
             s!"disallowed `set_option {opt}` in {roleLabel role} module"]
-        | none => []
+        | some .compressedGolfSyntax | none => []
       | none =>
         [mkFinding .disallowedCommand modName
           s!"malformed `set_option` command in {roleLabel role} module"]
@@ -316,6 +318,48 @@ private def inspectCommandSyntax (role : ModuleSourceRole) (modName : NonEmptyTe
   | .missing =>
     [mkFinding .disallowedCommand modName
       s!"missing syntax node (parser recovery) in {roleLabel role} module"]
+decreasing_by
+  have := Array.sizeOf_lt_of_mem ‹_ ∈ args›
+  simp_wf
+  omega
+
+private def sameSourceLine (fm : FileMap) (p1 p2 : Option String.Pos.Raw) : Bool :=
+  match p1, p2 with
+  | some a, some b => (fm.toPosition a).line == (fm.toPosition b).line
+  | _, _ => false
+
+private def termLetKinds : List SyntaxNodeKind :=
+  [``Lean.Parser.Term.let, ``Lean.Parser.Term.letrec, ``Lean.Parser.Term.let_fun]
+
+private def doLetKinds : List SyntaxNodeKind :=
+  [``Lean.Parser.Term.doLet, ``Lean.Parser.Term.doLetArrow,
+   ``Lean.Parser.Term.doLetRec, ``Lean.Parser.Term.doLetElse]
+
+private def inspectCompressedGolf (fm : FileMap) (modName : NonEmptyText) (inBy : Bool) :
+    Syntax → List SourceFinding
+  | stx@(.node _ k args) =>
+    let skipSeq := inBy ||
+      ((k == ``Lean.Parser.Term.byTactic || k == ``Lean.Parser.Term.byTactic') &&
+        sameSourceLine fm stx.getPos? stx.getTailPos?)
+    let isDoLet (s : Syntax) : Bool :=
+      (s.getArgs[0]?).any fun e => doLetKinds.contains e.getKind
+    let doItems := args.toList.filter fun a => a.getKind == ``Lean.Parser.Term.doSeqItem
+    let sameLineDo := !skipSeq && (doItems.zip doItems.tail).any fun (a, b) =>
+      (isDoLet a || isDoLet b) && sameSourceLine fm a.getPos? b.getPos?
+    let sameLineLet := !skipSeq && termLetKinds.contains k &&
+      args.back?.any fun b =>
+        termLetKinds.contains b.getKind && sameSourceLine fm stx.getPos? b.getPos?
+    let tupleLet := k == ``Lean.Parser.Term.letPatDecl &&
+      (args[0]?).any (·.getKind == ``Lean.Parser.Term.tuple) &&
+      (args[4]?).any (·.getKind == ``Lean.Parser.Term.tuple)
+    let here :=
+      if sameLineDo || sameLineLet then
+        [mkFinding .compressedGolfSyntax modName "same-line semicolon-chained `let`/`do`"]
+      else if tupleLet then
+        [mkFinding .compressedGolfSyntax modName "irrefutable literal-tuple `let` packing"]
+      else []
+    here ++ args.attach.toList.flatMap fun ⟨a, _⟩ => inspectCompressedGolf fm modName skipSeq a
+  | .atom .. | .ident .. | .missing => []
 decreasing_by
   have := Array.sizeOf_lt_of_mem ‹_ ∈ args›
   simp_wf
@@ -500,7 +544,7 @@ private def checkLexicalWord (role : ModuleSourceRole) (modName : NonEmptyText)
       let label := if opt.isEmpty then "set_option" else s!"set_option {opt}"
       [mkFinding .disallowedCommand modName
         s!"command token '{label}' (byte {i}) is not allowed in a {roleLabel role} module"]
-    | none => []
+    | some .compressedGolfSyntax | none => []
   else
     match classifyCommandWord role w with
     | some .budgetOverride =>
@@ -509,7 +553,7 @@ private def checkLexicalWord (role : ModuleSourceRole) (modName : NonEmptyText)
     | some .disallowedCommand =>
       [mkFinding .disallowedCommand modName
         s!"command token '{w}' (byte {i}) is not allowed in a {roleLabel role} module"]
-    | none => []
+    | some .compressedGolfSyntax | none => []
 
 /-- Comment/string/raw-string/interpolation/guillemet-aware lexical scan for `role`.
     Finds every `#<word>` command token (excluding `#[`, `#v[`, and bit-vector literals `5#8`),
@@ -635,7 +679,8 @@ def checkSourceCommandsForRole (role : ModuleSourceRole) (env : Lean.Environment
       let (cmd, st', msgs) := Lean.Parser.parseCommand inputCtx pmctx st {}
       let found : List SourceFinding :=
         if msgs.hasErrors || cmd.hasMissing then []
-        else inspectCommandSyntax role modName cmd
+        else inspectCommandSyntax role modName cmd ++
+          inspectCompressedGolf inputCtx.fileMap modName false cmd
       let acc1 := found.reverse ++ acc
       if _hprog : st.pos.byteIdx < st'.pos.byteIdx then
         go st' acc1
@@ -652,15 +697,23 @@ def checkSourceCommandsForRole (role : ModuleSourceRole) (env : Lean.Environment
 
 /-! ### Section 6: Kernel-Checked Policy Theorems -/
 
-@[simp] theorem toViolationWithTags_budget (budgetTag evalTag : TypeDoctrine.ViolationTag)
+@[simp] theorem toViolationWithTags_budget (budgetTag evalTag golfTag : TypeDoctrine.ViolationTag)
     (modName detail : NonEmptyText) :
-    (SourceFinding.mk .budgetOverride modName detail).toViolationWithTags budgetTag evalTag =
+    (SourceFinding.mk .budgetOverride modName detail).toViolationWithTags
+      budgetTag evalTag golfTag =
       { tag := budgetTag, target := modName, detail := detail } := rfl
 
-@[simp] theorem toViolationWithTags_disallowed (budgetTag evalTag : TypeDoctrine.ViolationTag)
-    (modName detail : NonEmptyText) :
-    (SourceFinding.mk .disallowedCommand modName detail).toViolationWithTags budgetTag evalTag =
+@[simp] theorem toViolationWithTags_disallowed
+    (budgetTag evalTag golfTag : TypeDoctrine.ViolationTag) (modName detail : NonEmptyText) :
+    (SourceFinding.mk .disallowedCommand modName detail).toViolationWithTags
+      budgetTag evalTag golfTag =
       { tag := evalTag, target := modName, detail := detail } := rfl
+
+@[simp] theorem toViolationWithTags_compressedGolf
+    (budgetTag evalTag golfTag : TypeDoctrine.ViolationTag) (modName detail : NonEmptyText) :
+    (SourceFinding.mk .compressedGolfSyntax modName detail).toViolationWithTags
+      budgetTag evalTag golfTag =
+      { tag := golfTag, target := modName, detail := detail } := rfl
 
 /-- Stripping a leading `"weak."` prefix leaves `canonicalOptionName` invariant for every option. -/
 @[simp] theorem canonicalOptionName_weak_prefix (opt : String) :

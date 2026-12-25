@@ -1597,6 +1597,45 @@ private def resolveModuleSourcePath (root : System.FilePath) (disc : DiscoveredB
     s!"cannot locate .lean source file for non-sysroot module '{modName}' under repository or LEAN_SRC_PATH"
     remedy)
 
+/-- Hydrate `Init` parser descriptors from `env` without `enableInitializersExecution`. -/
+private def hydrateInitParsers (env : Lean.Environment) (sysMods : Std.HashSet Lean.Name) :
+    IO Lean.Environment := do
+  let mut st := Lean.Parser.parserExtension.getState env
+  let mut pending : List (Lean.Name × Lean.Expr) := []
+  let ctx : Lean.ImportM.Context := { env, opts := {} }
+  let isInit (mn : Lean.Name) := sysMods.contains mn && mn.getRoot == `Init
+  for (mn, md) in env.header.moduleNames.zip env.header.moduleData do
+    if isInit mn then
+      for (nm, ci) in md.constNames.zip md.constants do
+        if let .defnInfo dv := ci then
+          if dv.type.isConstOf ``Lean.ParserDescr ||
+              dv.type.isConstOf ``Lean.TrailingParserDescr then
+            pending := (nm, dv.value) :: pending
+  let known := resolveDescrs {} pending.reverse
+  for (mn, modIdx) in env.header.moduleNames.toList.zipIdx do
+    if isInit mn then
+      for e in Lean.Parser.parserExtension.ext.getModuleEntries env modIdx do
+        let oe := match e with | .global x | .scoped _ x => x
+        match oe with
+        | .token tk => st := { st with tokens := st.tokens.insert tk tk }
+        | .kind k => st := { st with kinds := st.kinds.insert k }
+        | .category c d b =>
+          if !st.categories.contains c then
+            let cat := { tables := {}, behavior := b, declName := d }
+            st := { st with categories := st.categories.insert c cat }
+        | .parser c d p =>
+          if let (some (.defnInfo dv), some dsc) := (env.find? d, known[d]?) then
+            let lead := dv.type.isConstOf ``Lean.ParserDescr
+            if lead || dv.type.isConstOf ``Lean.TrailingParserDescr then
+              let comp ← ((Lean.Parser.compileParserDescr st.categories dsc).run ctx).toBaseIO
+              if let .ok pr := comp then
+                if let .ok cs := Lean.Parser.addParser st.categories c d lead pr p then
+                  let tks := match Lean.Parser.addParserTokens st.tokens pr.info with
+                    | .ok t => t
+                    | .error _ => st.tokens
+                  st := { st with categories := cs, tokens := tks }
+  return Lean.Parser.parserExtension.modifyState env (fun _ => st)
+
 /-- Phase 1 (build-graph check): discover `lakefile.toml`, check `BuildGraphSnapshot` invariants,
     verify `lean-toolchain`, and verify `.olean` freshness, `.setup.json` strict options, and
     `.trace` content hashes for all declared production modules. -/
@@ -1879,6 +1918,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
   let (conceptsRaw, conceptViols) := extractAndCheckConceptDocstrings env bg.pureModules
 
   -- Inspect EVERY production module's `.lean` source file (pure, shell, exe, and metaLib) with its role.
+  let parseEnv ← tryIO "lean-parse: " envRemedy (hydrateInitParsers env sysrootModules)
   let allProdSourceMods := dedupNonEmpty (bg.pureModules ++ bg.shellAndExeModules)
   let prodSourceModSet : Std.HashSet String := allProdSourceMods.foldl (fun s m => s.insert m.raw) {}
   let metaOnlySourceMods := bg.metaModules.filter fun m => !prodSourceModSet.contains m.raw
@@ -1888,8 +1928,10 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
     let src ← tryIO "lean-parse: " envRemedy (IO.FS.readFile fullPath)
     let inputCtx := Lean.Parser.mkInputContext src labelPath
     let (_, initSt, _) ← tryIO "lean-parse: " envRemedy (Lean.Parser.parseHeader inputCtx)
-    pure ((AspergillusV2.SourceDoctrine.checkSourceCommandsForRole role env modNE inputCtx initSt).map
-      (·.toViolationWithTags .budgetOverrideInSource .evalInPureSource))
+    let findings :=
+      AspergillusV2.SourceDoctrine.checkSourceCommandsForRole role parseEnv modNE inputCtx initSt
+    pure (findings.map
+      (·.toViolationWithTags .budgetOverrideInSource .evalInPureSource .compressedGolfSyntax))
   let prodSourceFacts ← allProdSourceMods.mapM (scanSourceWithRole .prodCoreOrShell)
   let metaSourceFacts ← metaOnlySourceMods.mapM (scanSourceWithRole .metaLib)
   let evalViols := prodSourceFacts.flatten ++ metaSourceFacts.flatten

@@ -82,6 +82,7 @@ inductive ViolationTag where
   -- Metaprogramming, source-budget, and surface-anchoring doctrine classes.
   | stringSplicedCodegen
   | budgetOverrideInSource
+  | compressedGolfSyntax
   | unanchoredEmitter
   | deadParallelSurface
   -- Test-suite doctrine classes (`INV-TEST-01..07`, Lean `INV-LIFT-01`), detected by `AspergillusV2.TestDoctrine`.
@@ -128,6 +129,7 @@ def code : ViolationTag → String
   | .aliasHypothesis                 => "aliasHypothesis"
   | .stringSplicedCodegen            => "stringSplicedCodegen"
   | .budgetOverrideInSource          => "budgetOverrideInSource"
+  | .compressedGolfSyntax            => "compressedGolfSyntax"
   | .unanchoredEmitter               => "unanchoredEmitter"
   | .deadParallelSurface             => "deadParallelSurface"
   | .testBypassesHarness             => "testBypassesHarness"
@@ -168,6 +170,7 @@ def all : List ViolationTag := [
   .aliasHypothesis,
   .stringSplicedCodegen,
   .budgetOverrideInSource,
+  .compressedGolfSyntax,
   .unanchoredEmitter,
   .deadParallelSurface,
   .testBypassesHarness,
