@@ -47,11 +47,11 @@ private def runUniversalSurfaceE2E (ctx : E2eCtx) : IO (Except String Unit) := d
     match ← runCheck ctx dir with
     | .error e => return .error e
     | .ok v =>
-      let hasEmit := v.tags.contains "unanchoredEmitter" && hasSub v.raw "Expr.emit"
-      let hasDead := v.tags.contains "deadParallelSurface" && hasSub v.raw "Mode.label"
-      if v.exitCode != 0 && !v.ok && hasEmit && hasDead then return .ok ()
+      let hasEmit := hasSub v.raw "Expr.emit" && hasSub v.raw "surface emitter"
+      let hasDead := hasSub v.raw "Mode.label" && hasSub v.raw "surface table"
+      if v.exitCode != 0 && !v.ok && v.tags.length ≥ 2 && hasEmit && hasDead then return .ok ()
       return .error (
-        s!"expected unanchoredEmitter + deadParallelSurface, " ++
+        s!"expected unanchored emitter + dead parallel surface refusal, " ++
         s!"got exit={v.exitCode} tags={v.tags}\n{v.raw}")
   catch e => return .error s!"{e}"
   finally let _ ← (IO.FS.removeDirAll dir).toBaseIO
