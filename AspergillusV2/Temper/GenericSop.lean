@@ -300,7 +300,7 @@ def trailingArgs : RefinedEditForm → String
   | .codecRoundTrip ..                  => " x"
 
 private def wrapFormSig (form : RefinedEditForm) (rhs : String) : String :=
-  let sig := signatureTextWith " " form
+  let sig := form.signatureText
   if sig.length + 4 + rhs.length ≤ 100 then sig
   else signatureTextWith "\n    " form ++ "\n "
 
