@@ -324,51 +324,6 @@ private def recordPostTemperStamps
     if selectedMods.length == targetMods.length then some postDedupe else none
   return (diags.reverse, reusableDedupe?)
 
-private def sopSkipDiag (relPath : String) :
-    AspergillusV2.Temper.GenericSop.SopSkipReason → NonEmptyText
-  | .indexedInductive ty =>
-    mkDiag "generic-sop-indexed: " s!"'{relPath}': refused indexed family '{ty.raw}'"
-  | .recursiveInductive ty =>
-    mkDiag "generic-sop: " s!"'{relPath}': skipped recursive inductive '{ty.raw}'"
-  | .protectedDecl decl =>
-    mkDiag "generic-sop: " s!"'{relPath}': skipped protected declaration '{decl.raw}'"
-  | .insufficientGroupSize n =>
-    mkDiag "generic-sop: " s!"'{relPath}': skipped insufficient group size ({n.val})"
-  | .nonMatchingShape decl =>
-    mkDiag "generic-sop: " s!"'{relPath}': skipped non-matching shape '{decl.raw}'"
-  | .alreadyFactored ty =>
-    mkDiag "generic-sop: " s!"'{relPath}': skipped already factored '{ty.raw}'"
-  | .patchOverlap =>
-    mkDiag "generic-sop: " s!"'{relPath}': skipped patch overlap"
-  | .nonShrinking =>
-    mkDiag "generic-sop: " s!"'{relPath}': skipped non-shrinking plan"
-  | .elabRejected detail =>
-    mkDiag "generic-sop: " s!"'{relPath}': {detail.raw}"
-
-private def cstSkipDiag (relPath : String) :
-    AspergillusV2.Temper.CstContract.CstContractSkippedReason → NonEmptyText
-  | .collision =>
-    mkDiag "cst-contract: " s!"'{relPath}': skipped helper name collision"
-  | .protectedSite =>
-    mkDiag "cst-contract: " s!"'{relPath}': skipped protected clone site"
-  | .noParameterizableDiff =>
-    mkDiag "cst-contract: " s!"'{relPath}': skipped group with no parameterizable diff"
-  | .singleModuleRequired =>
-    mkDiag "cst-contract: " s!"'{relPath}': skipped cross-module clone group"
-  | .elabRejected detail =>
-    mkDiag "cst-contract: " s!"'{relPath}': {detail.raw}"
-
-private def shrinkReasonCode : ShrinkRejectionReason → String
-  | .nonStandardAxiom      => "nonStandardAxiom"
-  | .cstNotStrictlySmaller => "cstNotStrictlySmaller"
-  | .dagExploded           => "dagExploded"
-  | .heartbeatExceeded     => "heartbeatExceeded"
-
-private def shrinkRejectDiag (relPath : String) (r : RejectedShrink) : NonEmptyText :=
-  let rs := String.intercalate "," (r.reasons.map shrinkReasonCode)
-  let spanStr := s!"[{r.span.startByte.val}..{r.span.endByte.val}]"
-  mkDiag "shrink-proof: " s!"'{relPath}' {spanStr} '{r.tactic.render.raw}': rejected ({rs})"
-
 private def temperSingleFilePass (searchPath : Lean.SearchPath)
     (preEnv : Lean.Environment)
     (modUnfoldTargets : Std.HashMap String (Std.HashSet Lean.Name))
@@ -411,7 +366,26 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
         baseEnv preEnv modName relPath curSrc protectedNameSet protectedDefNames with
     | .ok (nextSrc, sopRep) =>
       let rwDecls := sopRep.accepted.flatMap fun p => p.edits.map (·.declName.raw)
-      pure (nextSrc, rwDecls, sopRep.skipped.map (sopSkipDiag relPath))
+      let diags := sopRep.skipped.map fun
+        | .indexedInductive ty =>
+          mkDiag "generic-sop-indexed: " s!"'{relPath}': refused indexed family '{ty.raw}'"
+        | .recursiveInductive ty =>
+          mkDiag "generic-sop: " s!"'{relPath}': skipped recursive inductive '{ty.raw}'"
+        | .protectedDecl decl =>
+          mkDiag "generic-sop: " s!"'{relPath}': skipped protected declaration '{decl.raw}'"
+        | .insufficientGroupSize n =>
+          mkDiag "generic-sop: " s!"'{relPath}': skipped insufficient group size ({n.val})"
+        | .nonMatchingShape decl =>
+          mkDiag "generic-sop: " s!"'{relPath}': skipped non-matching shape '{decl.raw}'"
+        | .alreadyFactored ty =>
+          mkDiag "generic-sop: " s!"'{relPath}': skipped already factored '{ty.raw}'"
+        | .patchOverlap =>
+          mkDiag "generic-sop: " s!"'{relPath}': skipped patch overlap"
+        | .nonShrinking =>
+          mkDiag "generic-sop: " s!"'{relPath}': skipped non-shrinking plan"
+        | .elabRejected detail =>
+          mkDiag "generic-sop: " s!"'{relPath}': {detail.raw}"
+      pure (nextSrc, rwDecls, diags)
     | .error e =>
       pure (curSrc, [], [mkDiag "generic-sop: " s!"'{relPath}': {e}"])
   let needLocalOrHoist ←
@@ -451,6 +425,18 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
   let existingModDecls := AspergillusV2.Temper.Hoist.collectModuleDeclNames preEnv modName
   let cstPreConsts? :=
     if afterBundle.raw == curSrc.raw then some modConsts else none
+  let cstSkipDiag :
+      AspergillusV2.Temper.CstContract.CstContractSkippedReason → NonEmptyText := fun
+    | .collision =>
+      mkDiag "cst-contract: " s!"'{relPath}': skipped helper name collision"
+    | .protectedSite =>
+      mkDiag "cst-contract: " s!"'{relPath}': skipped protected clone site"
+    | .noParameterizableDiff =>
+      mkDiag "cst-contract: " s!"'{relPath}': skipped group with no parameterizable diff"
+    | .singleModuleRequired =>
+      mkDiag "cst-contract: " s!"'{relPath}': skipped cross-module clone group"
+    | .elabRejected detail =>
+      mkDiag "cst-contract: " s!"'{relPath}': {detail.raw}"
   let (afterCst, cstRewritten, cstDiags) ←
     match ← AspergillusV2Shell.TemperCstOps.applyCstCloneContractionPass
         baseEnv relPath afterBundle protectedNameSet existingModDecls
@@ -459,7 +445,7 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
         cstPreConsts? true false none with
     | .ok (nextSrc, cstRep) =>
       let rwSites := cstRep.accepted.flatMap fun p => p.sites.map (·.declName.raw)
-      pure (nextSrc, rwSites, cstRep.skipped.map (cstSkipDiag relPath))
+      pure (nextSrc, rwSites, cstRep.skipped.map cstSkipDiag)
     | .error e =>
       pure (afterBundle, [], [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
   let rewrittenOrBloated : Std.HashSet String :=
@@ -477,7 +463,15 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
         baseEnv relPath afterCst 200000 true protectedNameSet rewrittenOrBloated false
         maxIntraFileProbeThreads declCacheCtx? protectedDefNames 4 true with
     | .ok (rep, pEnv?, endConsts, gis) =>
-      pure (rep.afterSource, pEnv?, endConsts, gis, rep.rejected.map (shrinkRejectDiag relPath))
+      let diags := rep.rejected.map fun r =>
+        let rs := String.intercalate "," (r.reasons.map fun
+          | .nonStandardAxiom      => "nonStandardAxiom"
+          | .cstNotStrictlySmaller => "cstNotStrictlySmaller"
+          | .dagExploded           => "dagExploded"
+          | .heartbeatExceeded     => "heartbeatExceeded")
+        let spanStr := s!"[{r.span.startByte.val}..{r.span.endByte.val}]"
+        mkDiag "shrink-proof: " s!"'{relPath}' {spanStr} '{r.tactic.render.raw}': rejected ({rs})"
+      pure (rep.afterSource, pEnv?, endConsts, gis, diags)
     | .error e => return .error s!"ShrinkProof failed on '{relPath}': {e}"
   -- Pass 4.5: pure-Lean CstClones tactic contraction reusing Pass 4's InfoTree goal infos when
   -- `validPostEnv?` is available, or re-elaborating lazily on eligible tactic clones when Pass 4
@@ -499,7 +493,7 @@ private def temperSingleFilePass (searchPath : Lean.SearchPath)
           (some shrinkConsts) false true preGoalInfos? with
       | .ok (nextSrc, cstRep) =>
         let nextEnv? := if nextSrc.raw == afterShrink.raw then validPostEnv? else none
-        pure (nextSrc, nextEnv?, cstRep.skipped.map (cstSkipDiag relPath))
+        pure (nextSrc, nextEnv?, cstRep.skipped.map cstSkipDiag)
       | .error e =>
         pure (afterShrink, validPostEnv?, [mkDiag "cst-contract: " s!"'{relPath}': {e}"])
   let allDiags :=
