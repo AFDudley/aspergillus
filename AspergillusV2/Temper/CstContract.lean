@@ -934,7 +934,7 @@ def tacticGroupGoalsMayMatchInConsts
 private theorem consumeMData_idemp (e : Expr) :
     e.consumeMData.consumeMData = e.consumeMData := by
   induction e with
-  | mdata _ inner ih => simpa [Expr.consumeMData] using ih
+  | mdata _ inner ih => exact ih
   | _ => rfl
 
 /-- Equivalent expressions allocate zero new anti-unification holes. -/
@@ -946,10 +946,12 @@ theorem antiUnifyExprsCore_eqv_no_holes (e0 : Expr) (rest : List Expr)
   | mdata _ inner ih =>
     unfold antiUnifyExprsCore
     apply ih
-    rw [List.all_map]
-    simpa [Expr.consumeMData, Function.comp, consumeMData_idemp] using h
+    rw [List.all_map, List.all_eq_true]
+    intro x hx
+    rw [Function.comp_apply, consumeMData_idemp]
+    exact List.all_eq_true.mp h x hx
   | _ =>
-    simp only [Expr.consumeMData, List.all_eq_true] at h
+    rw [List.all_eq_true] at h
     unfold antiUnifyExprsCore
     simp only [List.all_map, Function.comp, List.all_eq_true]
     split
