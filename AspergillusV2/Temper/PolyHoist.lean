@@ -7,6 +7,7 @@ import AspergillusV2.SyntaxPatch
 import AspergillusV2.ShellSupport
 import AspergillusV2.Temper.Local
 import AspergillusV2.Temper.Hoist
+import AspergillusV2.Temper.GenericSop
 
 /-!
   Pure core for higher-order / dependent pattern anti-unification hoisting
@@ -544,7 +545,8 @@ def splitPolyHolesAroundBase (sortedHoles : List PolyHoleSpec) :
   (sortedHoles.take prefixLen, suffix)
 
 /-- Render a polymorphic hoisted helper definition and its companion `@[simp]` unfolding lemma
-    using sorted `PolyHoleSpec` holes, base binders, return type, body, and lemma proof text. -/
+    using sorted `PolyHoleSpec` holes, base binders, return type, body, and lemma proof text,
+    wrapping declaration headers onto idiomatic `<= 100`-column lines. -/
 def renderPolyHelperAndLemmaWithProof
     (isPrivate : Bool)
     (hoistedName : NonEmptyText)
@@ -566,19 +568,25 @@ def renderPolyHelperAndLemmaWithProof
       | .explicit => some h.binderName
       | _         => none
   let allAppNames := explicitNames prefHoles ++ baseNames ++ explicitNames suffHoles
-  let bindersStr := String.intercalate " " (allBinders.map (·.raw))
+  let binderToks := allBinders.map (·.raw)
+  let retToks := GenericSop.splitChunksOrWhole retTy.raw
+  let defHead := s!"{visPrefix}def {hoistedName.raw}{lvlSuffix}"
+  let defTail := if isEqns then ":" :: retToks else ":" :: retToks ++ [":="]
+  let defHeader := GenericSop.packLineTokens 100 "" "    " (defHead :: binderToks ++ defTail)
+  let defSrc := s!"{defHeader}\n  {bodyText.raw}\n"
   let namesStr := String.intercalate " " (allAppNames.map (·.raw))
-  let defSig :=
-    if bindersStr.isEmpty then s!"{visPrefix}def {hoistedName.raw}{lvlSuffix} : {retTy.raw}"
-    else s!"{visPrefix}def {hoistedName.raw}{lvlSuffix} {bindersStr} : {retTy.raw}"
-  let defSrc := if isEqns then s!"{defSig}\n  {bodyText.raw}\n" else s!"{defSig} :=\n  {bodyText.raw}\n"
   let lhsApp :=
     if namesStr.isEmpty then hoistedName.raw
     else s!"{hoistedName.raw} {namesStr}"
-  let lemSig :=
-    if bindersStr.isEmpty then s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix}"
-    else s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix} {bindersStr}"
-  let lemSrc := s!"{lemSig} :\n    {lhsApp} = ({bodyText.raw}) := {proofText}\n"
+  let lemHead := s!"@[simp] {visPrefix}theorem {hoistedName.raw}_eq{lvlSuffix}"
+  let lemSig := GenericSop.packLineTokens 100 "" "    " (lemHead :: binderToks ++ [":"])
+  let eqSingle := s!"    {lhsApp} = ({bodyText.raw}) := {proofText}"
+  let eqBody :=
+    if eqSingle.length ≤ 100 then eqSingle
+    else
+      GenericSop.wrapLine 100 "    " "      " s!"{lhsApp} =" ++ "\n" ++
+      GenericSop.wrapLine 100 "      " "        " s!"({bodyText.raw}) :=" ++ s!"\n  {proofText}"
+  let lemSrc := s!"{lemSig}\n{eqBody}\n"
   (NonEmptyText.ofOr "def" defSrc, NonEmptyText.ofOr "@[simp] theorem" lemSrc)
 
 /-- Render resilient candidate `(defText, simpLemmaText?)` variants in strict preference order:
@@ -632,7 +640,9 @@ def renderPolyDelegationCall (hoistedName : NonEmptyText)
       match h.visibility with
       | .explicit => (h.argTexts[memberIdx]?).map (fmtArg h)
       | _         => none
-  renderDelegationCall hoistedName (explicitArgs prefHoles ++ baseArgs ++ explicitArgs suffHoles)
+  let rawCall :=
+    renderDelegationCall hoistedName (explicitArgs prefHoles ++ baseArgs ++ explicitArgs suffHoles)
+  NonEmptyText.ofOr rawCall.raw (GenericSop.wrapLine 94 "" "    " rawCall.raw) rawCall.valid
 
 /-! ### Section 4: General Lockstep AST Template Extractor (Zero Proof-Term Decompilation) -/
 

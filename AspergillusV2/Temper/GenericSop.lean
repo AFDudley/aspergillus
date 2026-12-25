@@ -183,6 +183,65 @@ inductive RefinedEditForm where
       (encFn decFn : NonEmptyText)
   deriving Repr, BEq
 
+/-- Split a single bracket-balanced Lean line into top-level whitespace chunks; returns `none`
+    when brackets or string quotes are unbalanced on that line. -/
+def splitBalancedChunks? (s : String) : Option (List String) :=
+  let (cur, depth, inStr, acc) :=
+    s.toList.foldl (init := ([], (0 : Int), false, ([] : List String)))
+      fun (cur, d, inS, acc) c =>
+        if d < 0 then (cur, d, inS, acc)
+        else if c == '"' then (c :: cur, d, !inS, acc)
+        else if inS then (c :: cur, d, true, acc)
+        else if "({[⟨".contains c then (c :: cur, d + 1, false, acc)
+        else if ")}]⟩".contains c then (c :: cur, d - 1, false, acc)
+        else if c == ' ' && d == 0 then
+          ([], 0, false, if cur.isEmpty then acc else String.ofList cur.reverse :: acc)
+        else (c :: cur, d, false, acc)
+  if depth != 0 || inStr then none
+  else some (if cur.isEmpty then acc else String.ofList cur.reverse :: acc).reverse
+
+/-- Pack tokens onto lines of at most `maxCol` characters with `contIndent` on wrapped lines. -/
+def packLineTokens (maxCol : Nat) (initIndent contIndent : String) : List String → String
+  | [] => initIndent
+  | first :: rest =>
+    let (cur, acc) :=
+      rest.foldl (init := (initIndent ++ first, ([] : List String))) fun (cur, acc) tok =>
+        if cur.length + 1 + tok.length ≤ maxCol then (cur ++ " " ++ tok, acc)
+        else (contIndent ++ tok, cur :: acc)
+    String.intercalate "\n" (cur :: acc).reverse
+
+/-- Split a Lean line into balanced chunks, falling back to `[s]` when unbalanced. -/
+def splitChunksOrWhole (s : String) : List String :=
+  match splitBalancedChunks? s with
+  | some ts => ts
+  | none    => [s]
+
+/-- Wrap `line` with leading `init` and continuation `cont` if `init ++ line` exceeds `maxCol`. -/
+def wrapLine (maxCol : Nat) (init cont line : String) : String :=
+  if init.length + line.length ≤ maxCol then init ++ line
+  else packLineTokens maxCol init cont (splitChunksOrWhole line)
+
+/-- Wrap every bracket-balanced line in `src` that exceeds `maxCol` columns into idiomatic
+    multi-line Lean 4 while leaving shorter or multi-line unbalanced constructs untouched. -/
+def wrapLeanLines (maxCol : Nat) (src : String) : String :=
+  String.intercalate "\n" <| (src.splitOn "\n").map fun line =>
+    if line.length ≤ maxCol then line
+    else
+      match splitBalancedChunks? line with
+      | none => line
+      | some toks =>
+        let lead := String.ofList (line.toList.takeWhile (· == ' '))
+        let cont := lead ++ "    "
+        let lhs := toks.takeWhile (· != ":=")
+        match toks.dropWhile (· != ":=") with
+        | ":=" :: "by" :: tac =>
+          packLineTokens maxCol lead cont (lhs ++ [":=", "by"]) ++ "\n" ++
+            packLineTokens maxCol (lead ++ "  ") cont tac
+        | ":=" :: rhs =>
+          packLineTokens maxCol lead cont (lhs ++ [":="]) ++ "\n" ++
+            packLineTokens maxCol (lead ++ "  ") cont rhs
+        | _ => packLineTokens maxCol lead cont toks
+
 namespace RefinedEditForm
 
 def wrapperLeaf : RefinedEditForm → NonEmptyText
@@ -209,30 +268,35 @@ def combinatorName : RefinedEditForm → NonEmptyText
   | .codecDecode ..        => .ofLiteral "Prod.snd"
   | .codecRoundTrip ..     => .ofLiteral "EnumCodec.rt"
 
-/-- Declaration text of `form` up to (excluding) `:=`. -/
-def signatureText : RefinedEditForm → String
+/-- Declaration text of `form` up to (excluding) `:=`, using `brk` as the wrap separator. -/
+def signatureTextWith (brk : String) : RefinedEditForm → String
   | .hashableInst _ hd ty       => hd.render ++ "Hashable " ++ ty.raw
   | .lawfulHashableInst _ hd ty => hd.render ++ "LawfulHashable " ++ ty.raw
   | .ordInst _ hd ty            => hd.render ++ "Ord " ++ ty.raw
   | .byteArrayDecEqInst _ hd ty => hd.render ++ "DecidableEq " ++ ty.raw
   | .refinedParse _ vis fn param base errTy ty _ =>
-    vis.prefixText ++ "def " ++ fn.raw ++ " (" ++ param.raw ++ " : " ++ base.raw ++ ") : Except " ++
-      sopParenTy errTy.raw ++ " " ++ ty.raw
+    vis.prefixText ++ "def " ++ fn.raw ++ " (" ++ param.raw ++ " : " ++ base.raw ++ ") :" ++ brk ++
+      "Except " ++ sopParenTy errTy.raw ++ " " ++ ty.raw
   | .parseSelfThm _ hd x fn rawField _ =>
-    hd.render ++ x.render ++ " : " ++ fn.raw ++ " " ++ x.varName.raw ++ "." ++ rawField.raw ++
-      " = .ok " ++ x.varName.raw
+    hd.render ++ x.render ++ " :" ++ brk ++ fn.raw ++ " " ++ x.varName.raw ++ "." ++
+      rawField.raw ++ " = .ok " ++ x.varName.raw
   | .parseOkValThm _ hd b x h fn rawField _ =>
-    hd.render ++ b.render ++ " " ++ x.render ++ " (" ++ h.raw ++ " : " ++ fn.raw ++ " " ++
-      b.varName.raw ++ " = .ok " ++ x.varName.raw ++ ") : " ++ x.varName.raw ++ "." ++
+    hd.render ++ b.render ++ " " ++ x.render ++ brk ++ "(" ++ h.raw ++ " : " ++ fn.raw ++ " " ++
+      b.varName.raw ++ " = .ok " ++ x.varName.raw ++ ") :" ++ brk ++ x.varName.raw ++ "." ++
       rawField.raw ++ " = " ++ b.varName.raw
   | .beqSopInst _ vis ty => vis.prefixText ++ "instance : BEq " ++ ty.raw
   | .beqSopEqOfBeqThm _ hd lhs rhs h =>
-    hd.render ++ lhs.render ++ " " ++ rhs.render ++ " (" ++ h.raw ++ " : (" ++
-      lhs.varName.raw ++ " == " ++ rhs.varName.raw ++ ") = true) : " ++
+    hd.render ++ lhs.render ++ " " ++ rhs.render ++ brk ++ "(" ++ h.raw ++ " : (" ++
+      lhs.varName.raw ++ " == " ++ rhs.varName.raw ++ ") = true) :" ++ brk ++
       lhs.varName.raw ++ " = " ++ rhs.varName.raw
-  | .codecEncode _ vis fn | .codecDecode _ vis fn => vis.prefixText ++ "def " ++ fn.raw
+  | .codecEncode _ vis fn => vis.prefixText ++ "def " ++ fn.raw
+  | .codecDecode _ vis fn => vis.prefixText ++ "def " ++ fn.raw
   | .codecRoundTrip _ hd encFn decFn =>
-    hd.render ++ "x : " ++ decFn.raw ++ " (" ++ encFn.raw ++ " x) = some x"
+    hd.render ++ "x :" ++ brk ++ decFn.raw ++ " (" ++ encFn.raw ++ " x) = some x"
+
+/-- Declaration text of `form` up to (excluding) `:=`. -/
+def signatureText (form : RefinedEditForm) : String :=
+  signatureTextWith " " form
 
 /-- Combinator arguments following the `rIso_<wrapperLeaf>` argument. -/
 def trailingArgs : RefinedEditForm → String
@@ -244,10 +308,19 @@ def trailingArgs : RefinedEditForm → String
   | .beqSopEqOfBeqThm _ _ _ _ h         => " " ++ h.raw
   | .codecRoundTrip ..                  => " x"
 
+private def wrapFormSig (form : RefinedEditForm) (rhs : String) : String :=
+  let sig := signatureTextWith " " form
+  if sig.length + 4 + rhs.length ≤ 100 then sig
+  else
+    let wrapped := signatureTextWith "\n    " form
+    match (wrapped.splitOn "\n").getLast? with
+    | some last => if last.length + 4 + rhs.length ≤ 100 then wrapped else wrapped ++ "\n "
+    | none => wrapped
+
 def render (form : RefinedEditForm) : NonEmptyText :=
+  let rhs := form.combinatorName.raw ++ " " ++ form.isoSymbolName.raw ++ form.trailingArgs
   NonEmptyText.ofLiteral
-    (form.signatureText ++ " := " ++ form.combinatorName.raw ++ " " ++ form.isoSymbolName.raw ++
-      form.trailingArgs)
+    (wrapFormSig form rhs ++ " := " ++ rhs)
     (by intro h; simpa using congrArg String.utf8ByteSize h)
 
 /-- Every caller-supplied text slot of `form`. -/
@@ -274,7 +347,9 @@ end RefinedEditForm
 def renderPatchText (isoHeader : IsoHeaderSlot) (form : RefinedEditForm) : NonEmptyText :=
   match isoHeader with
   | .none        => form.render
-  | .prepend src => src.prepend ("\n\n" ++ form.render.raw)
+  | .prepend src =>
+    let wrapped := NonEmptyText.ofOr src.raw (wrapLeanLines 100 src.raw) src.valid
+    wrapped.prepend ("\n\n" ++ form.render.raw)
 
 /-- One declaration rewrite edit. `rendered` pins `replacement` to the rendering of
     `isoHeader` + `form`, so no other bytes can be carried. -/
@@ -389,13 +464,20 @@ theorem sopEdit_targets_iso (e : SopRewriteEdit) :
   rw [e.rendered, show " rIso_" = " " ++ "rIso_" by decide]
   cases e.isoHeader with
   | none =>
-    refine ⟨e.form.signatureText, _, e.form.trailingArgs, hcomb, ?_⟩
-    simp [-String.reduceAppend, renderPatchText, RefinedEditForm.render, RefinedEditForm.isoSymbolName,
-      refinedIsoSymbol, NonEmptyText.ofLiteral, String.append_assoc]
+    refine ⟨RefinedEditForm.wrapFormSig e.form
+      (e.form.combinatorName.raw ++ " " ++ e.form.isoSymbolName.raw ++ e.form.trailingArgs),
+      _, e.form.trailingArgs, hcomb, ?_⟩
+    simp [-String.reduceAppend, renderPatchText, RefinedEditForm.render,
+      RefinedEditForm.isoSymbolName, refinedIsoSymbol, NonEmptyText.ofLiteral,
+      String.append_assoc]
   | prepend src =>
-    refine ⟨src.raw ++ "\n\n" ++ e.form.signatureText, _, e.form.trailingArgs, hcomb, ?_⟩
-    simp [-String.reduceAppend, renderPatchText, RefinedEditForm.render, RefinedEditForm.isoSymbolName,
-      refinedIsoSymbol, NonEmptyText.ofLiteral, String.append_assoc]
+    let wSrc := NonEmptyText.ofOr src.raw (wrapLeanLines 100 src.raw) src.valid
+    refine ⟨wSrc.raw ++ "\n\n" ++ RefinedEditForm.wrapFormSig e.form
+      (e.form.combinatorName.raw ++ " " ++ e.form.isoSymbolName.raw ++ e.form.trailingArgs),
+      _, e.form.trailingArgs, hcomb, ?_⟩
+    simp [-String.reduceAppend, wSrc, renderPatchText, RefinedEditForm.render,
+      RefinedEditForm.isoSymbolName, refinedIsoSymbol, NonEmptyText.ofLiteral,
+      String.append_assoc]
 
 private theorem bar_not_mem_sopParenTy (s : String) (h : '|' ∉ s.toList) :
     '|' ∉ (sopParenTy s).toList := by
@@ -416,19 +498,36 @@ theorem refinedEditForm_render_no_match_arm (form : RefinedEditForm)
       '|' ∉ hd.render.toList := by
     rcases hd with ⟨v, spec⟩
     cases spec <;> simp_all [InstanceHeader.render]
-  cases form with
-  | hashableInst _ hd _ | lawfulHashableInst _ hd _ | ordInst _ hd _ | byteArrayDecEqInst _ hd _ =>
-    have := hi hd
-    rcases hd with ⟨v, _ | nm⟩ <;>
-      simp_all [RefinedEditForm.render, RefinedEditForm.slots, RefinedEditForm.signatureText,
-        RefinedEditForm.combinatorName, RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
-        RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral]
-  | refinedParse | parseSelfThm | parseOkValThm | beqSopInst | beqSopEqOfBeqThm
-  | codecEncode | codecDecode | codecRoundTrip =>
-    simp_all [RefinedEditForm.render, RefinedEditForm.slots, RefinedEditForm.signatureText,
-      RefinedEditForm.combinatorName, RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
-      RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral, TheoremHeader.render,
-      bar_not_mem_sopParenTy]
+  have hPart (brk : String) (hb : '|' ∉ brk.toList) :
+      '|' ∉ (RefinedEditForm.signatureTextWith brk form ++ " := " ++
+        (form.combinatorName.raw ++ " " ++ form.isoSymbolName.raw ++
+          form.trailingArgs)).toList := by
+    cases form with
+    | hashableInst _ hd _ | lawfulHashableInst _ hd _ | ordInst _ hd _
+    | byteArrayDecEqInst _ hd _ =>
+      have := hi hd
+      dsimp only [RefinedEditForm.signatureTextWith]
+      rcases hd with ⟨v, _ | nm⟩ <;>
+        simp_all [RefinedEditForm.slots, RefinedEditForm.combinatorName,
+          RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
+          RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral]
+    | refinedParse | parseSelfThm | parseOkValThm | beqSopInst | beqSopEqOfBeqThm
+    | codecEncode | codecDecode | codecRoundTrip =>
+      dsimp only [RefinedEditForm.signatureTextWith]
+      simp_all [RefinedEditForm.slots, RefinedEditForm.combinatorName,
+        RefinedEditForm.isoSymbolName, RefinedEditForm.wrapperLeaf,
+        RefinedEditForm.trailingArgs, refinedIsoSymbol, NonEmptyText.ofLiteral,
+        TheoremHeader.render, bar_not_mem_sopParenTy]
+  unfold RefinedEditForm.render RefinedEditForm.wrapFormSig
+  dsimp only [NonEmptyText.ofLiteral]
+  split
+  · exact hPart " " (by decide)
+  · have h2 := hPart "\n    " (by decide)
+    split
+    · split
+      · exact h2
+      · simp_all
+    · exact h2
 
 /-- Construct a `GenericSopPlan` only when all structural invariants hold. -/
 def mkGenericSopPlan?
@@ -562,7 +661,9 @@ def assemblePlansForFamily
       match group with
       | [] => (plans, skips)
       | first :: _ =>
-        let helperText := helperFor group
+        let rawHelper := helperFor group
+        let helperText :=
+          NonEmptyText.ofOr rawHelper.raw (wrapLeanLines 100 rawHelper.raw) rawHelper.valid
         let deltaRemoved := group.foldl (fun acc c => acc + c.edit.span.len) 0
         let deltaInserted := group.foldl (fun acc c => acc + c.edit.replacement.size) helperText.raw.utf8ByteSize
         let estAfterBytes := src.size + deltaInserted - deltaRemoved
