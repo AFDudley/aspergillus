@@ -103,9 +103,9 @@ inductive IrSortKind where
   | typeSort
   deriving Repr, BEq, DecidableEq
 
-/-- Closed canonical literal value (zero raw primitives). -/
+/-- Closed canonical literal value (zero raw primitives; exact decimal text for arbitrary-size `Nat`). -/
 inductive IrLit where
-  | natLit (val : FiniteCount)
+  | natLit (val : NonEmptyText)
   | strLit (val : NonEmptyText)
   | emptyStrLit
   deriving Repr, BEq, DecidableEq
@@ -300,7 +300,7 @@ def hashList64 (init : UInt64) (xs : List UInt64) : UInt64 :=
   xs.foldl mix64 init
 
 def hashIrLit64 : IrLit → UInt64
-  | .natLit v    => mix64 0x101 v.val.toUInt64
+  | .natLit v    => mix64 0x101 (hash v.raw)
   | .strLit s    => mix64 0x102 (hash s.raw)
   | .emptyStrLit => 0x103
 
@@ -467,7 +467,7 @@ private def renderSkelCanonicalNode (nodes : Array SkeletonNode) (idx : Nat) : S
       | .sort .typeSort       => "T"
       | .constRef nm          => s!"c:{nmKey nm}"
       | .selfRec c            => s!"μ{c.val}"
-      | .lit (.natLit v)      => s!"n:{v.val}"
+      | .lit (.natLit v)      => s!"n:{v.raw}"
       | .lit (.strLit s)      => s!"s:{s.raw.length}:{s.raw}"
       | .lit .emptyStrLit     => "s:0:"
       | .app fn args          => s!"({ch fn} {chList args})"
@@ -1169,8 +1169,12 @@ private theorem finiteCount_beq_self (a : FiniteCount) : (a == a) = true := by
 
 private theorem irLit_beq_self (v : IrLit) : (v == v) = true := by
   cases v with
-  | natLit n    => exact finiteCount_beq_self n
-  | strLit s    => change (s.raw == s.raw) = true; exact beq_self_eq_true s.raw
+  | natLit n =>
+    change (n.raw == n.raw) = true
+    exact beq_self_eq_true n.raw
+  | strLit s =>
+    change (s.raw == s.raw) = true
+    exact beq_self_eq_true s.raw
   | emptyStrLit => rfl
 
 private theorem name_beq_self (nm : Name) : (nm == nm) = true := by
