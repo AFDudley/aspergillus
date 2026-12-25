@@ -7024,6 +7024,50 @@ private def runDedupeDagMemoCanonE2E (ops : HarnessOps) (bin template scratch : 
   finally
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
 
+/-- E2E regression: arbitrary-precision (>256-bit) `Nat` literals are represented losslessly in
+    `IrLit.natLit`, so distinct large constants do not saturate into false-positive clones while
+    identical large-constant definitions are still refused. -/
+private def runDedupeLargeNatLitE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "dedupe-large-nat-lit"
+  try
+    IO.FS.createDirAll dir
+    let tc ← IO.FS.readFile (template / "lean-toolchain")
+    let toml :=
+      "name = \"bignat\"\ndefaultTargets = [\"BigNat\"]\nenableArtifactCache = true\n" ++
+      "[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n" ++
+      "warningAsError = true\n[[lean_lib]]\nname = \"BigNat\"\n"
+    let c1 := "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
+    let c2 := "0x2098f5fb9e239eab3ceac3f27b81e481dc3124d55ffed523a839ee8446b64864"
+    let body (c : String) :=
+      s!"(x + {c}) % ({c} + 1) + (x * 3 + {c}) / 7"
+    let srcClean :=
+      s!"def f1 (x : Nat) : Nat := {body c1}\n\n" ++
+      s!"def f2 (x : Nat) : Nat := {body c2}\n"
+    for (p, c) in [(".gitignore", ".lake/\n"), ("lean-toolchain", tc),
+        (lakefile, toml), ("BigNat.lean", srcClean)] do
+      applyEdit dir (.write p c)
+    initGitRepo ops dir "dedupe-large-nat-lit" "init"
+    mustSucceed "dedupe-large-nat-lit build clean" (← runIn ops dir "lake" #["build"] lakeEnv)
+    match ← runCheck ops bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error m := expectClean v then
+        return .error s!"distinct 256-bit Nat defs falsely refused: {m}"
+    let srcDup := srcClean ++ s!"\ndef f3 (x : Nat) : Nat := {body c1}\n"
+    applyEdit dir (.write "BigNat.lean" srcDup)
+    mustSucceed "dedupe-large-nat-lit build dup" (← runIn ops dir "lake" #["build"] lakeEnv)
+    match ← runCheck ops bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v =>
+      if !(v.exitCode != 0 && !v.ok && !v.tags.isEmpty &&
+          hasSub v.raw "f1" && hasSub v.raw "f3") then
+        return .error s!"identical 256-bit Nat defs not refused:\n{v.raw}"
+      return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 /-- E2E check for `compressedGolfSyntax`: same-line `;`-chained `let` (term & `do`) and
     irrefutable literal-tuple `let (a, b) := (1, 2)` must compile and be refused. -/
 private def runCompressedGolfSyntaxE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
@@ -7297,7 +7341,9 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("dedupe / DAG-memoized theorem lowering checks 23-deep diamond in < 10000ms",
       runDedupeDagMemoTheoremE2E ops bin template scratch lakeEnv),
     ("dedupe / linear canonical key checks colliding 21-deep theorems in < 10000ms",
-      runDedupeDagMemoCanonE2E ops bin template scratch lakeEnv)]
+      runDedupeDagMemoCanonE2E ops bin template scratch lakeEnv),
+    ("dedupe / distinct >256-bit Nat literals do not collide while identical ones still refuse",
+      runDedupeLargeNatLitE2E ops bin template scratch lakeEnv)]
   let searchPathMutex ← Std.Mutex.new ()
   let corpusJobs : List (String × IO (Except String Unit)) := [
     ("negative control / legitimate pure idiom corpus (incl. theorem-only, ground decide, budget comment/string notes) builds and checks clean",

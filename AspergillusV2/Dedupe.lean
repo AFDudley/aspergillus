@@ -894,7 +894,7 @@ private def renderCanonicalNodeGo (nodes : Array IRNode) (idx : Nat)
       | .sort .typeSort       => pure "T"
       | .constRef nm          => pure s!"c:{nmKey nm}"
       | .selfRec k            => pure s!"μ{k.val}"
-      | .lit (.natLit v)      => pure s!"n:{v.val}"
+      | .lit (.natLit v)      => pure s!"n:{v.raw}"
       | .lit (.strLit s)      => pure s!"s:{s.raw.length}:{s.raw}"
       | .lit .emptyStrLit     => pure "s:0:"
       | .app fn args          => pure s!"({← ch fn} {← chList args})"
@@ -1063,7 +1063,7 @@ private def lowerExprGo
       let sk := match lvl with | .zero => .prop | _ => .typeSort
       recordMemo (internNode st (.sort sk))
     | .lit (.natVal n) =>
-      recordMemo (internNode st (.lit (.natLit (FiniteCount.saturate n))))
+      recordMemo (internNode st (.lit (.natLit (NonEmptyText.ofOr "0" (toString n)))))
     | .lit (.strVal s) =>
       let litVal : IrLit :=
         match NonEmptyText.parse s with
