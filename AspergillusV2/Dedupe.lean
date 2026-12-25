@@ -870,42 +870,51 @@ private def internNode (st : LowerState) (kind : IRNodeKind) : FiniteCount × Lo
     containing punctuation are strictly injective. Used both for hash-tie breaking in
     `compareNodeId` (insertion-order independence) and to partition hash buckets of size ≥ 2 so
     64-bit hash collisions can never cause a false positive in Engine 1. -/
-private def renderCanonicalNode (nodes : Array IRNode) (idx : Nat) : String :=
-  match nodes[idx]? with
-  | none => "!"
+private def renderCanonicalNodeGo (nodes : Array IRNode) (idx : Nat)
+    (seen : Std.HashMap Nat Nat) : String × Std.HashMap Nat Nat :=
+  if let some id := seen[idx]? then (s!"@{id}", seen)
+  else match nodes[idx]? with
+  | none => ("!", seen)
   | some node =>
-    let ch (c : FiniteCount) : String :=
-      if _h : c.val < idx then renderCanonicalNode nodes c.val else "!"
-    let chList (cs : List FiniteCount) : String :=
-      ",".intercalate (cs.map ch)
+    let id := seen.size
+    let seen0 := seen.insert idx id
+    let ch (c : FiniteCount) : StateM (Std.HashMap Nat Nat) String := fun s =>
+      if _h : c.val < idx then renderCanonicalNodeGo nodes c.val s else ("!", s)
+    let chList (cs : List FiniteCount) : StateM (Std.HashMap Nat Nat) String := do
+      pure (",".intercalate (← cs.mapM ch))
     let nmKey (nm : Name) : String :=
       let s := nm.toString
       s!"{s.length}:{s}"
-    match node.kind with
-    | .bvar k               => s!"b{k.val}"
-    | .fvar nm              => s!"f:{nmKey nm}"
-    | .mvar nm              => s!"m:{nmKey nm}"
-    | .sort .prop           => "P"
-    | .sort .typeSort       => "T"
-    | .constRef nm          => s!"c:{nmKey nm}"
-    | .selfRec k            => s!"μ{k.val}"
-    | .lit (.natLit v)      => s!"n:{v.val}"
-    | .lit (.strLit s)      => s!"s:{s.raw.length}:{s.raw}"
-    | .lit .emptyStrLit     => "s:0:"
-    | .app fn args          => s!"({ch fn} {chList args})"
-    | .lam d b              => s!"(λ:{ch d}.{ch b})"
-    | .forallE d b          => s!"(∀:{ch d}.{ch b})"
-    | .letE t v b           => s!"(let:{ch t}={ch v}.{ch b})"
-    | .proj sn fi tgt       => s!"(p:{nmKey sn}.{fi.val} {ch tgt})"
-    | .matchCases sk ds als => s!"(M:{ch sk}[{chList ds}][{chList als}])"
-    | .interpStr parts      => s!"(I:[{chList parts}])"
-    | .symProp .eq l r      => s!"(={ch l},{ch r})"
-    | .symProp .ne l r      => s!"(≠{ch l},{ch r})"
-    | .symProp .iff l r     => s!"(↔{ch l},{ch r})"
-    | .acProp .conj ops     => s!"(∧[{chList ops}])"
-    | .acProp .disj ops     => s!"(∨[{chList ops}])"
-    | .erasedProp           => "∅"
+    let (body, seenEnd) := (do
+      match node.kind with
+      | .bvar k               => pure s!"b{k.val}"
+      | .fvar nm              => pure s!"f:{nmKey nm}"
+      | .mvar nm              => pure s!"m:{nmKey nm}"
+      | .sort .prop           => pure "P"
+      | .sort .typeSort       => pure "T"
+      | .constRef nm          => pure s!"c:{nmKey nm}"
+      | .selfRec k            => pure s!"μ{k.val}"
+      | .lit (.natLit v)      => pure s!"n:{v.val}"
+      | .lit (.strLit s)      => pure s!"s:{s.raw.length}:{s.raw}"
+      | .lit .emptyStrLit     => pure "s:0:"
+      | .app fn args          => pure s!"({← ch fn} {← chList args})"
+      | .lam d b              => pure s!"(λ:{← ch d}.{← ch b})"
+      | .forallE d b          => pure s!"(∀:{← ch d}.{← ch b})"
+      | .letE t v b           => pure s!"(let:{← ch t}={← ch v}.{← ch b})"
+      | .proj sn fi tgt       => pure s!"(p:{nmKey sn}.{fi.val} {← ch tgt})"
+      | .matchCases sk ds als => pure s!"(M:{← ch sk}[{← chList ds}][{← chList als}])"
+      | .interpStr parts      => pure s!"(I:[{← chList parts}])"
+      | .symProp .eq l r      => pure s!"(={← ch l},{← ch r})"
+      | .symProp .ne l r      => pure s!"(≠{← ch l},{← ch r})"
+      | .symProp .iff l r     => pure s!"(↔{← ch l},{← ch r})"
+      | .acProp .conj ops     => pure s!"(∧[{← chList ops}])"
+      | .acProp .disj ops     => pure s!"(∨[{← chList ops}])"
+      | .erasedProp           => pure "∅").run seen0
+    (s!"#{id}:{body}", seenEnd)
 termination_by idx
+
+private def renderCanonicalNode (nodes : Array IRNode) (idx : Nat) : String :=
+  (renderCanonicalNodeGo nodes idx {}).1
 
 /-- Deterministic insertion-order-independent comparison of two `DedupeIR` node IDs within the
     SAME node table (primary key: 64-bit Merkle hash; exact hash-tie breaker via canonical
@@ -1309,56 +1318,68 @@ private def peelForallBindersGo (acc : List (Expr × BinderInfo)) : Expr → Lis
 
 /-- Check whether node `idx` (in a bottom-up `DedupeIR` node array where every child index `< idx`)
     contains a loose `.bvar (target + localDepth)`. Terminates structurally on `idx` (zero fuel). -/
-private def irHasLooseBVarAt (nodes : Array IRNode) (idx localDepth target : Nat) : Bool :=
-  match nodes[idx]? with
-  | none => false
+private def irHasLooseBVarAtGo (nodes : Array IRNode) (idx localDepth target : Nat)
+    (memo : Std.HashMap (Nat × Nat) Bool) : Bool × Std.HashMap (Nat × Nat) Bool :=
+  if let some hit := memo[(idx, localDepth)]? then (hit, memo)
+  else match nodes[idx]? with
+  | none => (false, memo)
   | some node =>
-    let checkChild (c : FiniteCount) (d : Nat) : Bool :=
-      if _h : c.val < idx then irHasLooseBVarAt nodes c.val d target else false
-    let checkList (cs : List FiniteCount) (d : Nat) : Bool :=
-      cs.any fun c => checkChild c d
-    match node.kind with
-    | .bvar k               => k.val == target + localDepth
-    | .fvar _ | .mvar _ | .sort _ | .constRef _ | .selfRec _ | .lit _ | .erasedProp => false
-    | .app fn args          => checkChild fn localDepth || checkList args localDepth
-    | .lam d b              => checkChild d localDepth || checkChild b (localDepth + 1)
-    | .forallE d b          => checkChild d localDepth || checkChild b (localDepth + 1)
-    | .letE t v b           => checkChild t localDepth || checkChild v localDepth || checkChild b (localDepth + 1)
-    | .proj _ _ tgt         => checkChild tgt localDepth
-    | .matchCases sk ds als => checkChild sk localDepth || checkList ds localDepth || checkList als localDepth
-    | .interpStr parts      => checkList parts localDepth
-    | .symProp _ l r        => checkChild l localDepth || checkChild r localDepth
-    | .acProp _ ops         => checkList ops localDepth
+    let ch (acc : Bool × Std.HashMap (Nat × Nat) Bool) (c : FiniteCount) (d : Nat) :=
+      if acc.1 then acc
+      else if _h : c.val < idx then irHasLooseBVarAtGo nodes c.val d target acc.2
+      else (false, acc.2)
+    let chL (acc : Bool × Std.HashMap (Nat × Nat) Bool) (cs : List FiniteCount) (d : Nat) :=
+      cs.foldl (init := acc) fun cur c => ch cur c d
+    let init := (false, memo)
+    let (res, memo') := match node.kind with
+      | .bvar k => (k.val == target + localDepth, memo)
+      | .fvar _ | .mvar _ | .sort _ | .constRef _ | .selfRec _ | .lit _ | .erasedProp => init
+      | .app fn args => chL (ch init fn localDepth) args localDepth
+      | .lam d b | .forallE d b => ch (ch init d localDepth) b (localDepth + 1)
+      | .letE t v b => ch (ch (ch init t localDepth) v localDepth) b (localDepth + 1)
+      | .proj _ _ tgt => ch init tgt localDepth
+      | .matchCases sk ds als => chL (chL (ch init sk localDepth) ds localDepth) als localDepth
+      | .interpStr parts | .acProp _ parts => chL init parts localDepth
+      | .symProp _ l r => ch (ch init l localDepth) r localDepth
+    (res, memo'.insert (idx, localDepth) res)
 termination_by idx
+
+private def irHasLooseBVarAt (nodes : Array IRNode) (idx localDepth target : Nat) : Bool :=
+  (irHasLooseBVarAtGo nodes idx localDepth target {}).1
 
 /-- Remap free de Bruijn indices above `localDepth` in node `idx` according to `remapFree`
     (terminating strictly on `idx`, zero fuel). -/
-private def irRemapBVars (srcNodes : Array IRNode) (remapFree : Nat → Nat)
-    (idx localDepth : Nat) (st : LowerState) : FiniteCount × LowerState :=
-  match srcNodes[idx]? with
-  | none => internNode st .erasedProp
+private def irRemapBVarsGo (srcNodes : Array IRNode) (remapFree : Nat → Nat)
+    (idx localDepth : Nat) (st : LowerState) (memo : Std.HashMap (Nat × Nat) FiniteCount) :
+    FiniteCount × LowerState × Std.HashMap (Nat × Nat) FiniteCount :=
+  if let some hit := memo[(idx, localDepth)]? then (hit, st, memo)
+  else match srcNodes[idx]? with
+  | none =>
+    let (id, st') := internNode st .erasedProp
+    (id, st', memo)
   | some node =>
-    let mapChild (c : FiniteCount) (d : Nat) (cur : LowerState) : FiniteCount × LowerState :=
-      if _h : c.val < idx then irRemapBVars srcNodes remapFree c.val d cur
-      else internNode cur .erasedProp
-    let mapList (cs : List FiniteCount) (d : Nat) (cur : LowerState) : List FiniteCount × LowerState :=
+    let mapChild (c : FiniteCount) (d : Nat) (cur : _) :=
+      if _h : c.val < idx then irRemapBVarsGo srcNodes remapFree c.val d cur.1 cur.2
+      else
+        let (cid, s') := internNode cur.1 .erasedProp
+        (cid, s', cur.2)
+    let mapList (cs : List FiniteCount) (d : Nat) (cur : _) :=
       let (rev, sEnd) := cs.foldl (init := ([], cur)) fun (acc, s) c =>
         let (cid, s') := mapChild c d s
         (cid :: acc, s')
       (rev.reverse, sEnd)
+    let internNode (cur : LowerState × Std.HashMap (Nat × Nat) FiniteCount) (k : IRNodeKind) :=
+      let (id, s') := Dedupe.internNode cur.1 k
+      (id, s', cur.2.insert (idx, localDepth) id)
+    let st := (st, memo)
     match node.kind with
     | .bvar k =>
       let newIdx :=
         if k.val < localDepth then k.val
         else localDepth + remapFree (k.val - localDepth)
       internNode st (.bvar (FiniteCount.saturate newIdx))
-    | .fvar nm     => internNode st (.fvar nm)
-    | .mvar nm     => internNode st (.mvar nm)
-    | .sort sk     => internNode st (.sort sk)
-    | .constRef nm => internNode st (.constRef nm)
-    | .selfRec k   => internNode st (.selfRec k)
-    | .lit v       => internNode st (.lit v)
-    | .erasedProp  => internNode st .erasedProp
+    | k@(.fvar _) | k@(.mvar _) | k@(.sort _) | k@(.constRef _)
+    | k@(.selfRec _) | k@(.lit _) | k@(.erasedProp) => internNode st k
     | .app fn args =>
       let (fn', st1) := mapChild fn localDepth st
       let (args', st2) := mapList args localDepth st1
@@ -1390,13 +1411,18 @@ private def irRemapBVars (srcNodes : Array IRNode) (remapFree : Nat → Nat)
     | .symProp op l r =>
       let (l', st1) := mapChild l localDepth st
       let (r', st2) := mapChild r localDepth st1
-      let (lo, hi) := orientPair st2.1 l' r'
+      let (lo, hi) := orientPair st2.1.1 l' r'
       internNode st2 (.symProp op lo hi)
     | .acProp op ops =>
       let (ops', st1) := mapList ops localDepth st
-      let sorted := ops'.mergeSort (nodeIdLe st1.1)
+      let sorted := ops'.mergeSort (nodeIdLe st1.1.1)
       internNode st1 (.acProp op sorted)
 termination_by idx
+
+private def irRemapBVars (srcNodes : Array IRNode) (remapFree : Nat → Nat)
+    (idx localDepth : Nat) (st : LowerState) : FiniteCount × LowerState :=
+  let (id, st', _) := irRemapBVarsGo srcNodes remapFree idx localDepth st {}
+  (id, st')
 
 /-- Extract top-level conjuncts from a lowered `Prop` hypothesis (`P ∧ Q → R` ≃ `P → Q → R`). -/
 private def splitConjHypothesis (nodes : Array IRNode) (id : FiniteCount) : List FiniteCount :=
