@@ -766,4 +766,124 @@ theorem temperFixpoint_terminates
       · rw [hFin]; exact temperRankLe_trans hLe (Or.inr hDec)
       · rw [hFin]; exact hConv
 
+/-! ### Section 5: InfoTree Source-Level Redundancy Detection (`INV-TEMP-05`, `INV-TEMP-07`) -/
+
+/-- Closed `InfoTree`-witnessed redundant tactic step carrying its strictly shrinking
+    `SpanEdit` (`INV-TEMP-05`). -/
+inductive RedundantTacticStep where
+  | stateInvariantNoop (edit : AspergillusV2.Contraction.SpanEdit)
+  | defEqCheckNoop (edit : AspergillusV2.Contraction.SpanEdit) (ti : Lean.Elab.TacticInfo)
+  | deadLocalBinding (edit : AspergillusV2.Contraction.SpanEdit)
+
+/-- Instantiate before/after goal & local-context expression pairs when `(gB, gA)` share
+    identical non-implementation-detail `FVarId` shape (`none` on shape mismatch). -/
+def goalPairObligations? (mctxB mctxA : Lean.MetavarContext)
+    (gB gA : Lean.MVarId) : Option (List (Lean.Expr × Lean.Expr)) :=
+  match mctxB.findDecl? gB, mctxA.findDecl? gA with
+  | some db, some da =>
+    let nonImpl (lc : Lean.LocalContext) : List Lean.LocalDecl :=
+      lc.foldl (init := []) fun acc ld => if ld.isImplementationDetail then acc else ld :: acc
+    let lB := nonImpl db.lctx
+    let lA := nonImpl da.lctx
+    if lB.length != lA.length then none
+    else
+      let pair eB eA :=
+        ((Lean.instantiateMVarsCore mctxB eB).1, (Lean.instantiateMVarsCore mctxA eA).1)
+      (lB.zip lA).foldlM (init := [pair db.type da.type]) fun acc (lb, la) =>
+        if lb.fvarId != la.fvarId then none
+        else
+          let acc' := pair lb.type la.type :: acc
+          match lb.value?, la.value? with
+          | some vb, some va => some (pair vb va :: acc')
+          | none, none => some acc'
+          | _, _ => none
+  | _, _ => none
+
+/-- Classify a surface tactic step from baseline `TacticInfo` and its `ContextInfo` final
+    `MetavarContext`:
+    1. Dead local `have`/`let` whose introduced `FVarId`s are absent from the elaborated
+       continuation proof term.
+    2. State-invariant no-op whose before/after goals are structurally identical (or share
+       `FVarId` shape for `Meta.isDefEq` confirmation). -/
+def classifyTacticStepRedundancy (finalMctx : Lean.MetavarContext)
+    (ti : Lean.Elab.TacticInfo) (edit : AspergillusV2.Contraction.SpanEdit) :
+    Option RedundantTacticStep :=
+  if ti.goalsBefore.isEmpty || ti.goalsBefore.length != ti.goalsAfter.length then none
+  else if isRemovableHaveOrLetKind ti.stx.getKind then
+    match ti.goalsBefore, ti.goalsAfter with
+    | gB :: restB, gA :: restA =>
+      if restB != restA then none
+      else
+        match ti.mctxBefore.findDecl? gB, ti.mctxAfter.findDecl? gA with
+        | some db, some da =>
+          let introduced := da.lctx.foldl (init := []) fun xs ld =>
+            if !ld.isImplementationDetail && (db.lctx.find? ld.fvarId).isNone then
+              ld.fvarId :: xs
+            else xs
+          let proof := (Lean.instantiateMVarsCore finalMctx (.mvar gA)).1
+          if !introduced.isEmpty && !proof.hasExprMVar &&
+              !proof.hasAnyFVar introduced.contains then
+            some (.deadLocalBinding edit)
+          else none
+        | _, _ => none
+    | _, _ => none
+  else
+    Option.map
+      (fun obLists =>
+        if obLists.all (·.all fun (a, b) => a.eqv b) then .stateInvariantNoop edit
+        else .defEqCheckNoop edit ti)
+      ((ti.goalsBefore.zip ti.goalsAfter).mapM fun (gb, ga) =>
+        goalPairObligations? ti.mctxBefore ti.mctxAfter gb ga)
+
+/-- Any tactic step with empty `goalsBefore` or that changes goal count (including closing a
+    goal or branching) is never classified as redundant.
+    Enforces: INV-TEMP-05 -/
+theorem classifyTacticStepRedundancy_none_of_goalCount_ne
+    (finalMctx : Lean.MetavarContext) (ti : Lean.Elab.TacticInfo)
+    (edit : AspergillusV2.Contraction.SpanEdit)
+    (h : ti.goalsBefore.isEmpty ∨ ti.goalsBefore.length ≠ ti.goalsAfter.length) :
+    classifyTacticStepRedundancy finalMctx ti edit = none := by
+  rcases h with hE | hNe
+  · simp [classifyTacticStepRedundancy, hE]
+  · simp [classifyTacticStepRedundancy, bne, hNe]
+
+/-- Extract all `InfoTree`-witnessed redundant tactic steps (state-invariant no-ops and dead
+    `have`/`let` bindings) inside a single command in one pre-order `InfoTree.foldInfo` pass,
+    independent of kernel DAG size (`proofBloatHotspots`).
+    Only registers direct surface items of multi-step (`≥ 2`) tactic sequences whose span is
+    strictly smaller than the enclosing sequence (filtering macro-expanded synthetic steps). -/
+def collectInfoTreeRedundantSteps (cmdSrc : SourceBytes)
+    (trees : List Lean.Elab.InfoTree) : List RedundantTacticStep :=
+  let init : List RedundantTacticStep ×
+      Std.HashMap (Nat × Nat) AspergillusV2.Contraction.SpanEdit := ([], {})
+  (trees.foldl (init := init) fun st tree =>
+    tree.foldInfo (init := st) fun ctx info (out, steps) =>
+      match info with
+      | .ofTacticInfo ti =>
+        match ti.stx.getPos?, ti.stx.getTailPos? with
+        | some p, some q =>
+          let k := ti.stx.getKind
+          let seq :=
+            if k == ``Lean.Parser.Tactic.tacticSeq1Indented then ti.stx.getArg 0
+            else if k == ``Lean.Parser.Tactic.tacticSeqBracketed then ti.stx.getArg 1
+            else .missing
+          if seq.getArgs.size ≥ 3 then
+            (out, seq.getArgs.foldl (init := steps) fun m it =>
+              match it.getPos?, it.getTailPos?, mkAnchor? cmdSrc it.getKind it with
+              | some ip, some iq, some anc =>
+                if hPos : iq.byteIdx - ip.byteIdx < q.byteIdx - p.byteIdx ∧ 0 < anc.span.len then
+                  m.insert (ip.byteIdx, iq.byteIdx) (.delete anc hPos.2)
+                else m
+              | _, _, _ => m)
+          else
+            match steps[(p.byteIdx, q.byteIdx)]? with
+            | some edit =>
+              if k.toString == edit.anchor.nodeKind.raw then
+                ((classifyTacticStepRedundancy ctx.mctx ti edit).toList ++ out,
+                 steps.erase (p.byteIdx, q.byteIdx))
+              else (out, steps)
+            | none => (out, steps)
+        | _, _ => (out, steps)
+      | _ => (out, steps)).1.reverse
+
 end AspergillusV2.Temper.ShrinkProof

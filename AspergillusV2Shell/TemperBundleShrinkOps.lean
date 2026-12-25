@@ -605,8 +605,8 @@ private structure DirtyCmdSnapshot where
   relQueue               : List TacticSnapshot
   cmdProbes              : Std.HashMap (Nat × Nat) GoalProbeContext
 
-/-- Immutable snapshot of a non-dirty command that contains at least one candidate orphaned
-    `have`/`let` binding for isolated single-command probing. -/
+/-- Immutable snapshot of a non-dirty command carrying baseline `InfoTree` redundancy or
+    unused-linter diagnostics for isolated single-command cleanup. -/
 private structure HaveLetCmdSnapshot where
   cmdIdx       : Nat
   lineStart    : Nat
@@ -615,9 +615,11 @@ private structure HaveLetCmdSnapshot where
   preCmdState  : Elab.Command.State
   origConsts   : Std.HashMap Lean.Name Lean.ConstantInfo
   beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name)
+  origCst      : Nat
   origHb       : Nat
   declIdent?   : Option Lean.Name
   initMsgs     : Lean.MessageLog := {}
+  initTrees    : List Elab.InfoTree := []
 
 /-- Deterministic per-command result produced by Phase B workers, merged in strict ascending
     `cmdIdx` order. -/
@@ -639,75 +641,86 @@ private structure CmdProbeOutcome where
 
 /-- Extract candidate `SpanEdit`s overlapping `linter.unusedSimpArgs` or
     `linter.unusedVariables` warnings present in `msgs`. -/
-private def extractDiagnosticWarnedEdits (cmdSrc : SourceBytes) (msgs : Lean.MessageLog)
-    (edits : List AspergillusV2.Contraction.SpanEdit) :
+private def extractDiagnosticWarnedEdits (preCmdState : Elab.Command.State) (fileName : String)
+    (cmdSrc : SourceBytes) (msgs : Lean.MessageLog) :
     IO (List AspergillusV2.Contraction.SpanEdit) := do
-  let msgList := msgs.toList
-  if edits.isEmpty || msgList.isEmpty then
-    return []
-  let some srcStr := String.fromUTF8? cmdSrc.raw
-    | return []
+  let warnMsgs := msgs.toList.filter isUnusedLinterMessage
+  if warnMsgs.isEmpty then return []
+  let some stx := parseSingleCmdFromSource preCmdState fileName cmdSrc | return []
+  let edits := harvestHaveLetEditsInCmd cmdSrc stx
+  let some srcStr := String.fromUTF8? cmdSrc.raw | return []
   let fileMap := FileMap.ofString srcStr
-  let mut warnSpans : List (Nat × Nat) := []
-  for msg in msgList do
-    if isUnusedLinterMessage msg then
-      let wStart := (fileMap.ofPosition msg.pos).byteIdx
-      let wEnd :=
-        match msg.endPos with
-        | some ep => (fileMap.ofPosition ep).byteIdx
-        | none    => wStart
-      warnSpans := (wStart, wEnd) :: warnSpans
-  if warnSpans.isEmpty then
-    return []
+  let warnSpans := warnMsgs.map fun msg =>
+    let ws := (fileMap.ofPosition msg.pos).byteIdx
+    (ws, match msg.endPos with | some ep => (fileMap.ofPosition ep).byteIdx | none => ws)
   return edits.filter fun e =>
     let es := e.anchor.span.startByte.val
     let ee := e.anchor.span.endByte.val
     warnSpans.any fun (ws, we) =>
-      if ws < we then es < we && ws < ee
-      else es ≤ ws && ws < ee
+      if ws < we then es < we && ws < ee else es ≤ ws && ws < ee
 
-/-- Single-shot batch deletion of statically unused `have`/`let` bindings plus exact spans
-    reported by baseline `linter.unusedSimpArgs` / `linter.unusedVariables` diagnostics.
-    Performs at most ONE command elaboration (zero retry loop, zero brute-force `simp`-arg or
-    tactic-step probing, zero wall-clock bailouts). -/
+/-- Confirm definitional equivalence of before/after goal types and local contexts in `MetaM`
+    using the pure `goalPairObligations?` expression pairs. -/
+private def verifyDefEqNoopInMetaM (fileName : String) (env : Environment)
+    (ti : Elab.TacticInfo) : IO Bool := do
+  let coreCtx : Core.Context := {
+    fileName, fileMap := FileMap.ofString "",
+    initHeartbeats := ← IO.getNumHeartbeats, maxHeartbeats := 500000
+  }
+  let action : MetaM Bool :=
+    (ti.goalsBefore.zip ti.goalsAfter).allM fun (gb, ga) =>
+      match goalPairObligations? ti.mctxBefore ti.mctxAfter gb ga with
+      | none => pure false
+      | some obs => ga.withContext (obs.allM fun (a, b) => Meta.isDefEq a b)
+  return match ← (action.toIO coreCtx { env } {} { mctx := ti.mctxAfter }).toBaseIO with
+    | .ok (ok, _, _) => ok
+    | .error _ => false
+
+/-- Atomic `InfoTree`-driven batch deletion of state-invariant no-op tactic steps, dead local
+    `have`/`let` bindings (absent `FVarId` in elaborated proof term), and baseline
+    unused-linter diagnostics. Verifies zero warnings, strict CST shrink, preserved public/
+    protected declarations, and standard/subset axioms, iterating cleanly on strict CST
+    shrinkage (`termination_by curCst`) so chained dead bindings reach fixpoint in one run. -/
 private def probeSingleCmdHaveLet (fileName : String)
     (preCmdState : Elab.Command.State)
     (origConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
     (protectedNames : Std.HashSet String)
     (beforeAxioms : Std.HashMap Lean.Name (Std.HashSet Lean.Name))
-    (origHb maxHeartbeatsPerProbe : Nat) (cmdSrc : SourceBytes)
-    (initMsgs : Lean.MessageLog := {}) :
-    IO (SourceBytes × Option (Std.HashMap Lean.Name Lean.ConstantInfo)) := do
-  let some stx := parseSingleCmdFromSource preCmdState fileName cmdSrc
-    | return (cmdSrc, none)
-  let edits := harvestHaveLetEditsInCmd cmdSrc stx
-  if edits.isEmpty then
-    return (cmdSrc, none)
-  let haveLetEdits := edits.filter isHaveOrLetEdit
-  let diagEdits ← extractDiagnosticWarnedEdits cmdSrc initMsgs edits
-  let batchEdits := selectDisjointEdits (haveLetEdits ++ diagEdits)
-  if batchEdits.isEmpty then
-    return (cmdSrc, none)
-  let some batchSrc := applyBatchDeleteEditsUnchecked cmdSrc batchEdits
-    | return (cmdSrc, none)
-  let hbCap := Nat.min maxHeartbeatsPerProbe (Nat.max 5000 ((origHb * 120) / 100 + 1000))
-  let (ok, _, _, _, candState) ←
-    elabSingleCommandWithState fileName batchSrc preCmdState hbCap true false
-  if !ok then
-    return (cmdSrc, none)
-  let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
-  if !(allPublicAndProtectedPreserved protectedNames origConsts candConsts &&
-       !candIntroducesForbiddenEscapeHatch origConsts candConsts) then
-    return (cmdSrc, none)
-  let axOk ←
-    if beforeAxioms.isEmpty then pure true
-    else
-      let axV ← checkCmdAxiomsAndReplay preCmdState.env candConsts beforeAxioms
-      pure (axV == .standardOnly)
-  if axOk then
-    return (batchSrc, some candConsts)
-  else
-    return (cmdSrc, none)
+    (origHb maxHeartbeatsPerProbe : Nat) (curSrc : SourceBytes) (curCst : Nat)
+    (curMsgs : Lean.MessageLog := {}) (curTrees : List Elab.InfoTree := [])
+    (lastConsts? : Option (Std.HashMap Lean.Name Lean.ConstantInfo) := none) :
+    IO (SourceBytes × Nat × Option (Std.HashMap Lean.Name Lean.ConstantInfo)) := do
+  let infoEdits ← (collectInfoTreeRedundantSteps curSrc curTrees).filterMapM fun
+    | .stateInvariantNoop edit | .deadLocalBinding edit => pure (some edit)
+    | .defEqCheckNoop edit ti => do
+      pure (if ← verifyDefEqNoopInMetaM fileName preCmdState.env ti then some edit else none)
+  let diagEdits ← extractDiagnosticWarnedEdits preCmdState fileName curSrc curMsgs
+  let batchEdits :=
+    selectDisjointEdits
+      (AspergillusV2.Contraction.sortCandidatesDescending (infoEdits ++ diagEdits))
+  if batchEdits.isEmpty then return (curSrc, curCst, lastConsts?)
+  let some batchSrc := applyBatchDeleteEditsUnchecked curSrc batchEdits
+    | return (curSrc, curCst, lastConsts?)
+  let some batchStx := parseSingleCmdFromSource preCmdState fileName batchSrc
+    | return (curSrc, curCst, lastConsts?)
+  let batchCst := countSyntaxNodes batchStx
+  if _hShrink : batchCst < curCst then
+    let hbCap := Nat.min maxHeartbeatsPerProbe (Nat.max 5000 ((origHb * 120) / 100 + 1000))
+    let (ok, _, _, _, candState) ←
+      elabSingleCommandWithState fileName batchSrc preCmdState hbCap true false
+    if !ok then return (curSrc, curCst, lastConsts?)
+    let candConsts := collectMap2Delta preCmdState.env.constants.map₂ candState.env.constants.map₂
+    if !(allPublicAndProtectedPreserved protectedNames origConsts candConsts &&
+         !candIntroducesForbiddenEscapeHatch origConsts candConsts) then
+      return (curSrc, curCst, lastConsts?)
+    if (← checkCmdAxiomsAndReplay preCmdState.env candConsts beforeAxioms) == .standardOnly then
+      probeSingleCmdHaveLet fileName preCmdState origConsts protectedNames beforeAxioms
+        origHb maxHeartbeatsPerProbe batchSrc batchCst candState.messages
+        candState.infoState.trees.toList (some candConsts)
+    else return (curSrc, curCst, lastConsts?)
+  else return (curSrc, curCst, lastConsts?)
+termination_by curCst
+decreasing_by exact _hShrink
 
 /-- Phase A: single sequential baseline walk over commands `0..N-1`, producing the rolling
     `endState`, global baseline metrics, immutable `DirtyCmdSnapshot`s for parallel proof
@@ -829,33 +842,32 @@ private def collectBaselineCommands (fileName : String) (inputCtx : Lean.Parser.
                 cmdProbes              := cmdProbes
               }
               pure (snap :: dirtyRev, haveLetRev, origDag)
-            else if runPostContraction && !touchesProtectedDef && lineStart ≤ rawEnd && rawEnd ≤ src.raw.size &&
-                    (match String.fromUTF8? cmdSrc.raw with
-                     | some s => hasPotentialNestedContractionSource s
-                     | none   => false) &&
-                    (let candEdits := harvestHaveLetEditsInCmd cmdSrc
-                        (match parseSingleCmdFromSource cmdState fileName cmdSrc with
-                         | some stx => stx
-                         | none     => cmd)
-                     candEdits.any isHaveOrLetEdit ||
-                     nextCmdState.messages.toList.any (fun m => m.severity == .warning) && !candEdits.isEmpty) then
-              let beforeAxioms ←
-                if touchesProtectedThm then
-                  collectDeclAxiomsMap nextCmdState.env origConsts
-                else pure {}
-              let hSnap : HaveLetCmdSnapshot := {
-                cmdIdx       := cmdIdx
-                lineStart    := lineStart
-                rawEnd       := rawEnd
-                cmdSrc       := cmdSrc
-                preCmdState  := cmdState
-                origConsts   := origConsts
-                beforeAxioms := beforeAxioms
-                origHb       := origHb.val
-                declIdent?   := declIdent?
-                initMsgs     := nextCmdState.messages
-              }
-              pure (dirtyRev, hSnap :: haveLetRev, 0)
+            else if runPostContraction && !touchesProtectedDef &&
+                    lineStart ≤ rawEnd && rawEnd ≤ src.raw.size then
+              let infoTrees := nextCmdState.infoState.trees.toList
+              if !(collectInfoTreeRedundantSteps cmdSrc infoTrees).isEmpty ||
+                 nextCmdState.messages.toList.any isUnusedLinterMessage then
+                let beforeAxioms ←
+                  if touchesProtectedThm then
+                    collectDeclAxiomsMap nextCmdState.env origConsts
+                  else pure {}
+                let hSnap : HaveLetCmdSnapshot := {
+                  cmdIdx       := cmdIdx
+                  lineStart    := lineStart
+                  rawEnd       := rawEnd
+                  cmdSrc       := cmdSrc
+                  preCmdState  := cmdState
+                  origConsts   := origConsts
+                  beforeAxioms := beforeAxioms
+                  origCst      := origCst
+                  origHb       := origHb.val
+                  declIdent?   := declIdent?
+                  initMsgs     := nextCmdState.messages
+                  initTrees    := infoTrees
+                }
+                pure (dirtyRev, hSnap :: haveLetRev, 0)
+              else
+                pure (dirtyRev, haveLetRev, 0)
             else
               pure (dirtyRev, haveLetRev, 0)
       if _hprog : parserState.pos.byteIdx < parserState'.pos.byteIdx then
@@ -927,12 +939,15 @@ private def runDirtyCmdProbe (fileName : String) (totalBytes : Nat) (fileValid :
     shrinkCommandFixpoint fileName snap.preCmdState snap.origConsts protectedNames snap.beforeAxioms
       snap.origHb.val 0 cmdHbBudget maxHeartbeatsPerProbe minSpanLines snap.declRewrittenOrBloated snap.cmdSrc
       snap.postCmdState snap.cmdProbes origMetrics snap.relQueue {} [] []
-  let (finalCmdSrc, haveLetConsts?) ←
+  let shrunkCst :=
+    if shrunkSrc.raw != snap.cmdSrc.raw then finalMetrics.cstNodes.val else snap.origCst
+  let (finalCmdSrc, finalCst, haveLetConsts?) ←
     if runPostContraction then
       probeSingleCmdHaveLet fileName snap.preCmdState snap.origConsts protectedNames
-        snap.beforeAxioms snap.origHb.val maxHeartbeatsPerProbe shrunkSrc shrunkPostState.messages
+        snap.beforeAxioms snap.origHb.val maxHeartbeatsPerProbe shrunkSrc shrunkCst
+        shrunkPostState.messages shrunkPostState.infoState.trees.toList
     else
-      pure (shrunkSrc, none)
+      pure (shrunkSrc, shrunkCst, none)
   match declKeyInfo? with
   | some (cacheDir, envDig, declNameNe, declRole) =>
     let (_, stampKey) := mkDeclKey cacheDir envDig declNameNe declRole finalCmdSrc.raw
@@ -959,7 +974,7 @@ private def runDirtyCmdProbe (fileName : String) (totalBytes : Nat) (fileValid :
     accepted     := accRev.reverse
     rejected     := rejRev.reverse
     origCst      := snap.origCst
-    finalCst     := if shrunkSrc.raw != snap.cmdSrc.raw then finalMetrics.cstNodes.val else snap.origCst
+    finalCst     := finalCst
     origDag      := snap.origDag
     finalDag     := if shrunkSrc.raw != snap.cmdSrc.raw then finalMetrics.dagNodes.val else snap.origDag
     origHb       := snap.origHb.val
@@ -1051,14 +1066,20 @@ def runShrinkProofPassWithGoalInfos (baseEnv : Environment) (fileName : String) 
   let haveLetOutcomesArr ←
     if runPostContraction then
       mapBoundedParallel maxIntraFileThreads haveLetOnlyCmds.toArray
-        (none : Option (Nat × RawSpanPatch × Nat × Std.HashMap Lean.Name Lean.ConstantInfo × Option (Std.HashMap Lean.Name Lean.ConstantInfo)))
+        (none : Option (Nat × RawSpanPatch × Nat × Nat ×
+          Std.HashMap Lean.Name Lean.ConstantInfo ×
+          Option (Std.HashMap Lean.Name Lean.ConstantInfo)))
         fun hSnap => do
-          let (postSrc, postConsts?) ← probeSingleCmdHaveLet fileName hSnap.preCmdState hSnap.origConsts
-            protectedNames hSnap.beforeAxioms hSnap.origHb maxHeartbeatsPerProbe hSnap.cmdSrc hSnap.initMsgs
+          let (postSrc, postCst, postConsts?) ←
+            probeSingleCmdHaveLet fileName hSnap.preCmdState hSnap.origConsts protectedNames
+              hSnap.beforeAxioms hSnap.origHb maxHeartbeatsPerProbe hSnap.cmdSrc hSnap.origCst
+              hSnap.initMsgs hSnap.initTrees
           if postSrc.raw != hSnap.cmdSrc.raw then
-            let saved := if postSrc.size < hSnap.cmdSrc.size then hSnap.cmdSrc.size - postSrc.size else 0
+            let saved := hSnap.cmdSrc.size - postSrc.size
+            let cstSaved := hSnap.origCst - postCst
             match mkCmdReplacePatch? src.size hSnap.lineStart hSnap.rawEnd src.valid postSrc with
-            | some p => pure (some (hSnap.cmdIdx, p, saved, hSnap.origConsts, postConsts?))
+            | some p =>
+              pure (some (hSnap.cmdIdx, p, saved, cstSaved, hSnap.origConsts, postConsts?))
             | none   => pure none
           else
             pure none
@@ -1091,8 +1112,9 @@ def runShrinkProofPassWithGoalInfos (baseEnv : Environment) (fileName : String) 
     | none    => pure ()
   for entry? in haveLetOutcomesArr do
     match entry? with
-    | some (idx, p, saved, origCs, finalCs?) =>
+    | some (idx, p, saved, cstSaved, origCs, finalCs?) =>
       haveLetSaved := haveLetSaved + saved
+      aCst := aCst - cstSaved
       indexedPatches := (idx, p) :: indexedPatches
       match finalCs? with
       | some fc => constDeltas := (origCs, fc) :: constDeltas
