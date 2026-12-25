@@ -80,6 +80,17 @@ inductive CstContractSkippedReason where
   | elabRejected (detail : NonEmptyText)
   deriving Repr, BEq, DecidableEq
 
+namespace CstContractSkippedReason
+
+/-- Closed skip reason for cloned tactics over non-anti-unifiable / unprovable goals. -/
+def heterogeneousGoalScript (detail : NonEmptyText :=
+    NonEmptyText.ofLiteral "site goals do not anti-unify into a provable theorem") :
+    CstContractSkippedReason :=
+  .elabRejected (NonEmptyText.ofOr "heterogeneousGoalScript"
+    s!"skipped heterogeneousGoalScript: {detail.raw}")
+
+end CstContractSkippedReason
+
 /-- Proof-carrying intra-module CST clone contraction plan:
     - `sitesGeTwo`: at least 2 clone sites are rewritten.
     - `noNumericSuffix`: helper name never carries a `_1`/`_2` collision suffix.
@@ -849,67 +860,101 @@ def stripLeadingForalls : Expr → Expr
   | .mdata _ e          => stripLeadingForalls e
   | e                   => e
 
-/-- Normalize bound-variable indices to `0` and strip `mdata` so two alpha-equivalent closed
-    forall types necessarily have identical conclusion skeletons (`Expr.eqv`). -/
-private def goalConclusionSkeleton : Expr → Expr
-  | .bvar _            => .bvar 0
-  | .fvar _            => .bvar 0
-  | .mvar _            => .bvar 0
-  | .sort u            => .sort u
-  | .const nm _        => .const nm []
-  | .lit l             => .lit l
-  | .mdata _ e         => goalConclusionSkeleton e
-  | .proj nm idx e     => .proj nm idx (goalConclusionSkeleton e)
-  | .app fn arg        => .app (goalConclusionSkeleton fn) (goalConclusionSkeleton arg)
-  | .lam n d b bi      => .lam n (goalConclusionSkeleton d) (goalConclusionSkeleton b) bi
-  | .forallE n d b bi  => .forallE n (goalConclusionSkeleton d) (goalConclusionSkeleton b) bi
-  | .letE _ _ _ b _    => goalConclusionSkeleton b
+/-! ### Section 6c: Pure Multi-Site Goal Anti-Unification (Pfenning 1991 / Ghanbari 2025) -/
 
-/-- Zero-elaboration necessary condition on `tacticBlock` clone sites against `cmdsWithNs` and
-    compiled module constants `preConsts`:
-    1. All sites must belong to commands in the same enclosing namespace (required by
-       `buildTacticCandidate`).
-    2. Whenever every site spans the entire `by ...` RHS of a compiled declaration in `preConsts`,
-       their `stripLeadingForalls` goal conclusions MUST have matching `goalConclusionSkeleton`s
-       (otherwise `closed.eqv closed0` in `buildTacticCandidateFromInfos` is mathematically
-       impossible). Nested sub-proof tactic blocks always pass conservatively. -/
+/-- Dedicated synthetic `FVarId` representing anti-unification hole `idx`. -/
+def auHoleFVarId (idx : Nat) : Lean.FVarId :=
+  ⟨.num (.str .anonymous "__asp_au_hole") idx⟩
+
+private def allocOrReuseAuHole (tup : List Expr) (holes : List (List Expr)) :
+    Expr × List (List Expr) :=
+  match holes.findIdx? fun h => (h.zip tup).all fun (a, b) => a.eqv b with
+  | some idx => (.fvar (auHoleFVarId idx), holes)
+  | none     => (.fvar (auHoleFVarId holes.length), holes ++ [tup])
+
+/-- Pure multi-site first-order `Expr` anti-unification (structural recursion on `e0`), threading
+    maximally-shared hole tuples `holes`. Treats `OfNat.ofNat` as atomic so numerals generalize
+    as value-typed holes rather than `OfNat` instances. -/
+def antiUnifyExprsCore (e0 : Expr) (rest : List Expr) (holes : List (List Expr)) :
+    Expr × List (List Expr) :=
+  let rest' := rest.map Expr.consumeMData
+  match e0 with
+  | .mdata _ inner => antiUnifyExprsCore inner rest' holes
+  | e0'@(.app f0 a0) =>
+    if rest'.all (·.eqv e0') then (e0', holes)
+    else match rest'.mapM fun
+        | e@(.app f a) =>
+          if !e0'.isAppOf ``OfNat.ofNat && e.getAppNumArgs == e0'.getAppNumArgs &&
+              e.getAppFn.consumeMData.eqv e0'.getAppFn.consumeMData then
+            some (f, a)
+          else none
+        | _ => none with
+      | some ps =>
+        let (gf, h1) := antiUnifyExprsCore f0 (ps.map (·.1)) holes
+        let (ga, h2) := antiUnifyExprsCore a0 (ps.map (·.2)) h1
+        (.app gf ga, h2)
+      | none => allocOrReuseAuHole (e0' :: rest') holes
+  | e0'@(.forallE n d0 b0 bi) =>
+    if rest'.all (·.eqv e0') then (e0', holes)
+    else
+      match rest'.mapM fun | .forallE _ d b _ => some (d, b) | _ => none with
+      | some bs =>
+        let (gd, h1) := antiUnifyExprsCore d0 (bs.map (·.1)) holes
+        let (gb, h2) := antiUnifyExprsCore b0 (bs.map (·.2)) h1
+        (.forallE n gd gb bi, h2)
+      | none => allocOrReuseAuHole (e0' :: rest') holes
+  | e0 =>
+    if rest'.all (·.eqv e0) then (e0, holes)
+    else allocOrReuseAuHole (e0 :: rest') holes
+
+/-- Insert generalized hole `forallE` binders after `depth` leading `forallE` binders of `e`,
+    abstracting their synthetic `auHoleFVarId`s in the inner body. -/
+def insertForallsAfter (depth : Nat) (holeBinders : List (Name × Expr)) (e : Expr) : Expr :=
+  match depth, e.consumeMData with
+  | 0, inner =>
+    let fvs := (List.range holeBinders.length).map (Expr.fvar ∘ auHoleFVarId) |>.toArray
+    holeBinders.foldr (init := inner.abstract fvs) fun (nm, ty) acc =>
+      .forallE nm ty acc .default
+  | n + 1, .forallE nm d b bi => .forallE nm d (insertForallsAfter n holeBinders b) bi
+  | _, inner => inner
+
+/-- Zero-elaboration necessary condition on `tacticBlock` clone sites: all sites must belong to
+    commands in the same enclosing namespace (goal anti-unification runs on elaborated `InfoTree`
+    goals so parameterizable diffs are contracted and heterogeneous goals emit explicit skips). -/
 def tacticGroupGoalsMayMatchInConsts
     (cmdsWithNs : List (ParsedCommand × Name × Name))
-    (preConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
+    (_preConsts : Std.HashMap Lean.Name Lean.ConstantInfo)
     (g : CstCloneGroup) : Bool :=
   match g.sites.mapM (findOwningCommand? cmdsWithNs) with
+  | some owners => allSameNamespace (owners.map (·.2.1))
   | none => false
-  | some owners =>
-    if !allSameNamespace (owners.map (·.2.1)) then false
-    else
-      -- Index `preConsts` by both raw kernel name and `userName` so `private theorem`s
-      -- (`_private.<mod>.0.<fullNm>`) resolve in O(1) without falling back to full-file elab.
-      let byUser : Std.HashMap Lean.Name Lean.ConstantInfo :=
-        preConsts.fold (init := preConsts) fun acc nm ci =>
-          let u := AspergillusV2.KernelEnv.userName nm
-          if acc.contains u then acc else acc.insert u ci
-      let fullRhsSkels? : Option (List Expr) :=
-        (g.sites.zip owners).mapM fun (site, (cmd, _, fullNm)) =>
-          match commandSigAndVal? cmd.stx with
-          | none => none
-          | some (_, val) =>
-            match declValSimpleRhs? val with
-            | none => none
-            | some rhs =>
-              match rhs.getPos?, rhs.getTailPos? with
-              | some p, some q =>
-                if p.byteIdx == site.startByte.val && q.byteIdx == site.endByte.val then
-                  match byUser[fullNm]? with
-                  | some ci => some (goalConclusionSkeleton (stripLeadingForalls ci.type))
-                  | none    => none
-                else none
-              | _, _ => none
-      match fullRhsSkels? with
-      | none => true
-      | some [] | some [_] => true
-      | some (s0 :: rest) => rest.all (·.eqv s0)
 
 /-! ### Section 7: Kernel Theorems (Non-Trivial, Standard Axioms Only) -/
+
+private theorem consumeMData_idemp (e : Expr) :
+    e.consumeMData.consumeMData = e.consumeMData := by
+  induction e with
+  | mdata _ inner ih => simpa [Expr.consumeMData] using ih
+  | _ => rfl
+
+/-- Equivalent expressions allocate zero new anti-unification holes. -/
+theorem antiUnifyExprsCore_eqv_no_holes (e0 : Expr) (rest : List Expr)
+    (holes : List (List Expr))
+    (h : rest.all (fun e => e.consumeMData.eqv e0.consumeMData) = true) :
+    (antiUnifyExprsCore e0 rest holes).2 = holes := by
+  induction e0 generalizing rest with
+  | mdata _ inner ih =>
+    unfold antiUnifyExprsCore
+    apply ih
+    rw [List.all_map]
+    simpa [Expr.consumeMData, Function.comp, consumeMData_idemp] using h
+  | _ =>
+    simp only [Expr.consumeMData, List.all_eq_true] at h
+    unfold antiUnifyExprsCore
+    simp only [List.all_map, Function.comp, List.all_eq_true]
+    split
+    · rfl
+    · contradiction
 
 /-- Every pair of rewrite sites across ALL plans emitted by `selectIntraModuleCstPlans`
     has strictly disjoint byte spans. -/

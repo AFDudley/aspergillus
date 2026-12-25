@@ -140,14 +140,13 @@ private def extractSiteGoalSignature (env : Environment) (info : TacticGoalProof
     return .error s!"goal signature extraction failed: {msg}"
 
 /-- Build a `CstContractCandidate` for an intra-module `tacticBlock` `CstCloneGroup` by
-    inspecting `InfoTree` goal types and verifying alpha-equivalence (`Expr.eqv`) across all
-    clone sites. -/
+    inspecting `InfoTree` goal types: Tier 1 exact `Expr.eqv` (Ghanbari 2025), then Tier 2
+    multi-site goal anti-unification (Pfenning 1991), else explicit `.heterogeneousGoalScript`. -/
 private def buildTacticCandidateFromInfos (env : Environment) (src : SourceBytes)
     (cmdsWithNs : List (ParsedCommand × Name × Name)) (goalInfos : List TacticGoalProofInfo)
     (g : CstCloneGroup) : IO (Except CstContractSkippedReason CstContractCandidate) := do
-  let sites := g.sites
   let mut sigs : List (Expr × List (String × String) × String × List String) := []
-  for site in sites do
+  for site in g.sites do
     let some info := findTacticGoalInfo? goalInfos site.startByte.val site.endByte.val
       | return .error .noParameterizableDiff
     match ← extractSiteGoalSignature env info with
@@ -157,13 +156,45 @@ private def buildTacticCandidateFromInfos (env : Environment) (src : SourceBytes
   match sigsOrd with
   | [] | [_] => return .error .noParameterizableDiff
   | (closed0, binders0, goalTxt0, args0) :: rest =>
-    -- Verify every site has alpha-equivalent closed goal signature and matching binder arity.
-    let allCompat := rest.all fun (closed, _, _, args) =>
-      closed.eqv closed0 && args.length == args0.length
-    if !allCompat then
-      return .error .noParameterizableDiff
-    let argLists := args0 :: rest.map (·.2.2.2)
-    return buildTacticCandidate src cmdsWithNs g binders0 goalTxt0 argLists
+    if rest.all fun (closed, _, _, args) => closed.eqv closed0 && args.length == args0.length then
+      return buildTacticCandidate src cmdsWithNs g binders0 goalTxt0 (args0 :: rest.map (·.2.2.2))
+    let (genClosed, holes) := antiUnifyExprsCore closed0 (rest.map (·.1)) []
+    let allClosed := holes.all fun t => t.all (!·.hasLooseBVars)
+    let depth := if allClosed then 0 else args0.length
+    let antiUnifyMeta : Meta.MetaM _ := do
+      if rest.any (·.2.2.2.length != args0.length) ||
+          holes.isEmpty || holes.length > 8 || (stripLeadingForalls genClosed).isFVar then
+        throwError ""
+      let fmt (e : Expr) : Meta.MetaM String := return (← Meta.ppExpr e).pretty 120
+      let hSpecs ← holes.zipIdx.mapM fun (tup, idx) => do
+        let pairs ← (sigsOrd.zip tup).mapM fun (s, eSite) =>
+          Meta.forallBoundedTelescope s.1 (some depth) fun fvs _ => do
+            let eInst := eSite.instantiateRev fvs
+            let ty ← instantiateMVars (← Meta.inferType eInst)
+            if ty.isSort || (← Meta.isProp ty) || (← Meta.isClass? ty).isSome then throwError ""
+            let raw ← fmt eInst
+            pure (ty.abstract fvs, if raw.any (·.isWhitespace) then s!"({raw})" else raw)
+        let (ty0, _) :: tyRest := pairs | throwError ""
+        if tyRest.any (!·.1.eqv ty0) then throwError ""
+        let p := s!"p{idx}"
+        let nm := if args0.contains p then s!"au{idx}" else p
+        pure (Name.mkStr1 nm, ty0, pairs.map (·.2))
+      let finalClosed := insertForallsAfter depth (hSpecs.map fun h => (h.1, h.2.1)) genClosed
+      Meta.check finalClosed
+      Meta.forallBoundedTelescope finalClosed (some (args0.length + holes.length)) fun xs body => do
+        if !(← Meta.isProp body) then throwError ""
+        let bs ← xs.toList.mapM fun fv => do
+          let ld ← Meta.getFVarLocalDecl fv
+          pure (ld.userName.toString, ← fmt ld.type)
+        let siteArgs := sigsOrd.zipIdx.map fun (s, sIdx) =>
+          let hA := hSpecs.filterMap (·.2.2[sIdx]?)
+          if allClosed then hA ++ s.2.2.2 else s.2.2.2 ++ hA
+        pure (bs, ← fmt body, siteArgs)
+    match ← ((antiUnifyMeta.run' {} {}).run'
+        { fileName := "", fileMap := FileMap.ofString "" } { env }).toBaseIO with
+    | .ok (finalB, goalTxt, siteArgLists) =>
+      return buildTacticCandidate src cmdsWithNs g finalB goalTxt siteArgLists
+    | .error _ => return .error .heterogeneousGoalScript
 
 /-- Validate a single `CstClonePlan` by splicing it into `baseSrc`, running full in-process
     elaboration + `Kernel.Environment.replay` + standard-axiom check, requiring zero warnings,
@@ -286,24 +317,24 @@ def applyCstCloneContractionPass (baseEnv : Lean.Environment) (fileName : String
         match ← validateCandidateSource baseEnv fileName batchSrc baseConsts protectedNames with
         | .ok _ => return .ok batchSrc
         | .error e => return .error e
+  let rej (ps : List CstClonePlan) (e : NonEmptyText) :=
+    if ps.any (·.kind == .sharedTacticLemma) then
+      CstContractSkippedReason.heterogeneousGoalScript e
+    else .elabRejected e
   let (finalSrc, finalSkipped, finalAccepted) ←
     match ← tryCstBatch selected with
     | .ok batchSrc => pure (batchSrc, skipped, selected)
     | .error batchErr =>
       if selected.length ≤ 1 then
-        pure (src, skipped ++ [.elabRejected batchErr], [])
+        pure (src, skipped ++ [rej selected batchErr], [])
       else
-        -- Bounded fallback: try at most the top 2 highest-savings plans individually (zero O(N) loop).
         let mut curSrc := src
         let mut curAcc : List CstClonePlan := []
         let mut curSkip : List CstContractSkippedReason := skipped ++ [.elabRejected batchErr]
         for plan in selected.take 2 do
           match ← tryCstBatch (curAcc ++ [plan]) with
-          | .ok nextSrc =>
-            curSrc := nextSrc
-            curAcc := curAcc ++ [plan]
-          | .error e =>
-            curSkip := curSkip ++ [.elabRejected e]
+          | .ok nextSrc => curSrc := nextSrc; curAcc := curAcc ++ [plan]
+          | .error e => curSkip := curSkip ++ [rej [plan] e]
         pure (curSrc, curSkip, curAcc)
   let totalAfterCst ← do
     if finalAccepted.isEmpty then pure totalBeforeCst
