@@ -6825,6 +6825,185 @@ private def runParallelModuleReplayE2E (ops : HarnessOps) (bin template scratch 
     let _ ← (IO.FS.removeDirAll dir).toBaseIO
     let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
 
+/-- E2E check for whole-repo clean-check verdict cache (`check-verdict-cache`). -/
+private def runCheckVerdictCacheE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dir := scratch / s!"vcache-{nonce}"
+  let stateHome := scratch / s!"vstate-{nonce}"
+  let cacheDir := stateHome / "aspergillus" / "check-verdict-cache"
+  let env := lakeEnv ++ #[("XDG_STATE_HOME", some stateHome.toString)]
+  let readStamps : IO (List String) := do
+    match ← cacheDir.readDir.toBaseIO with
+    | .error _ => return []
+    | .ok xs =>
+      return (xs.toList.map (·.fileName) |>.filter (·.endsWith ".json")).mergeSort (· ≤ ·)
+  try
+    freshCopy template dir
+    IO.FS.createDirAll stateHome
+    let v1 ← match ← runCheck ops bin dir env with
+      | .ok v => pure v
+      | .error e => return .error s!"run 1: {e}"
+    if let .error m := expectClean v1 then return .error s!"run 1 clean: {m}"
+    let stamps1 ← readStamps
+    if stamps1.length != 1 then
+      return .error s!"run 1 expected 1 .json stamp in {cacheDir}, got {stamps1.length}"
+    let v2 ← match ← runCheck ops bin dir env with
+      | .ok v => pure v
+      | .error e => return .error s!"run 2: {e}"
+    if let .error m := expectClean v2 then return .error s!"run 2 clean: {m}"
+    if v2.raw != v1.raw then
+      return .error s!"run 2 JSON diverged from run 1:\n{v1.raw}\nvs\n{v2.raw}"
+    let stamps2 ← readStamps
+    if stamps2 != stamps1 then
+      return .error s!"run 2 changed stamps: {stamps1} -> {stamps2}"
+    IO.FS.writeFile (dir / "lakefile.lean") "import Lake\nopen Lake DSL\npackage decoy\n"
+    let vDecoy ← match ← runCheck ops bin dir env with
+      | .ok v => pure v
+      | .error e => return .error s!"decoy: {e}"
+    if let .error m := expectShellRefusal "lakefile.lean is forbidden" vDecoy then
+      return .error s!"decoy refusal: {m}"
+    IO.FS.removeFile (dir / "lakefile.lean")
+    applyEdit dir (.append domainFile "\ndef afterCacheBuild : Nat := 1\n")
+    let vStale ← match ← runCheck ops bin dir env with
+      | .ok v => pure v
+      | .error e => return .error s!"stale: {e}"
+    if let .error m := expectShellRefusal "stale or missing .olean" vStale then
+      return .error s!"stale refusal: {m}"
+    let stamps3 ← readStamps
+    if stamps3 != stamps1 then
+      return .error s!"refusal modified stamps: {stamps1} -> {stamps3}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+    let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
+
+/-- E2E check for caching `.violations` verdicts in `check-verdict-cache`. -/
+private def runCheckVerdictCacheViolationsE2E (ops : HarnessOps)
+    (bin template scratch : System.FilePath) (lakeEnv : Array (String × Option String)) :
+    IO (Except String Unit) := do
+  let nonce ← IO.monoNanosNow
+  let dir := scratch / s!"vcache-v-{nonce}"
+  let stateHome := scratch / s!"vstate-v-{nonce}"
+  let cacheDir := stateHome / "aspergillus" / "check-verdict-cache"
+  let env := lakeEnv ++ #[("XDG_STATE_HOME", some stateHome.toString)]
+  let runChk := runCheck ops bin dir env
+  let readStamps : IO (List String) := do
+    match ← cacheDir.readDir.toBaseIO with
+    | .error _ => return []
+    | .ok xs =>
+      return (xs.toList.map (·.fileName) |>.filter (·.endsWith ".json")).mergeSort (· ≤ ·)
+  try
+    freshCopy template dir
+    IO.FS.createDirAll stateHome
+    let origDomain ← IO.FS.readFile (dir / domainFile)
+    applyEdit dir (.append domainFile "\nstructure Bad where\n  raw : String\n")
+    mustSucceed "bad lake build" (← runIn ops dir "lake" #["build"] env)
+    let v1 ← match ← runChk with
+      | .ok v => pure v
+      | .error e => return .error e
+    if v1.exitCode == 0 || v1.ok || v1.tags.isEmpty then
+      return .error s!"run 1 expected violation:\n{v1.raw}"
+    let stamps1 ← readStamps
+    if stamps1.length != 1 then
+      return .error s!"run 1 expected 1 .json stamp in {cacheDir}, got {stamps1.length}"
+    let v2 ← match ← runChk with
+      | .ok v => pure v
+      | .error e => return .error e
+    if v2.exitCode == 0 || v2.ok || v2.tags.isEmpty || v2.raw != v1.raw then
+      return .error s!"run 2 mismatch:\n{v1.raw}\nvs\n{v2.raw}"
+    if (← readStamps) != stamps1 then return .error "run 2 changed stamps"
+    IO.FS.writeFile (dir / domainFile) origDomain
+    mustSucceed "fix lake build" (← runIn ops dir "lake" #["build"] env)
+    let v3 ← match ← runChk with
+      | .ok v => pure v
+      | .error e => return .error e
+    if let .error m := expectClean v3 then return .error s!"run 3 clean: {m}"
+    let stamps3 ← readStamps
+    if stamps3.length != 2 || !stamps1.all (stamps3.contains ·) then
+      return .error s!"run 3 expected new clean stamp: {stamps1} -> {stamps3}"
+    return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+    let _ ← (IO.FS.removeDirAll stateHome).toBaseIO
+
+/-- E2E regression: `lowerTheoremSpec` DAG-memoizes `irHasLooseBVarAt` and `irRemapBVars`. -/
+private def runDedupeDagMemoTheoremE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "dedupe-dag-memo-theorem"
+  try
+    IO.FS.createDirAll dir
+    let tc ← IO.FS.readFile (template / "lean-toolchain")
+    let toml :=
+      "name = \"dagmemo\"\ndefaultTargets = [\"DagMemo\"]\nenableArtifactCache = true\n" ++
+      "[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n" ++
+      "warningAsError = true\n[[lean_lib]]\nname = \"DagMemo\"\n"
+    let nested := (List.range 23).foldl (fun acc _ => s!"dup ({acc})") "n"
+    let src :=
+      "def dup {α : Type} (x : α) : α × α := (x, x)\n\n" ++
+      s!"theorem diamond23 (n : Nat) (_h : True) : {nested} = {nested} := rfl\n"
+    for (p, c) in [(".gitignore", ".lake/\n"), ("lean-toolchain", tc),
+        (lakefile, toml), ("DagMemo.lean", src)] do
+      applyEdit dir (.write p c)
+    initGitRepo ops dir "dedupe-dag-memo-theorem" "init"
+    mustSucceed "dedupe-dag-memo-theorem lake build" (← runIn ops dir "lake" #["build"] lakeEnv)
+    match ← runCheck ops bin dir lakeEnv with
+    | .error e => return .error e
+    | .ok v => if let .error m := expectClean v then return .error m
+    let t0 ← IO.monoMsNow
+    let res ← runCheck ops bin dir lakeEnv
+    let elapsedMs := (← IO.monoMsNow) - t0
+    match res with
+    | .error e => return .error e
+    | .ok v =>
+      if let .error m := expectClean v then return .error m
+      if !(elapsedMs < 10000) then
+        return .error s!"dedupe-dag-memo-theorem took {elapsedMs}ms (expected < 10000ms)"
+      return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
+/-- E2E regression: `renderCanonicalIR` serializes colliding theorem DAGs in linear time. -/
+private def runDedupeDagMemoCanonE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
+    (lakeEnv : Array (String × Option String)) : IO (Except String Unit) := do
+  let dir := scratch / "dedupe-dag-memo-canonical"
+  try
+    IO.FS.createDirAll dir
+    let tc ← IO.FS.readFile (template / "lean-toolchain")
+    let toml :=
+      "name = \"dagcanon\"\ndefaultTargets = [\"DagCanon\"]\nenableArtifactCache = true\n" ++
+      "[leanOptions]\nautoImplicit = false\nrelaxedAutoImplicit = false\n" ++
+      "warningAsError = true\n[[lean_lib]]\nname = \"DagCanon\"\n"
+    let nested := (List.range 21).foldl (fun acc _ => s!"dup ({acc})") "n"
+    let src :=
+      "def dup {α : Type} (x : α) : α × α := (x, x)\n\n" ++
+      s!"theorem t1 (n : Nat) : {nested} = {nested} := rfl\n\n" ++
+      s!"theorem t2 (n : Nat) : {nested} = {nested} := rfl\n"
+    for (p, c) in [(".gitignore", ".lake/\n"), ("lean-toolchain", tc),
+        (lakefile, toml), ("DagCanon.lean", src)] do
+      applyEdit dir (.write p c)
+    initGitRepo ops dir "dedupe-dag-memo-canonical" "init"
+    mustSucceed "dedupe-dag-memo-canonical lake build"
+      (← runIn ops dir "lake" #["build"] lakeEnv)
+    let t0 ← IO.monoMsNow
+    let res ← runCheck ops bin dir lakeEnv
+    let elapsedMs := (← IO.monoMsNow) - t0
+    match res with
+    | .error e => return .error e
+    | .ok v =>
+      if !(v.exitCode != 0 && !v.ok && !v.tags.isEmpty &&
+          hasSub v.raw "t1" && hasSub v.raw "t2") then
+        return .error s!"dedupe-dag-memo-canonical missing t1/t2 refusal\n{v.raw}"
+      if !(elapsedMs < 10000) then
+        return .error s!"dedupe-dag-memo-canonical took {elapsedMs}ms (expected < 10000ms)"
+      return .ok ()
+  catch e => return .error s!"IO error: {e}"
+  finally
+    let _ ← (IO.FS.removeDirAll dir).toBaseIO
+
 /-- E2E check for `compressedGolfSyntax`: same-line `;`-chained `let` (term & `do`) and
     irrefutable literal-tuple `let (a, b) := (1, 2)` must compile and be refused. -/
 private def runCompressedGolfSyntaxE2E (ops : HarnessOps) (bin template scratch : System.FilePath)
@@ -7090,7 +7269,15 @@ private def runAll (ops : HarnessOps) (failures : IO.Ref (Array String))
     ("cache / local-replay-cache cold write, warm hit, and leaf-only edit +1",
       runLocalReplayCacheE2E ops bin template scratch lakeEnv),
     ("cache / parallel-module-replay stamps independent GoodMod, withholds BadMod & ChildBad",
-      runParallelModuleReplayE2E ops bin template scratch lakeEnv)]
+      runParallelModuleReplayE2E ops bin template scratch lakeEnv),
+    ("cache / check-verdict-cache clean write, warm hit, stale edit miss, and lakefile.lean decoy refusal",
+      runCheckVerdictCacheE2E ops bin template scratch lakeEnv),
+    ("cache / check-verdict-cache violations write, warm hit, and clean recovery",
+      runCheckVerdictCacheViolationsE2E ops bin template scratch lakeEnv),
+    ("dedupe / DAG-memoized theorem lowering checks 23-deep diamond in < 10000ms",
+      runDedupeDagMemoTheoremE2E ops bin template scratch lakeEnv),
+    ("dedupe / linear canonical key checks colliding 21-deep theorems in < 10000ms",
+      runDedupeDagMemoCanonE2E ops bin template scratch lakeEnv)]
   let searchPathMutex ← Std.Mutex.new ()
   let corpusJobs : List (String × IO (Except String Unit)) := [
     ("negative control / legitimate pure idiom corpus (incl. theorem-only, ground decide, budget comment/string notes) builds and checks clean",

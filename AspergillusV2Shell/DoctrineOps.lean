@@ -49,6 +49,7 @@ open AspergillusV2.Types.Domain
 open AspergillusV2.TypeDoctrine
 open AspergillusV2.ShellSupport
 open AspergillusV2.WorkspaceLayout
+open AspergillusV2.Temper.CacheKey (computeCheckVerdictKey)
 
 export AspergillusV2.ShellSupport (CleanSummary CheckOutcome)
 
@@ -74,6 +75,7 @@ structure DiscoveredBuildGraph where
   snapshot              : BuildGraphSnapshot
   pkgSrcDirNorm         : String
   allSrcDirsNorm        : List String
+  scopedLeanRel         : List String
   modToRelPath          : Std.HashMap String String
   checkedModules        : List NonEmptyText
   buildTargets          : List String
@@ -1438,6 +1440,7 @@ def discoverBuildGraphWith (ops : DoctrineOps) (repoRoot : System.FilePath)
       snapshot              := snap
       pkgSrcDirNorm         := pkgSrcDirNorm
       allSrcDirsNorm        := dedupList allSrcDirs.reverse
+      scopedLeanRel         := allLeanRel
       modToRelPath          := modToRel
       checkedModules        := dedupNonEmpty checkedMods
       buildTargets          := dedupList buildTargets.reverse
@@ -1718,9 +1721,34 @@ def loadRepoLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
     and run `TypeDoctrine`, `ProofQuality`, shell confinement, production safety, source-command
     allowlist, `TestDoctrine`, `ModuleRoleAllowlist`, `ReachabilityAndLedger`, and Concept
     docstring extraction without re-importing `loaded.disc.checkedModules`. -/
-def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
-    (loaded : LoadedRepoEnv) (replayExternal : ExternalReplayPolicy := .localOnly) :
-    ExceptT Refusal IO CheckOutcome := do
+private def runE {α} (x : ExceptT String IO α) := (·.toOption.bind (·.toOption)) <$> x.run.toBaseIO
+private def modArts (ir ol : System.FilePath) (m : String) : List System.FilePath :=
+  [".olean", ".trace"].map (moduleArtifactPath ol m) ++ [moduleArtifactPath ir m ".setup.json"]
+private def hashPaths (ps : List System.FilePath) :
+    ExceptT String IO (List (String × String)) := do
+  let arr := (dedupList ps).toArray
+  if arr.isEmpty then return []
+  let nextIdx ← Std.Mutex.new (0 : Nat)
+  let resMut ← Std.Mutex.new (Array.replicate arr.size (Except.error "missing" : Except String _))
+  let rec loop : Nat → IO Unit
+    | 0 => pure ()
+    | rem + 1 => do
+      let idx ← nextIdx.atomically (modifyGet fun i => (i, i + 1))
+      if h : idx < arr.size then
+        let p := arr[idx]
+        let act : ExceptT String IO (String × String) := do match ← probePathLocal p with
+          | .regularFile => return (p.toString, toString (← Lake.computeBinFileHash p))
+          | .absent => return (p.toString, "absent")
+          | _ => throw "non-regular path"
+        let r := match ← act.run.toBaseIO with | .ok x => x | .error e => .error (toString e)
+        resMut.atomically (modify (·.setIfInBounds idx r))
+        loop rem
+  let tasks ← (List.range (Nat.min 8 arr.size)).mapM fun _ =>
+    IO.asTask (prio := .dedicated) (loop arr.size)
+  for t in tasks do if let .error e := ← IO.wait t then throw (toString e)
+  (← resMut.atomically get).toList.mapM fun | .ok x => pure x | .error e => throw e
+private def inspectLoadedLeanEnvCore (ops : DoctrineOps) (xr : IO.Ref (List System.FilePath))
+    (loaded : LoadedRepoEnv) (replayExternal : ExternalReplayPolicy) : DoctrineM CheckOutcome := do
   let oleanRemedy := NonEmptyText.ofLiteral "run `lake build` to compile up-to-date .olean artifacts with strict options"
   let envRemedy := NonEmptyText.ofLiteral "run `lake build` and ensure Lean toolchain matches lean-toolchain"
   let disc := loaded.disc
@@ -1748,6 +1776,10 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
   let bg := analyzeBuildGraphFromEnv disc.snapshot env trustedBaseModules
   let allLocalMods := dedupNonEmpty (disc.checkedModules ++ bg.pureModules ++ bg.shellAndExeModules ++ bg.metaModules)
   let alreadyChecked : Std.HashSet String := disc.checkedModules.foldl (fun s m => s.insert m.raw) {}
+  let pushDeps (mns : Array Lean.Name) (sys : Std.HashSet Lean.Name) := mns.forM fun mn => do
+    if !sys.contains mn && !alreadyChecked.contains mn.toString then
+      if let some d ← findModuleOleanDir nonSysrootOleanDirs mn.toString envRemedy then
+        xr.modify (modArts (irDirForOleanDir irDir oleanDir d) d mn.toString ++ ·)
   let extraTransitive := allLocalMods.filter fun m => !alreadyChecked.contains m.raw
   if !extraTransitive.isEmpty then
     verifyModulesFreshAndOptions ops disc.pkgRoot irDir oleanDir localOleanDirs extraTransitive
@@ -2001,6 +2033,7 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
           catch e =>
             return .error s!"Lean.importModules failed during TestDoctrine inspection: {e}")
         let testSysrootMods ← computeSysrootModules testEnv canonSysrootLib nonSysrootOleanDirs envRemedy sysrootModules
+        pushDeps testEnv.header.moduleNames testSysrootMods
         let (testPinnedMods, testPinnedEntries) ←
           computePinnedExternalModules testEnv testSysrootMods localOleanDirs pinnedExternalOleanDirs envRemedy
         verifyPinnedExternalOleands testPinnedEntries oleanRemedy
@@ -2084,6 +2117,8 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
       (·.toViolationWithTag .unreachableRuntimeDecl)
 
   let allViolations := priorViolations ++ reachViols ++ ledgerViols
+  pushDeps env.header.moduleNames sysrootModules
+  xr.modify (declaredTestSeeds.flatMap (modArts irDir oleanDir ·.raw) ++ ·)
 
   if !allViolations.isEmpty then
     return .violations allViolations
@@ -2102,6 +2137,10 @@ def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
     checkedDecls    := declsCount
     checkedTheorems := thmsCount
   }
+def inspectLoadedLeanEnvWith (ops : DoctrineOps) (_repoRoot : System.FilePath)
+    (loaded : LoadedRepoEnv) (replayExternal : ExternalReplayPolicy := .localOnly) :
+    ExceptT Refusal IO CheckOutcome := do
+  inspectLoadedLeanEnvCore ops (← IO.mkRef []) loaded replayExternal
 
 /-- Phase 2 (environment inspection): load the repository's `Lean.Environment` once via
     `loadRepoLeanEnvWith` and run `inspectLoadedLeanEnvWith`. -/
@@ -2124,16 +2163,70 @@ def inspectRepoLeanEnvWith (ops : DoctrineOps) (repoRoot : System.FilePath)
       return .clean (CleanSummary.empty disc.snapshot.packageName)
     inspectLeanEnvWith ops repoRoot disc replayExternal
 
+private def encodeCheckCache (key : String) (out : CheckOutcome)
+    (extra : List (String × String)) : Json :=
+  Json.mkObj <| [("version", Json.str s!"v2:{key}"), ("extraDeps", Lean.toJson extra)] ++
+    match out with
+    | .clean s => [("outcome", .str "clean"), ("checkedDecls", Lean.toJson s.checkedDecls.val),
+        ("checkedTheorems", Lean.toJson s.checkedTheorems.val),
+        ("concepts", Lean.toJson (s.concepts.map fun c => (c.declName.raw, c.sentence.raw)))]
+    | .violations vs => [("outcome", .str "violations"), ("violations", .arr (vs.toArray.map
+        fun v => Json.mkObj [("tag", .str v.tag.code), ("target", .str v.target.raw),
+          ("detail", .str v.detail.raw)]))]
+private def decodeCheckCache (pkgName : PackageName) (key : String) (j : Json) :
+    Except String (CheckOutcome × List (String × String)) := do
+  if (← j.getObjValAs? String "version") != s!"v2:{key}" then throw "version mismatch"
+  let extra ← j.getObjValAs? (List (String × String)) "extraDeps"
+  match ← j.getObjValAs? String "outcome" with
+  | "clean" =>
+    let cs ← (← j.getObjValAs? (List (String × String)) "concepts").mapM fun (a, b) =>
+      ConceptBinding.mk <$> NonEmptyText.parse a <*> NonEmptyText.parse b
+    return (.clean ⟨⟨pkgName, ← FiniteCount.parse (← j.getObjValAs? Nat "checkedDecls"),
+      ← FiniteCount.parse (← j.getObjValAs? Nat "checkedTheorems")⟩, cs⟩, extra)
+  | "violations" =>
+    let vs ← (← j.getObjValAs? (Array Json) "violations").toList.mapM fun vj => do
+      let s ← vj.getObjValAs? String "tag"
+      let some tag := ViolationTag.all.find? (·.code == s) | throw "unknown tag"
+      ViolationKind.mk tag <$> NonEmptyText.parse (← vj.getObjValAs? String "target") <*>
+        NonEmptyText.parse (← vj.getObjValAs? String "detail")
+    if vs.isEmpty then throw "empty violations" else return (.violations vs, extra)
+  | _ => throw "unknown outcome"
+
 /-- Run the complete single-shot doctrine check (build-graph check + `.olean` freshness +
     kernel replay + `TypeDoctrine` + `ProofQuality`) parameterized by `ops`. -/
 def runDoctrineCheckWith (ops : DoctrineOps) (repoRoot : System.FilePath)
     (pkgScope : PackageScope := .repoRoot) (replayExternal : ExternalReplayPolicy := .localOnly) :
     ExceptT Refusal IO CheckOutcome := do
-  match ← checkBuildGraphWith ops repoRoot pkgScope with
-  | .noLeanProject pkgName => return .clean (CleanSummary.empty pkgName)
-  | .violations items =>
-    return .violations items
-  | .readyForEnv disc =>
-    inspectLeanEnvWith ops repoRoot disc replayExternal
+  let some disc ← discoverBuildGraphWith ops repoRoot pkgScope | return .clean (.empty .unnamed)
+  if let v :: vs := checkBuildGraphSnapshot disc.snapshot then return .violations (v :: vs)
+  if disc.checkedModules.isEmpty then return .clean (.empty disc.snapshot.packageName)
+  let (ir, ol) := (disc.buildDir / "ir", disc.buildDir / "lib" / "lean")
+  let slot? ← runE do
+    let bin ← IO.FS.realPath (← IO.appPath)
+    let (md, lk) := (← bin.metadata, ← IO.FS.realPath ⟨← ops.resolveLakeBin⟩)
+    let ps := disc.checkedModules.flatMap (fun m => modArts ir ol m.raw) ++
+      [disc.repoRoot / "subtrees.tsv", disc.repoRoot / "docs/invariants.md"] ++
+      (["lakefile.toml", "lean-toolchain", "lake-manifest.json", ".lake/package-overrides.json",
+        "docs/invariants.md"] ++ disc.scopedLeanRel).map fun (r : String) => disc.pkgRoot / r
+    return (← ops.resolveXdgStateSubdir "check-verdict-cache", computeCheckVerdictKey
+      s!"{bin}:{md.byteSize}:{md.modified.sec}:{md.modified.nsec}" Lean.versionString lk.toString
+      (scopeRelDir disc.pkgScope) (reprStr replayExternal) ((← hashPaths ps).map toString))
+  if let some cached ← runE do
+    let some (cd, k) := slot? | throw ""
+    if (← probePathLocal (cd / s!"{k.raw}.json")) != .regularFile then throw ""
+    let (out, e) ← decodeCheckCache disc.snapshot.packageName k.raw
+      (← Json.parse (← IO.FS.readFile (cd / s!"{k.raw}.json")))
+    if (← hashPaths (e.map fun p => ⟨p.1⟩)) != e then throw "" else return out
+  then return cached
+  verifyModulesFreshAndOptions ops disc.pkgRoot ir ol [ol] disc.checkedModules ""
+    (NonEmptyText.ofLiteral "run `lake build` for up-to-date .olean artifacts")
+  let xr ← IO.mkRef []
+  let out ← inspectLoadedLeanEnvCore ops xr (← loadRepoLeanEnvWith ops repoRoot disc) replayExternal
+  if let some (cd, k) := slot? then let _ ← runE do
+    IO.FS.createDirAll cd
+    let tmp := cd / s!".{k.raw}.tmp.{← IO.monoNanosNow}"
+    IO.FS.writeFile tmp (encodeCheckCache k.raw out (← hashPaths (← xr.get))).compress
+    IO.FS.rename tmp (cd / s!"{k.raw}.json")
+  return out
 
 end AspergillusV2Shell.Doctrine

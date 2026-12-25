@@ -641,6 +641,19 @@ theorem encodeReplayModulePreimage_injective {v₁ v₂ m₁ m₂ h₁ h₂ : St
 def computeReplayModuleKey (leanVersion modName oleanHash : String)
     (depDigests : List String) : ContentDigest :=
   sha256 (encodeReplayModulePreimage leanVersion modName oleanHash depDigests)
+def encodeCheckVerdictPreimage (binId leanVer lakeBin pkgScope replayPol : String)
+    (entries : List String) : ByteArray :=
+  (encodeFramedFields ((["aspergillus-check-verdict-v1", binId, leanVer, lakeBin, pkgScope,
+    replayPol] ++ entries.mergeSort (· ≤ ·)).map strToBytes)).toByteArray
+theorem encodeCheckVerdictPreimage_injective {a b c d e f g h i j : String} {x y}
+    (H : encodeCheckVerdictPreimage a c e g i x = encodeCheckVerdictPreimage b d f h j y) :
+    a = b ∧ c = d ∧ e = f ∧ g = h ∧ i = j ∧ x.mergeSort (· ≤ ·) = y.mergeSort (· ≤ ·) := by
+  have hL : ∀ {u v : List String}, u.map strToBytes = v.map strToBytes → u = v := fun h =>
+    List.ext_getElem (by simpa using congrArg List.length h) fun k p q => strToBytes_injective
+      (by simpa [List.getElem?_eq_getElem p, List.getElem?_eq_getElem q] using congrArg (·[k]?) h)
+  simpa using hL (encodeFramedFields_injective (list_toByteArray_injective H))
+def computeCheckVerdictKey (b v l s r : String) (e : List String) : ContentDigest :=
+  sha256 (encodeCheckVerdictPreimage b v l s r e)
 
 /-- Hash a canonically sorted list of strings using injective length-prefixed framing. -/
 def digestSortedStrings (xs : List String) : ContentDigest :=
