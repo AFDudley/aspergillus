@@ -76,16 +76,6 @@ private def runDoctrine (repo : TargetRepo) : IO Event := do
   | .ok (.violations (v :: vs)) => pure (.doctrineViolations ⟨v, vs⟩)
   | .ok (.clean summary) => pure (.doctrineClean summary.toCleanReport)
 
-private def cloneFindingsForMod {α : Type} (plannedSet : Std.HashSet String) (modName : String)
-    (kind : TemperFindingKind) (toViol : α → ViolationKind)
-    (membersOf : α → List CloneMember) (groups : List α) : List TemperFinding :=
-  groups.filterMap fun g =>
-    if ((membersOf g).find? fun m => plannedSet.contains m.moduleName.raw).map
-        (·.moduleName.raw) == some modName then
-      let v := toViol g
-      some { kind := kind, target := v.target, detail := v.detail }
-    else none
-
 private def buildTemperPlan (loaded : LoadedRepoEnv)
     (targetMods : List NonEmptyText) (protectedRootCount : Nat) (certVerdict : CertVerdict)
     (protectedClosureNames : List Lean.Name)
@@ -115,10 +105,12 @@ private def buildTemperPlan (loaded : LoadedRepoEnv)
       let relRaw := match loaded.disc.modToRelPath[modName]? with
         | some r => r
         | none   => modName
-      let defFs := cloneFindingsForMod plannedSet modName .duplicateDef
-        defCloneGroupToViolation (·.members) dedupeRep.exactDefClones
-      let thmFs := cloneFindingsForMod plannedSet modName .duplicateTheorem
-        thmCloneGroupToViolation (·.members) dedupeRep.exactTheoremClones
+      let defFs := TemperPlan.cloneFindingsForMod plannedSet modName .duplicateDef
+        defCloneGroupToViolation (fun g => g.members.map (·.moduleName))
+        dedupeRep.exactDefClones
+      let thmFs := TemperPlan.cloneFindingsForMod plannedSet modName .duplicateTheorem
+        thmCloneGroupToViolation (fun g => g.members.map (·.moduleName))
+        dedupeRep.exactTheoremClones
       let deadFs :=
         (deadEntries.filter fun e => e.moduleName.raw == modName).map DeadPrivateEntry.toFinding
       let findings : NonEmpty TemperFinding :=

@@ -807,6 +807,17 @@ structure TemperPlan where
 
 namespace TemperPlan
 
+/-- Select clone findings whose first planned-module member equals `modName`. -/
+def cloneFindingsForMod {α : Type} (plannedSet : Std.HashSet String) (modName : String)
+    (kind : TemperFindingKind) (toViol : α → ViolationKind)
+    (memberModsOf : α → List NonEmptyText) (groups : List α) : List TemperFinding :=
+  groups.filterMap fun g =>
+    if ((memberModsOf g).find? fun m => plannedSet.contains m.raw).map
+        (·.raw) == some modName then
+      let v := toViol g
+      some { kind := kind, target := v.target, detail := v.detail }
+    else none
+
 def certFindings : CertVerdict → List TemperFinding
   | .refused fs =>
     fs.toList.map fun f =>
