@@ -213,36 +213,6 @@ private def checkCmdAxiomsAndReplay (baseEnv : Environment)
     let introduced ← checkAxiomsSubset rEnv beforeAxioms
     return if introduced.isEmpty then .standardOnly else .nonStandard introduced
 
-/-- Register one non-instance, non-redundant theorem or definition unfolding lemma into
-    `params.extra` for `grind [...]` probing; returns `none` when skipped or unpatternable. -/
-private def addGrindLemmaParam (env : Environment) (params : Meta.Grind.Params)
-    (lemmaText : NonEmptyText) : MetaM (Option Meta.Grind.Params) := do
-  let rawNm := parseDottedName lemmaText.raw
-  let nm := if env.contains rawNm then rawNm else Lean.mkPrivateName env rawNm
-  if !env.contains nm || (← Meta.Grind.grindExt.isEMatchTheorem nm) then
-    return none
-  match env.find? nm with
-  | some (.thmInfo _) =>
-    try
-      let thm ← Meta.Grind.mkEMatchTheoremAndSuggest .missing nm params.symPrios false
-        (isParam := true)
-      return some { params with extra := params.extra.push thm }
-    catch _ =>
-      return none
-  | some (.defnInfo _) =>
-    if ← Meta.isInstance nm then
-      return none
-    try
-      match ← Meta.Grind.mkEMatchEqTheoremsForDef? nm with
-      | some thms =>
-        if thms.isEmpty then return none
-        return some { params with extra := thms.foldl (·.push ·) params.extra }
-      | none => return none
-    catch _ =>
-      return none
-  | _ =>
-    return none
-
 /-- Direct `MetaM` subgoal pre-filter executed against the exact `TacticInfo` `(mctxBefore,
     goalMVarId)` snapshot. Returns `(closed, deltaHb, refinedLemmas?)` where `closed = true` iff
     the candidate tactic closes `goalMVarId` in `MetaM` with zero remaining subgoals, `deltaHb` is
@@ -354,9 +324,29 @@ private def probeGoalInMetaM (fileName : String) (env : Environment)
         let mut params ← Meta.Grind.mkDefaultParams {}
         let mut validRev : List NonEmptyText := []
         for lemmaText in ls do
-          if let some nextParams ← addGrindLemmaParam env params lemmaText then
-            params := nextParams
-            validRev := lemmaText :: validRev
+          let rawNm := parseDottedName lemmaText.raw
+          let nm := if env.contains rawNm then rawNm else Lean.mkPrivateName env rawNm
+          if !env.contains nm || (← Meta.Grind.grindExt.isEMatchTheorem nm) then
+            continue
+          match env.find? nm with
+          | some (.thmInfo _) =>
+            try
+              let thm ← Meta.Grind.mkEMatchTheoremAndSuggest .missing nm params.symPrios false
+                (isParam := true)
+              params := { params with extra := params.extra.push thm }
+              validRev := lemmaText :: validRev
+            catch _ => pure ()
+          | some (.defnInfo _) =>
+            if !(← Meta.isInstance nm) then
+              try
+                match ← Meta.Grind.mkEMatchEqTheoremsForDef? nm with
+                | some thms =>
+                  if !thms.isEmpty then
+                    params := { params with extra := thms.foldl (·.push ·) params.extra }
+                    validRev := lemmaText :: validRev
+                | none => pure ()
+              catch _ => pure ()
+          | _ => pure ()
         if validRev.isEmpty then
           return false
         let res ← Meta.Grind.main g params
@@ -472,7 +462,8 @@ private def tryProbeCommandLattice (fileName : String)
     if !metaPreChecked then
       match goalCtx? with
       | some goalCtx =>
-        let (metaOk, metaHb, _) ← probeGoalInMetaM fileName preCmdState.env goalCtx tac origHb hbCap
+        let (metaOk, metaHb, _) ←
+          probeGoalInMetaM fileName preCmdState.env goalCtx tac origHb hbCap
         curHbUsed := curHbUsed + metaHb
         if !metaOk then
           continue
