@@ -840,15 +840,44 @@ private def astSlotPolicy (k : Lean.SyntaxNodeKind) (i arity : Nat) (inExprList 
   else if k == ``Lean.Parser.Term.dotIdent then .mustMatch
   else .expr
 
-/-- Reuse an existing `RawAstHole` when the concrete argument tuple matches verbatim, or allocate
-    a fresh `p{holes.length}` respecting `maxPolyHoleArity` (`10`). -/
+/-- Resolve `hd` to its innermost (largest) slot index in outermost-to-innermost `scopes`. -/
+def resolveScopeSlot? (scopes : List (List NonEmptyText)) (j : Nat) (hd : String) :
+    Option Nat :=
+  scopes.zipIdx.foldl (init := none) fun best (slot, idx) =>
+    if (slot[j]?.map (·.raw)) == some hd then some idx else best
+
+/-- α-normalize a hole's per-member argument texts by replacing each captured binder head token
+    with its positional slot index `#k` via `resolveScopeSlot?` (Baumgartner et al. 2017 linear
+    store), preserving dot-projected field names verbatim. -/
+def alphaNormHoleKey (bvars : List (List NonEmptyText)) (texts : List String) : List String :=
+  if bvars.isEmpty then texts
+  else
+    texts.zipIdx.map fun (text, j) =>
+      foldIdentRuns text ""
+        (fun cur dots out =>
+          if dots != 1 && !cur.isEmpty then
+            match resolveScopeSlot? bvars j cur with
+            | some k => out ++ s!"#{k}"
+            | none   => out ++ cur
+          else out ++ cur)
+        (fun c out => out.push c)
+
+/-- Kernel theorem: holes without captured binders have identity α-normalization keys. -/
+theorem alphaNormHoleKey_empty (texts : List String) :
+    alphaNormHoleKey [] texts = texts := rfl
+
+/-- Reuse an existing `RawAstHole` when the α-normalized argument tuple and captured binder arity
+    match, or allocate a fresh `p{holes.length}` respecting `maxPolyHoleArity` (`10`). -/
 private def internAstHole (texts : List String) (holes : List RawAstHole)
     (bvars : List (List NonEmptyText)) :
     Except PolyHoistSkipReason (NonEmptyText × List RawAstHole) :=
   if texts.any (·.isEmpty) then .error .missingBodyOrSig
   else
     let wrapped := texts.map (NonEmptyText.ofOr "0")
-    match holes.find? (fun h => h.argTexts == wrapped && h.boundVars == bvars) with
+    let key := alphaNormHoleKey bvars texts
+    match holes.find? (fun h =>
+        h.boundVars.length == bvars.length &&
+        alphaNormHoleKey h.boundVars (h.argTexts.map (·.raw)) == key) with
     | some existing => .ok (existing.paramName, holes)
     | none =>
       if holes.length ≥ maxPolyHoleArity then .error .arityExceeded
@@ -892,12 +921,6 @@ decreasing_by
     have := Array.sizeOf_lt_of_mem ‹_›
     simp_wf
     omega
-
-/-- Resolve `hd` to its innermost (largest) slot index in outermost-to-innermost `scopes`. -/
-def resolveScopeSlot? (scopes : List (List NonEmptyText)) (j : Nat) (hd : String) :
-    Option Nat :=
-  scopes.zipIdx.foldl (init := none) fun best (slot, idx) =>
-    if (slot[j]?.map (·.raw)) == some hd then some idx else best
 
 /-- Collect all outermost-to-innermost captured binder scope slots referenced by any cluster
     member in `stxs`, resolving each identifier head to its innermost binding in `scopes`.
@@ -1394,6 +1417,54 @@ structure PureExprDiff where
   exprs      : List Expr
   localScope : List PureLocalDecl
 
+/-- Find the innermost `PureLocalDecl` in `localScope` whose per-member macro-scope-erased binder
+    names match `slot`. -/
+private def findCapturedLocalDecl (localScope : List PureLocalDecl)
+    (slot : List NonEmptyText) : Option PureLocalDecl :=
+  localScope.reverse.find? fun d =>
+    d.userNames.length == slot.length &&
+    (d.userNames.zip slot).all fun (nm, b) => nm.eraseMacroScopes.toString == b.raw
+
+/-- Resolve each parallel binder slot in `boundVars` to its innermost matching `PureLocalDecl`
+    in `localScope`, failing closed (`none`) if any captured slot is unresolved. -/
+def resolveCapturedLocalDecls (localScope : List PureLocalDecl) :
+    List (List NonEmptyText) → Option (List PureLocalDecl)
+  | [] => some []
+  | slot :: rest =>
+    match findCapturedLocalDecl localScope slot, resolveCapturedLocalDecls localScope rest with
+    | some d, some ds => some (d :: ds)
+    | _, _            => none
+
+/-- Kernel theorem: empty captured binder slots resolve to zero local declarations. -/
+theorem resolveCapturedLocalDecls_nil (localScope : List PureLocalDecl) :
+    resolveCapturedLocalDecls localScope [] = some [] := rfl
+
+/-- Kernel theorem: `resolveCapturedLocalDecls` preserves exact captured binder arity. -/
+theorem resolveCapturedLocalDecls_length (localScope : List PureLocalDecl) :
+    ∀ (boundVars : List (List NonEmptyText)) (decls : List PureLocalDecl),
+      resolveCapturedLocalDecls localScope boundVars = some decls →
+      decls.length = boundVars.length
+  | [], _, h => by cases h; rfl
+  | slot :: rest, decls, h => by
+    simp only [resolveCapturedLocalDecls] at h
+    split at h <;> cases h
+    simp [resolveCapturedLocalDecls_length localScope rest _ ‹_›]
+
+/-- Kernel theorem: every declaration returned by `resolveCapturedLocalDecls` belongs to
+    `localScope` (zero fabricated local binders). -/
+theorem resolveCapturedLocalDecls_subset (localScope : List PureLocalDecl) :
+    ∀ (boundVars : List (List NonEmptyText)) (decls : List PureLocalDecl),
+      resolveCapturedLocalDecls localScope boundVars = some decls →
+      ∀ d ∈ decls, d ∈ localScope
+  | [], _, h => by cases h; intro _ hm; cases hm
+  | slot :: rest, decls, h => by
+    simp only [resolveCapturedLocalDecls] at h
+    split at h <;> cases h
+    intro x hm
+    rcases List.mem_cons.mp hm with rfl | hx
+    · exact List.mem_reverse.mp (List.mem_of_find?_eq_some ‹_›)
+    · exact resolveCapturedLocalDecls_subset localScope rest _ ‹_› x hx
+
 /-- Pure well-founded lockstep `Expr` diff collector (zero `MetaM`, zero `IO`, zero `partial`). -/
 private def collectPureExprDiffsGo (depth : Nat) (nextId : Nat) (scope : List PureLocalDecl)
     (es : List Expr) (acc : List PureExprDiff) : List PureExprDiff :=
@@ -1511,9 +1582,9 @@ def dotIdentName? (tok : String) : Option Name :=
   | _ => none
 
 /-- Match a closed `Expr` against source text naming a constant (`c`, `Ns.c`, `.c`), spelling a
-    literal, or applying `Except.error` to a dot-identifier constructor (`.error .c`). -/
+    literal (including `OfNat.ofNat` numerals), or applying `Except.error` to a dot-ident. -/
 def exprMatchesClosedText (enclosingNs : Name) (e : Expr) (txt : String) : Bool :=
-  match e with
+  match e.consumeMData with
   | .const nm _ =>
     let t := txt.trimAscii.toString
     let u := userName nm
@@ -1522,69 +1593,95 @@ def exprMatchesClosedText (enclosingNs : Name) (e : Expr) (txt : String) : Bool 
     | none      =>
       let id := t.toName
       id == nm || isNonemptyNameSuffix id u || (!id.isAnonymous && enclosingNs ++ id == u)
-  | .lit _ => sourceLiteralExpr? txt == some e
-  | .app fn arg =>
-    if e.getAppFn.isConstOf ``Except.error then
+  | lit@(.lit _) => sourceLiteralExpr? txt == some lit
+  | appE@(.app fn arg) =>
+    if appE.getAppFn.isConstOf ``Except.error then
       match ((txt.splitToList Char.isWhitespace).filter (!·.isEmpty)).map dotIdentName? with
       | [some `error, some ctor] =>
         match arg.getAppFn with
         | .const anm _ => isNonemptyNameSuffix ctor (userName anm)
         | _            => false
       | _ => false
-    else fn.isConstOf ``Char.ofNat && sourceLiteralExpr? txt == some e
+    else if appE.getAppFn.isConstOf ``OfNat.ofNat then
+      match appE.getAppArgs[1]? with
+      | some lit => sourceLiteralExpr? txt == some lit.consumeMData
+      | none     => false
+    else fn.isConstOf ``Char.ofNat && sourceLiteralExpr? txt == some appE
   | _ => false
 
+/-- Split whitespace-separated application tokens while keeping balanced `(...)`/`[...]`/`"..."`
+    groups intact so nested parenthesized arguments match recursively. -/
+private def splitAppTokens (s : String) : List String :=
+  let (cur, _, _, acc) :=
+    s.foldl (init := ("", (0 : Nat), false, ([] : List String))) fun (cur, d, inStr, acc) c =>
+      if inStr then (cur.push c, d, c != '"', acc)
+      else match c with
+      | '"' => (cur.push c, d, true, acc)
+      | '(' | '[' | '{' | '⟨' => (cur.push c, d + 1, false, acc)
+      | ')' | ']' | '}' | '⟩' => (cur.push c, d - 1, false, acc)
+      | _ =>
+        if c.isWhitespace && d == 0 then
+          ("", 0, false, if cur.isEmpty then acc else cur :: acc)
+        else (cur.push c, d, false, acc)
+  (if cur.isEmpty then acc else cur :: acc).reverse
+
+/-- True iff `fid` is bound in `scope` with macro-scope-erased name `tok` at member `idx`. -/
+private def fvarMatchesText (scope : List PureLocalDecl) (idx : Nat) (fid : FVarId)
+    (tok : String) : Bool :=
+  scope.any fun d =>
+    d.fvarId == fid &&
+    match d.userNames[idx]? with
+    | some n => n.eraseMacroScopes.toString == tok
+    | none   => false
+
 mutual
-  /-- Match an `FVar`-rooted field/method projection (`x`, `x.f`, `x.f.g`, `(x.f a)`) against source text. -/
-  def exprMatchesProjText (env : Environment) (scope : List PureLocalDecl) (idx : Nat) (e : Expr) (txt : String) : Bool :=
+  /-- Match an `FVar`-rooted projection or compound application (`x`, `x.f`, `x.f.g`,
+      `.ctor x.f`, `f x.a y.b 2`, `f (g x.a)`) against source text. -/
+  def exprMatchesProjText (env : Environment) (scope : List PureLocalDecl) (idx : Nat)
+      (e : Expr) (txt : String) : Bool :=
     let t0 := txt.trimAscii.toString
     let t := if isOuterParenthesized t0 then ((t0.drop 1).dropEnd 1).trimAscii.toString else t0
     let leafOf : Name → String | .str _ s => s | nm => nm.toString
     match e with
     | .mdata _ b => exprMatchesProjText env scope idx b t
-    | .fvar fid => scope.any fun d => d.fvarId == fid && (match d.userNames[idx]? with | some n => n.toString == t | none => false)
+    | .fvar fid => fvarMatchesText scope idx fid t
     | .proj sNm i inner =>
-      let fNm := match (Lean.getStructureFields env sNm)[i]? with | some n => n.toString | none => toString (i + 1)
+      let fNm :=
+        match (Lean.getStructureFields env sNm)[i]? with
+        | some n => n.toString
+        | none   => toString (i + 1)
       match [s!".{fNm}", s!".{i + 1}"].find? (t.endsWith ·) with
-      | some suf => exprMatchesProjText env scope idx inner (t.dropEnd suf.length).toString | none => false
+      | some suf => exprMatchesProjText env scope idx inner (t.dropEnd suf.length).toString
+      | none     => false
     | .app fn0 arg0 =>
       let appE := Expr.app fn0 arg0
-      match appE.getAppFn.consumeMData, (t.splitOn " ").filter (!·.isEmpty) with
-      | .const fnNm _, hd :: rest =>
-        let leaf := leafOf fnNm
-        let isLitOrConst (a : Expr) (tok : String) : Bool :=
-          match a.consumeMData with
-          | .const an _ => leafOf an == tok || an.toString == tok
-          | .lit _ => sourceLiteralExpr? tok == some a.consumeMData
-          | _ => false
-        let restOk := rest.all fun tok =>
-          exprMatchesProjText env scope idx arg0 tok ||
-          isLitOrConst arg0 tok ||
-          exprSpineHasArg env scope idx fn0 tok
-        if hd.endsWith ("." ++ leaf) then
-          let pfx := (hd.dropEnd (leaf.length + 1)).toString
-          (exprMatchesProjText env scope idx arg0 pfx ||
-            exprSpineHasProj env scope idx fn0 pfx) && restOk
-        else hd == leaf && !rest.isEmpty && restOk
-      | _, _ => false
-    | _ => false
-  private def exprSpineHasProj (env : Environment) (scope : List PureLocalDecl) (idx : Nat)
-      (e : Expr) (pfx : String) : Bool :=
-    match e with
-    | .app f a =>
-      exprMatchesProjText env scope idx a pfx || exprSpineHasProj env scope idx f pfx
-    | _ => false
+      if exprMatchesClosedText .anonymous appE t then true
+      else
+        match appE.getAppFn.consumeMData, splitAppTokens t with
+        | headE@(.const fnNm _), hd :: rest =>
+          let leaf := leafOf fnNm
+          let restOk := rest.all fun tok =>
+            exprMatchesProjText env scope idx arg0 tok ||
+            exprSpineHasArg env scope idx fn0 tok
+          let headConstOk := exprMatchesClosedText .anonymous headE hd && !rest.isEmpty && restOk
+          let methodCallOk :=
+            hd.endsWith ("." ++ leaf) && hd.length > leaf.length + 1 &&
+            let pfx := (hd.dropEnd (leaf.length + 1)).toString
+            (exprMatchesProjText env scope idx arg0 pfx ||
+              exprSpineHasArg env scope idx fn0 pfx) && restOk
+          headConstOk || methodCallOk
+        | .fvar fid, hd :: rest =>
+          fvarMatchesText scope idx fid hd && !rest.isEmpty &&
+          rest.all fun tok =>
+            exprMatchesProjText env scope idx arg0 tok ||
+            exprSpineHasArg env scope idx fn0 tok
+        | _, _ => false
+    | _ => exprMatchesClosedText .anonymous e t
   private def exprSpineHasArg (env : Environment) (scope : List PureLocalDecl) (idx : Nat)
       (e : Expr) (tok : String) : Bool :=
     match e with
     | .app f a =>
-      let leafOf : Name → String | .str _ s => s | nm => nm.toString
-      exprMatchesProjText env scope idx a tok ||
-      (match a.consumeMData with
-       | .const an _ => leafOf an == tok || an.toString == tok
-       | .lit _ => sourceLiteralExpr? tok == some a.consumeMData
-       | _ => false) ||
-      exprSpineHasArg env scope idx f tok
+      exprMatchesProjText env scope idx a tok || exprSpineHasArg env scope idx f tok
     | _ => false
 end
 

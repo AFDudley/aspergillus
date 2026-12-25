@@ -109,40 +109,48 @@ private def synthesizePolyHolesMeta
       let matched? := pureDiffs.findSome? fun d =>
         if d.exprs.length == argStrs.length &&
            ((d.exprs.zip argStrs).zipIdx).all (fun ((e, s), i) =>
-             exprMatchesClosedText enclosingNs e s || exprMatchesProjText env d.localScope i e s) then
-          some d
+             exprMatchesClosedText enclosingNs e s ||
+             exprMatchesProjText env d.localScope i e s) then
+          (resolveCapturedLocalDecls d.localScope rh.boundVars).map fun capDecls =>
+            (d.exprs, d.localScope, capDecls)
         else none
-      let (memberEs, localScope) ←
+      let (memberEs, localScope, capDecls) ←
         match matched? with
-        | some d => pure (d.exprs, d.localScope)
+        | some triple => pure triple
         | none =>
-          -- Resolve constants directly from `env` via proof-carrying `resolveConstName?` (zero guessing!).
+          -- Resolve constants directly from `env` via proof-carrying `resolveConstName?`.
           let resolved? : Option (List Expr) :=
-            (memberConsts.zip argStrs).mapM fun ((mNm, _), s) =>
-              let t := s.trimAscii.toString
-              match sourceLiteralExpr? t with
-              | some lit => some lit
-              | none =>
-                let mNs := mNm.getPrefix
-                let r? := resolveConstName? env t enclosingNs localNames (some moduleName) <|>
-                          resolveConstName? env t mNs localNames (some moduleName) <|>
-                          resolveConstName? env t .anonymous localNames (some moduleName)
-                match r? with
-                | some r => some (Expr.const r.name (r.info.levelParams.map Level.param))
-                | none   => none
+            if !rh.boundVars.isEmpty then none
+            else
+              (memberConsts.zip argStrs).mapM fun ((mNm, _), s) =>
+                let t := s.trimAscii.toString
+                match sourceLiteralExpr? t with
+                | some lit => some lit
+                | none =>
+                  let mNs := mNm.getPrefix
+                  let r? := resolveConstName? env t enclosingNs localNames (some moduleName) <|>
+                            resolveConstName? env t mNs localNames (some moduleName) <|>
+                            resolveConstName? env t .anonymous localNames (some moduleName)
+                  match r? with
+                  | some r => some (Expr.const r.name (r.info.levelParams.map Level.param))
+                  | none   => none
           match resolved? with
-          | some es => pure (es, [])
+          | some es => pure (es, [], [])
           | none    =>
-            return .error (.typeCheckFailed, s!"unresolved hole {rh.paramName.raw} args={argStrs}")
-      -- Build per-member `LocalContext` entries for captured local binders (Pfenning pattern fragment!).
-      let usedScope := localScope.filter fun decl => memberEs.any (·.containsFVar decl.fvarId)
+            return .error (.typeCheckFailed,
+              s!"unresolved hole {rh.paramName.raw} args={argStrs}")
+      -- Build per-member `LocalContext` entries for captured local binders (Pfenning pattern).
       let baseLctx ← getLCtx
       let lamPairs ← memberEs.zipIdx.mapM fun (e, idx) => do
-        let (lctx, caps) := usedScope.foldl (init := (baseLctx, (#[] : Array Expr))) fun (lc, cs) d =>
-          (lc.mkLocalDecl d.fvarId (match d.userNames[idx]? with | some n => n | none => `_x)
-            (match d.domExprs[idx]? with | some t => t | none => Expr.sort .zero) .default, cs.push (Expr.fvar d.fvarId))
+        let lctx := localScope.foldl (init := baseLctx) fun lc d =>
+          let nm := match d.userNames[idx]? with | some n => n | none => `_x
+          let ty := match d.domExprs[idx]? with | some t => t | none => Expr.sort .zero
+          lc.mkLocalDecl d.fvarId nm ty .default
+        let caps := (capDecls.map fun d => Expr.fvar d.fvarId).toArray
         Meta.withLCtx lctx {} do
-          let le ← if caps.isEmpty then pure e else try Meta.mkLambdaFVars caps e catch _ => pure e
+          let le ←
+            if caps.isEmpty then pure e
+            else try Meta.mkLambdaFVars caps e catch _ => pure e
           pure (le, ← try pure (some (← Meta.inferType le)) catch _ => pure none)
       let (lamEs, inferredTys) := lamPairs.unzip
       let concreteTys ←
