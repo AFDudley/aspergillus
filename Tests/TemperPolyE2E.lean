@@ -73,13 +73,13 @@ end {m}
 "
 
 private def byClosureTrapSrc : String :=
-"def byClosureTrapAlpha (e : Entry) : Nat :=
-  match e with
+"def byClosureTrapAlpha (m0 : Entry) : Nat :=
+  match m0 with
   | .single it => by exact mixA it.fieldA it.fieldB + it.fieldA.weight + 11
   | .paired lhs rhs => by exact mixA lhs.fieldA rhs.fieldB + lhs.fieldA.weight + 13
 
-def byClosureTrapBeta (e : Entry) : Nat :=
-  match e with
+def byClosureTrapBeta (m0 : Entry) : Nat :=
+  match m0 with
   | .single rec => by exact mixB rec.fieldB rec.fieldA 2 + rec.fieldB.weight + 11
   | .paired p q => by exact mixB p.fieldB q.fieldA 2 + p.fieldB.weight + 13
 "
